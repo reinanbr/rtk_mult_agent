@@ -157,8 +157,9 @@ fn inject_map(p: &HookPayload, ctx: &Ctx, event: &str) -> HookOutput {
     else {
         return HookOutput::default();
     };
-    match rma_map::build(&root, ctx.cfg.map.max_chars.min(9_500)) {
-        Ok(m) => json_out(serde_json::json!({
+    let maps = rma_core::paths::maps_dir();
+    match rma_map::build_shared(&root, ctx.cfg.map.max_chars.min(9_500), &maps) {
+        Ok((m, _)) => json_out(serde_json::json!({
             "hookSpecificOutput": { "hookEventName": event, "additionalContext": m.text }
         })),
         Err(_) => HookOutput::default(),

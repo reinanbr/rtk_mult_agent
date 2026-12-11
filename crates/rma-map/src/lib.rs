@@ -90,6 +90,72 @@ pub fn build(root: &Path, max_chars: usize) -> Result<RepoMap> {
     Ok(render(&name, head.as_deref(), &paths, max_chars))
 }
 
+/// Most maps kept in the shared cache directory (oldest removed first).
+const MAX_CACHED_MAPS: usize = 64;
+
+/// [`build`], shared through `cache_dir` by every session on the same repo state.
+///
+/// The map depends only on the path list (HEAD tree, index, untracked non-ignored files)
+/// and HEAD, all of which `git status --porcelain=v2 --branch --untracked-files=all`
+/// determines; that output (plus root and size limit) is the key. Returns the map and
+/// whether it came from the cache. Any cache problem falls back to building.
+pub fn build_shared(root: &Path, max_chars: usize, cache_dir: &Path) -> Result<(RepoMap, bool)> {
+    let status = git(
+        root,
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--untracked-files=all",
+        ],
+    )?;
+    let mut h = blake3::Hasher::new();
+    h.update(b"rma-map-v1\0");
+    h.update(root.as_os_str().as_encoded_bytes());
+    h.update(&(max_chars as u64).to_le_bytes());
+    h.update(&status);
+    let file = cache_dir.join(format!("{}.map", &h.finalize().to_hex()[..32]));
+    if let Ok(text) = std::fs::read_to_string(&file) {
+        if let Some((meta, text)) = text.split_once('\n') {
+            if let Some((files, level)) = meta.split_once(' ') {
+                if let (Ok(files), Ok(level)) = (files.parse(), level.parse()) {
+                    let m = RepoMap {
+                        text: text.to_string(),
+                        files,
+                        level,
+                    };
+                    return Ok((m, true));
+                }
+            }
+        }
+    }
+    let m = build(root, max_chars)?;
+    let _ = store_map(cache_dir, &file, &m);
+    Ok((m, false))
+}
+
+fn store_map(dir: &Path, file: &Path, m: &RepoMap) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let tmp = dir.join(format!(".tmp-{}", std::process::id()));
+    std::fs::write(&tmp, format!("{} {}\n{}", m.files, m.level, m.text))?;
+    std::fs::rename(&tmp, file)?;
+    let mut maps: Vec<_> = std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "map"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    if maps.len() > MAX_CACHED_MAPS {
+        maps.sort();
+        for (_, p) in &maps[..maps.len() - MAX_CACHED_MAPS] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    Ok(())
+}
+
 fn split(path: &str) -> (&str, &str) {
     match path.rfind('/') {
         Some(i) => (&path[..i], &path[i + 1..]),
@@ -272,5 +338,29 @@ mod tests {
         assert!(m.text.contains("src/ main.rs"), "{}", m.text);
         assert!(!m.text.contains("junk.o"));
         assert_eq!(m.files, 2); // .gitignore + src/main.rs
+    }
+
+    #[test]
+    fn shared_map_is_reused_until_the_file_set_changes() {
+        let d = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(d.path())
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(d.path().join("a.rs"), "x").unwrap();
+        let (m1, cached) = build_shared(d.path(), 9_000, cache.path()).unwrap();
+        assert!(!cached);
+        let (m2, cached) = build_shared(d.path(), 9_000, cache.path()).unwrap();
+        assert!(cached, "same repo state: served from the shared cache");
+        assert_eq!(m1, m2);
+        // Editing a file doesn't change the map, but a new file must.
+        std::fs::write(d.path().join("b.rs"), "y").unwrap();
+        let (m3, cached) = build_shared(d.path(), 9_000, cache.path()).unwrap();
+        assert!(!cached);
+        assert!(m3.text.contains("b.rs"));
+        assert_eq!(m3, build(d.path(), 9_000).unwrap());
     }
 }

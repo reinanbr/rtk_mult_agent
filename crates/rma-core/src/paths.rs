@@ -92,6 +92,11 @@ pub fn socket_dir_is_private(sock: &Path) -> bool {
     }
 }
 
+/// Repo maps shared by every session on the same repo state (`rma_map::build_shared`).
+pub fn maps_dir() -> PathBuf {
+    data_dir().join("maps")
+}
+
 pub fn lock_file() -> PathBuf {
     socket_file().with_extension("lock")
 }

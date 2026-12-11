@@ -223,7 +223,8 @@ fn run(cli: Cli) -> Result<i32> {
             let cwd = std::env::current_dir()?;
             let root = rma_core::cachekey::find_repo_root_fast(&cwd)
                 .ok_or_else(|| anyhow::anyhow!("not inside a git repository"))?;
-            let m = rma_map::build(&root, max_chars.unwrap_or(cfg.map.max_chars))?;
+            let max = max_chars.unwrap_or(cfg.map.max_chars);
+            let (m, _) = rma_map::build_shared(&root, max, &rma_core::paths::maps_dir())?;
             print!("{}", m.text);
             Ok(0)
         }

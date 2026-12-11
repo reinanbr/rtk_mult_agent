@@ -188,8 +188,8 @@ impl Server {
             .clamp(500, MAX_TEXT);
         let root = rma_core::cachekey::find_repo_root_fast(&self.project)
             .ok_or("not inside a git repository")?;
-        rma_map::build(&root, max)
-            .map(|m| m.text)
+        rma_map::build_shared(&root, max, &rma_core::paths::maps_dir())
+            .map(|(m, _)| m.text)
             .map_err(|e| e.to_string())
     }
 
