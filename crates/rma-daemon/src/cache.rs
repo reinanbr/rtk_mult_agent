@@ -60,6 +60,15 @@ impl RepoState {
     }
 }
 
+fn output_digest(e: &Entry) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(&(e.stdout.len() as u64).to_le_bytes());
+    h.update(&e.stdout);
+    h.update(&e.stderr);
+    h.update(&e.exit_code.to_le_bytes());
+    *h.finalize().as_bytes()
+}
+
 /// Outputs at or below this size are re-sent instead of replaced by a pointer.
 pub const POINTER_MIN_BYTES: usize = 300;
 
@@ -75,6 +84,10 @@ struct InFlight {
 #[derive(Debug, Clone)]
 struct Seen {
     entry_id: i64,
+    /// Hash of the output the agent received. An entry re-stored under the same key keeps
+    /// its id but may hold different output (a write outside the key changed it): the
+    /// "unchanged" pointer is only true if this matches.
+    output: [u8; 32],
     gen: u64,
     pointer_given: bool,
 }
@@ -155,14 +168,17 @@ impl CacheState {
         let pointer = !waited
             && b.repeat_pointer
             && e.stdout.len() + e.stderr.len() > POINTER_MIN_BYTES
-            && self
-                .seen
-                .get(&sk)
-                .is_some_and(|s| s.entry_id == e.id && s.gen == gen && !s.pointer_given);
+            && self.seen.get(&sk).is_some_and(|s| {
+                s.entry_id == e.id
+                    && s.output == output_digest(e)
+                    && s.gen == gen
+                    && !s.pointer_given
+            });
         self.seen.insert(
             sk,
             Seen {
                 entry_id: e.id,
+                output: output_digest(e),
                 gen,
                 pointer_given: pointer,
             },
@@ -273,6 +289,7 @@ impl CacheState {
                 Self::seen_key(&f.begin),
                 Seen {
                     entry_id: e.id,
+                    output: output_digest(&e),
                     gen,
                     pointer_given: false,
                 },
@@ -458,6 +475,30 @@ mod tests {
             reply(c.begin(&s, &begin("a", "k"), 5, 50).unwrap()),
             CacheReply::Hit { pointer: true, .. }
         ));
+    }
+
+    #[test]
+    fn pointer_only_if_the_output_itself_is_unchanged() {
+        let (mut c, s) = setup();
+        reply(c.begin(&s, &begin("a", "k"), 1, 0).unwrap());
+        c.end(&s, "r", "k", 1, &end_ok("k", "before"), 1).unwrap();
+        // A writer whose effect the key can't see (e.g. ignored files) runs; afterwards
+        // the same key is re-run by agent b and stored again, with different output.
+        c.writer_begin(&writer("w1", "bash"), 2);
+        c.writer_end(&writer("w1", "bash"), 3);
+        reply(c.begin(&s, &begin("b", "k"), 2, 4).unwrap());
+        c.end(&s, "r", "k", 2, &end_ok("k", "after"), 5).unwrap();
+        // Agent a received "before": it must get the new output, not "unchanged".
+        match reply(c.begin(&s, &begin("a", "k"), 3, 6).unwrap()) {
+            CacheReply::Hit { pointer, entry, .. } => {
+                assert!(!pointer);
+                assert!(
+                    String::from_utf8_lossy(&rma_core::protocol::unb64(&entry.stdout_b64))
+                        .starts_with("after")
+                );
+            }
+            r => panic!("{r:?}"),
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ name = "rmad"
 path = "src/main.rs"
 
 [dependencies]
+blake3.workspace = true
 rma-core.workspace = true
 anyhow.workspace = true
 rusqlite.workspace = true
