@@ -1,0 +1,2 @@
+# Raw benchmark runs hold local paths and session ids: only summaries are committed.
+results/*/*/
