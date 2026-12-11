@@ -21,6 +21,9 @@ pub struct Segment {
     pub redirects: Vec<Redirect>,
     /// A word contained an unquoted `$` (variable expansion).
     pub has_expansion: bool,
+    /// Byte offset in the line where the segment begins (its first word, assignment or
+    /// redirection). Lets callers insert text before a segment without re-quoting.
+    pub start: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -46,8 +49,19 @@ pub fn parse(line: &str) -> Parsed {
     let mut p = Parsed::default();
     let mut seg = Segment::default();
     let chars: Vec<char> = line.chars().collect();
+    // Byte offset of each char (and of the end), for `Segment::start`.
+    let byte_at: Vec<usize> = line
+        .char_indices()
+        .map(|(b, _)| b)
+        .chain(std::iter::once(line.len()))
+        .collect();
     let mut i = 0;
     let n = chars.len();
+    let mark = |seg: &mut Segment, i: usize| {
+        if seg.words.is_empty() && seg.env.is_empty() && seg.redirects.is_empty() {
+            seg.start = byte_at[i];
+        }
+    };
 
     macro_rules! bail {
         ($why:expr) => {{
@@ -80,6 +94,7 @@ pub fn parse(line: &str) -> Parsed {
                 if c == '&' && !two {
                     // `&>file` redirect or background `&`.
                     if i + 1 < n && chars[i + 1] == '>' {
+                        mark(&mut seg, i);
                         let (op, next) = read_redirect_op(&chars, i);
                         i = next;
                         let (target, next) = match read_word(&chars, i) {
@@ -113,6 +128,7 @@ pub fn parse(line: &str) -> Parsed {
                 if c == '<' && i + 1 < n && chars[i + 1] == '(' {
                     bail!("process substitution");
                 }
+                mark(&mut seg, i);
                 let (op, next) = read_redirect_op(&chars, i);
                 i = next;
                 let (target, next) = match read_word(&chars, i) {
@@ -136,6 +152,7 @@ pub fn parse(line: &str) -> Parsed {
                 }
             }
             _ => {
+                mark(&mut seg, i);
                 // An fd-prefixed redirect like `2>`, `2>>`, `2>&1`.
                 if c.is_ascii_digit() {
                     let mut j = i;
@@ -341,6 +358,22 @@ fn positional(args: &[String]) -> Vec<&String> {
     args.iter().filter(|a| !a.starts_with('-')).collect()
 }
 
+/// `sed -n '<line>p'` / `sed -n '<from>,<to>p' [files]`: the one sed form agents use to
+/// read line ranges. Any other script could write (`w`, `e`, `-i`), so it is refused.
+fn sed_print_only(args: &[String]) -> bool {
+    let [n, script, files @ ..] = args else {
+        return false;
+    };
+    let addr = |a: &str| !a.is_empty() && (a == "$" || a.chars().all(|c| c.is_ascii_digit()));
+    let range_ok = script
+        .strip_suffix('p')
+        .is_some_and(|r| match r.split_once(',') {
+            Some((a, b)) => addr(a) && addr(b),
+            None => addr(r),
+        });
+    n == "-n" && range_ok && files.iter().all(|f| !f.starts_with('-'))
+}
+
 /// Read-only check for one logical command.
 pub fn read_only_argv(argv: &[String]) -> bool {
     let Some(cmd) = argv.first() else {
@@ -354,6 +387,7 @@ pub fn read_only_argv(argv: &[String]) -> bool {
         | "false" | "which" | "type" | "stat" | "file" | "du" | "diff" | "cmp" | "comm" | "jq"
         | "cd" | "read" | "smart" | "json" | "deps" => true,
         "tail" => !has_flag(args, &["-f", "-F", "--follow", "--retry"]),
+        "sed" => sed_print_only(args),
         "tree" => !has_flag(args, &["-o"]),
         "sort" => !has_flag(args, &["-o", "--output"]),
         "uniq" => positional(args).len() <= 1,
@@ -406,6 +440,53 @@ fn git_read_only(args: &[String]) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Where `rma exec` can be inserted in a line: before a segment that is cacheable on its
+/// own. `piped` = its stdout feeds a `|` (the hit header must then go to stderr, and a
+/// pointer would corrupt the consumer's input).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WrapPoint {
+    pub segment: usize,
+    pub start: usize,
+    pub piped: bool,
+}
+
+/// Segments of a line that can each be wrapped, keeping the shell's `&& || ; |` semantics
+/// (each wrapped segment behaves like the command it replaces). Only for lines that are
+/// read-only as a whole, so no write window is needed. A segment reading a pipe
+/// (`… | head`) is never wrapped: its output depends on its input. `Err` = why not.
+pub fn wrap_points(p: &Parsed, allow: &[String]) -> Result<Vec<WrapPoint>, &'static str> {
+    if p.unsupported.is_some() {
+        return Err("unsupported-syntax");
+    }
+    if !is_read_only(p) {
+        return Err("writes");
+    }
+    let mut points = Vec::new();
+    for (i, seg) in p.segments.iter().enumerate() {
+        let fed = i > 0 && p.separators[i - 1] == "|";
+        let piped = p.separators.get(i).is_some_and(|s| s == "|");
+        let redirects_ok = seg.redirects.iter().all(|r| {
+            let dup = r.op.ends_with(">&");
+            harmless_redirect(r) && !(piped && dup)
+        });
+        if !fed
+            && seg.env.is_empty()
+            && redirects_ok
+            && cacheable(logical_argv(seg), allow).is_some()
+        {
+            points.push(WrapPoint {
+                segment: i,
+                start: seg.start,
+                piped,
+            });
+        }
+    }
+    if points.is_empty() {
+        return Err("not-cacheable");
+    }
+    Ok(points)
 }
 
 /// How the cache key must cover a command's inputs (see `cachekey`).
@@ -646,5 +727,88 @@ mod tests {
         assert!(cacheable(&argv("git log"), &allow).is_some());
         assert!(cacheable(&argv("git logx"), &allow).is_none());
         assert!(cacheable(&argv("git status"), &allow).is_none());
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    fn allow() -> Vec<String> {
+        crate::config::CacheConfig::default().allow
+    }
+
+    fn points(line: &str) -> Result<Vec<(String, bool)>, &'static str> {
+        let p = parse(line);
+        wrap_points(&p, &allow()).map(|v| {
+            v.into_iter()
+                .map(|w| {
+                    (
+                        line[w.start..]
+                            .split_whitespace()
+                            .take(2)
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        w.piped,
+                    )
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn segment_offsets_point_at_the_segment() {
+        let line = "rtk git status && é=1 ls | head -3 ; 2>/dev/null rg x";
+        let p = parse(line);
+        let starts: Vec<&str> = p.segments.iter().map(|s| &line[s.start..]).collect();
+        assert!(starts[0].starts_with("rtk git"));
+        assert!(starts[1].starts_with("é=1") || starts[1].starts_with("ls"));
+        assert!(starts[2].starts_with("head -3"));
+        assert!(starts[3].starts_with("2>/dev/null rg"));
+    }
+
+    #[test]
+    fn chains_wrap_each_independent_read_only_segment() {
+        assert_eq!(
+            points("rtk git status && git ls-files | head -100 && rtk rg -n \"Cache Begin\" .")
+                .unwrap(),
+            vec![
+                ("rtk git".into(), false),
+                ("git ls-files".into(), true),
+                ("rtk rg".into(), false),
+            ]
+        );
+        // Pipe consumers and env-prefixed segments are not wrapped; the rest still is.
+        assert_eq!(
+            points("cat a.txt | grep x; LC_ALL=C ls").unwrap(),
+            vec![("cat a.txt".into(), true)]
+        );
+        // stderr merged into a pipe would carry the hit header into the consumer.
+        assert_eq!(points("git log 2>&1 | head"), Err("not-cacheable"));
+        assert_eq!(points("git log 2>/dev/null | head").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn lines_with_any_write_are_not_wrapped() {
+        assert_eq!(points("git status && touch x"), Err("writes"));
+        assert_eq!(points("rg x > out.txt"), Err("writes"));
+        assert_eq!(points("echo $(rm -rf x)"), Err("unsupported-syntax"));
+        assert_eq!(points("echo hi && pwd"), Err("not-cacheable"));
+    }
+
+    #[test]
+    fn sed_only_in_print_range_form() {
+        let v = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        assert!(read_only_argv(&v("sed -n 80,100p crates/x.rs")));
+        assert!(read_only_argv(&v("sed -n 5p a b")));
+        assert!(read_only_argv(&v("sed -n 10,$p f")));
+        assert!(!read_only_argv(&v("sed -i s/a/b/ f")));
+        assert!(!read_only_argv(&v("sed -n 1w out f")));
+        assert!(!read_only_argv(&v("sed -n 1,2p -i f")));
+        assert!(!read_only_argv(&v("sed s/a/b/ f")));
+        assert_eq!(
+            cacheable(&v("sed -n 1,5p f"), &allow()),
+            Some(InputClass::Files)
+        );
     }
 }

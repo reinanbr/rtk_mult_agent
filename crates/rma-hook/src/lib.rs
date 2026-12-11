@@ -298,6 +298,24 @@ fn shq(s: &str) -> String {
 /// `rma exec` invocation for a cacheable command. The command text is appended verbatim
 /// so the shell expands it exactly as it would have (globs, `$VAR`, quotes).
 pub fn wrap(rma_bin: &Path, p: &HookPayload, final_cmd: &str) -> String {
+    format!("{}{final_cmd}", wrap_prefix(rma_bin, p, false))
+}
+
+/// Insert `rma exec … --` before each wrap point of `line` (see `cmdline::wrap_points`).
+pub fn wrap_line(
+    rma_bin: &Path,
+    p: &HookPayload,
+    line: &str,
+    points: &[cmdline::WrapPoint],
+) -> String {
+    let mut out = line.to_string();
+    for w in points.iter().rev() {
+        out.insert_str(w.start, &wrap_prefix(rma_bin, p, w.piped));
+    }
+    out
+}
+
+fn wrap_prefix(rma_bin: &Path, p: &HookPayload, piped: bool) -> String {
     let agent = p.agent();
     let mut w = format!(
         "{} exec --session {} --agent {} --tool-use {}",
@@ -309,8 +327,10 @@ pub fn wrap(rma_bin: &Path, p: &HookPayload, final_cmd: &str) -> String {
     if let Some(t) = &p.agent_type {
         w.push_str(&format!(" --agent-type {}", shq(t)));
     }
+    if piped {
+        w.push_str(" --piped");
+    }
     w.push_str(" -- ");
-    w.push_str(final_cmd);
     w
 }
 
@@ -346,13 +366,14 @@ fn try_wrap(p: &HookPayload, rtk_out: &HookOutput, ctx: &Ctx) -> Result<Vec<u8>,
         .ok_or("no-rewrite")?
         .to_string();
     let parsed = cmdline::parse(&final_cmd);
-    let seg = parsed.single_simple().ok_or("compound")?;
-    cmdline::cacheable(cmdline::logical_argv(seg), &cache.allow).ok_or("not-cacheable")?;
+    // Single commands and read-only chains alike: each cacheable segment gets its own
+    // `rma exec`, so `&& || ; |` keep their meaning.
+    let points = cmdline::wrap_points(&parsed, &cache.allow)?;
     p.cwd
         .as_deref()
         .and_then(|c| repo_of(Path::new(c)))
         .ok_or("not-a-repo")?;
-    hso["updatedInput"]["command"] = Value::String(wrap(&ctx.rma_bin, p, &final_cmd));
+    hso["updatedInput"]["command"] = Value::String(wrap_line(&ctx.rma_bin, p, &final_cmd, &points));
     serde_json::to_vec(&v).map_err(|_| "no-rewrite")
 }
 

@@ -19,6 +19,8 @@ pub struct ExecArgs {
     pub agent: String,
     pub agent_type: Option<String>,
     pub tool_use: String,
+    /// stdout feeds a `|` (see `cmdline::WrapPoint`).
+    pub piped: bool,
     pub argv: Vec<String>,
 }
 
@@ -131,9 +133,37 @@ struct Captured {
     stderr: Vec<u8>,
     code: i32,
     duration_ms: u64,
+    /// More output than `cap`: streamed in full, kept only in part, not storable.
+    truncated: bool,
 }
 
-fn run_capture(argv: &[String]) -> Result<Captured, i32> {
+/// Copy `src` to `dst` as it arrives, keeping up to `cap` bytes. When `dst` is closed
+/// (`… | head` exited), stop reading: dropping `src` gives the child SIGPIPE on its next
+/// write, exactly as without rma, and the run is not storable (non-zero exit).
+fn tee(mut src: impl Read, mut dst: impl Write, cap: usize) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = match src.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if dst.write_all(&buf[..n]).and_then(|_| dst.flush()).is_err() {
+            truncated = true;
+            break;
+        }
+        if kept.len() + n <= cap {
+            kept.extend_from_slice(&buf[..n]);
+        } else {
+            truncated = true;
+        }
+    }
+    (kept, truncated)
+}
+
+/// Run the command, streaming its output to ours while keeping a copy for the cache.
+fn run_capture(argv: &[String], cap: usize) -> Result<Captured, i32> {
     let start = Instant::now();
     let mut child = Command::new(&argv[0])
         .args(&argv[1..])
@@ -141,24 +171,19 @@ fn run_capture(argv: &[String]) -> Result<Captured, i32> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| spawn_error(&argv[0], &e))?;
-    let mut so = child.stdout.take().expect("piped");
-    let mut se = child.stderr.take().expect("piped");
-    let t_out = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = so.read_to_end(&mut b);
-        b
-    });
-    let t_err = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = se.read_to_end(&mut b);
-        b
-    });
+    let so = child.stdout.take().expect("piped");
+    let se = child.stderr.take().expect("piped");
+    let t_out = std::thread::spawn(move || tee(so, std::io::stdout(), cap));
+    let t_err = std::thread::spawn(move || tee(se, std::io::stderr(), cap));
+    let (stdout, t1) = t_out.join().unwrap_or_default();
+    let (stderr, t2) = t_err.join().unwrap_or_default();
     let status = child.wait().map_err(|e| spawn_error(&argv[0], &e))?;
     Ok(Captured {
-        stdout: t_out.join().unwrap_or_default(),
-        stderr: t_err.join().unwrap_or_default(),
+        stdout,
+        stderr,
         code: exit_code(status),
         duration_ms: start.elapsed().as_millis() as u64,
+        truncated: t1 || t2,
     })
 }
 
@@ -216,7 +241,8 @@ pub fn run(a: &ExecArgs, cfg: &Config) -> i32 {
         tool_use_id: a.tool_use.clone(),
         cmd: a.argv.join(" "),
         ttl_ms: cfg.cache.ttl_secs * 1000,
-        repeat_pointer: cfg.cache.repeat == RepeatMode::Pointer,
+        // A pointer in place of output would feed the message into the pipe's consumer.
+        repeat_pointer: cfg.cache.repeat == RepeatMode::Pointer && !a.piped,
         bypass_reason: None,
     };
     let key = match key {
@@ -231,7 +257,7 @@ pub fn run(a: &ExecArgs, cfg: &Config) -> i32 {
     begin.repo = key.repo_root.display().to_string();
 
     // Adaptive intensity: past a soft budget, repeats become pointers even with repeat=full.
-    if cfg.budgets.any() && !begin.repeat_pointer {
+    if cfg.budgets.any() && !begin.repeat_pointer && !a.piped {
         let q = rma_core::protocol::BudgetQuery {
             session_id: a.session.clone(),
             agent: a.agent.clone(),
@@ -265,18 +291,26 @@ pub fn run(a: &ExecArgs, cfg: &Config) -> i32 {
             waited,
             same_agent,
         }) => {
-            let (out, err) = render_hit(&entry, pointer, waited, same_agent);
+            let (mut out, mut err) = render_hit(&entry, pointer, waited, same_agent);
+            if a.piped {
+                // Keep the consumer's input identical to the real output; the header
+                // (still never silent) goes to stderr.
+                let header_len = out.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
+                let header: Vec<u8> = out.drain(..header_len).collect();
+                err.splice(0..0, header);
+            }
             emit(&out, &err);
             entry.exit_code
         }
         Some(CacheReply::Lead) => {
-            let c = match run_capture(&a.argv) {
+            let cap = cfg.cache.max_output_bytes.min(usize::MAX as u64) as usize;
+            let c = match run_capture(&a.argv, cap) {
                 Ok(c) => c,
                 Err(code) => return code, // CacheEnd not sent: daemon releases waiters.
             };
-            emit(&c.stdout, &c.stderr);
             let key_after = cachekey::compute(&input).ok().map(|k| k.digest);
             let storable = storable_exit(&a.argv, c.code)
+                && !c.truncated
                 && (c.stdout.len() + c.stderr.len()) as u64 <= cfg.cache.max_output_bytes;
             let _ = conn.request(Op::CacheEnd(CacheEnd {
                 key_after,
@@ -346,6 +380,28 @@ mod tests {
         assert!(!storable_exit(&v("rtk git status"), 1));
         assert!(storable_exit(&v("rtk grep foo a"), 1), "grep: no match");
         assert!(!storable_exit(&v("rtk grep foo a"), 2));
+    }
+
+    #[test]
+    fn tee_streams_keeps_up_to_cap_and_stops_on_a_closed_reader() {
+        let (kept, trunc) = tee(&b"hello world"[..], Vec::new(), 100);
+        assert_eq!((kept.as_slice(), trunc), (&b"hello world"[..], false));
+        let mut sink = Vec::new();
+        let (kept, trunc) = tee(&b"hello world"[..], &mut sink, 5);
+        assert_eq!(sink, b"hello world", "streams everything");
+        assert!(kept.is_empty() && trunc, "a chunk over the cap is not kept");
+
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (_, trunc) = tee(&b"data"[..], Closed, 100);
+        assert!(trunc);
     }
 
     #[test]

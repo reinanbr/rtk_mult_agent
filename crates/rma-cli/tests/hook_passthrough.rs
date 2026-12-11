@@ -650,3 +650,74 @@ fn mcp_bulk_read_is_cached_until_a_file_changes() {
         2
     );
 }
+
+fn piped_line(agent: &str, tool_use: &str, cmd: &str) -> String {
+    format!("{RMA} exec --session sess-1 --agent {agent} --tool-use {tool_use} --piped -- {cmd}")
+}
+
+#[test]
+fn chain_segments_hit_and_pipe_consumers_see_identical_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let h = Harness::with_config("/nonexistent", "");
+    let line = |agent: &str, t: &str| {
+        format!(
+            "{} && {} | head -3 && {} | wc -l",
+            exec_line(agent, t, "git status --short"),
+            piped_line(agent, t, "ls"),
+            piped_line(agent, t, "ls"),
+        )
+    };
+    let plain = h.sh("git status --short && ls | head -3 && ls | wc -l", &r, None);
+    let first = h.sh(&line("a", "t1"), &r, None);
+    assert!(first.status.success());
+    assert_eq!(text(&first), text(&plain), "a miss is byte-identical");
+
+    // Same agent again: piped segments never become pointers, and their hit header goes
+    // to stderr, so `head` and `wc -l` see exactly the real output.
+    let again = h.sh(&line("a", "t2"), &r, None);
+    let err = String::from_utf8_lossy(&again.stderr);
+    assert!(err.contains("[rma cache hit"), "never silent: {err}");
+    let out = text(&again);
+    let piped_part = text(&h.sh("ls | head -3 && ls | wc -l", &r, None));
+    assert!(out.ends_with(&piped_part), "{out}");
+    // The unpiped segment is a same-agent repeat: a pointer is fine there.
+    assert!(out.starts_with("[rma: output unchanged"), "{out}");
+}
+
+#[test]
+fn closed_pipe_kills_the_producer_and_nothing_is_stored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    // 40 files, but `head -1` closes the pipe after the first line. With a pipe buffer
+    // bigger than the output the producer may finish anyway; either way the result must
+    // be what `head -1` prints, and the shell must exit 0.
+    let h = Harness::with_config("/nonexistent", "");
+    let o = h.sh(
+        &format!("{} | head -1", piped_line("a", "t1", "ls")),
+        &r,
+        None,
+    );
+    assert!(o.status.success());
+    assert_eq!(text(&o), "file_with_a_longish_name_00.txt\n");
+    let o = h.sh(
+        &format!("{} | head -1", piped_line("b", "t2", "ls")),
+        &r,
+        None,
+    );
+    assert_eq!(text(&o), "file_with_a_longish_name_00.txt\n");
+
+    // Output far beyond the pipe buffer: the consumer leaves early, the producer gets
+    // SIGPIPE, and the partial run is not stored (the next run is not a hit).
+    let big: String = (0..400_000).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(r.join("big.txt"), big).unwrap();
+    for (agent, t) in [("a", "t3"), ("b", "t4")] {
+        let o = h.sh(
+            &format!("{} | head -1", piped_line(agent, t, "cat big.txt")),
+            &r,
+            None,
+        );
+        assert_eq!(text(&o), "line 0\n");
+        assert!(!String::from_utf8_lossy(&o.stderr).contains("[rma cache hit"));
+    }
+}

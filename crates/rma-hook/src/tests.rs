@@ -170,11 +170,36 @@ fn undecided_rewrite_is_wrapped_only_when_permissions_are_bypassed() {
 }
 
 #[test]
+fn read_only_chains_wrap_each_cacheable_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo();
+    let chain = "rtk git status && git ls-files | head -100 && rtk rg -n \"a b\" . 2>/dev/null";
+    let cfg = cfg_with(fake_rtk(dir.path(), &rtk_rewrite(chain, Some("allow")), 0));
+    let rec = Recorder::default();
+    let out = run(
+        &pre(r.path(), "git status && git ls-files | head -100"),
+        &cfg,
+        &rec,
+    );
+    let x = "/opt/bin/rma exec --session s1 --agent sub9 --tool-use t1 --agent-type Explore";
+    assert_eq!(
+        updated_command(&out),
+        format!(
+            "{x} -- rtk git status && {x} --piped -- git ls-files | head -100 && {x} -- rtk rg -n \"a b\" . 2>/dev/null"
+        )
+    );
+    let ops = rec.ops.borrow();
+    assert!(!ops.iter().any(|o| matches!(o, Op::WriterBegin(_))));
+}
+
+#[test]
 fn ledger_records_why_a_call_was_not_wrapped() {
     let dir = tempfile::tempdir().unwrap();
     let r = repo();
     for (rewrite, decision, why) in [
-        ("rtk git status && rtk git log", Some("allow"), "compound"),
+        ("rtk git status && touch x", Some("allow"), "writes"),
+        ("rtk git status && echo hi", None, "not-allowed"),
+        ("echo hi && pwd", Some("allow"), "not-cacheable"),
         ("rtk git status", None, "not-allowed"),
     ] {
         let cfg = cfg_with(fake_rtk(dir.path(), &rtk_rewrite(rewrite, decision), 0));

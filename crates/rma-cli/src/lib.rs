@@ -41,6 +41,9 @@ enum Cmd {
         tool_use: String,
         #[arg(long)]
         agent_type: Option<String>,
+        /// stdout feeds a pipe: hit header on stderr, never a pointer.
+        #[arg(long)]
+        piped: bool,
         #[arg(last = true, required = true)]
         argv: Vec<String>,
     },
@@ -191,6 +194,7 @@ fn run(cli: Cli) -> Result<i32> {
             agent,
             tool_use,
             agent_type,
+            piped,
             argv,
         } => {
             let cfg = Config::load_or_default();
@@ -200,6 +204,7 @@ fn run(cli: Cli) -> Result<i32> {
                     agent,
                     agent_type,
                     tool_use,
+                    piped,
                     argv,
                 },
                 &cfg,
@@ -408,6 +413,8 @@ fn gain_json(r: &AgentGain) -> serde_json::Value {
         },
         "rma": {
             "cache_served_calls": r.cache_hits,
+            "cache_segments": r.cache_segments,
+            "served_segments": r.served_segments,
             "pointer_saved_bytes": r.pointer_saved_bytes,
             "pointer_saved_tokens_est": estimate_tokens(r.pointer_saved_bytes),
             "command_time_saved_ms": r.saved_ms,
@@ -428,6 +435,8 @@ fn total(rows: &[AgentGain]) -> AgentGain {
         t.rtk_rewritten_calls += r.rtk_rewritten_calls;
         t.output_bytes += r.output_bytes;
         t.cache_hits += r.cache_hits;
+        t.cache_segments += r.cache_segments;
+        t.served_segments += r.served_segments;
         t.pointer_saved_bytes += r.pointer_saved_bytes;
         t.saved_ms += r.saved_ms;
         t.rtk_matched_calls += r.rtk_matched_calls;

@@ -275,6 +275,12 @@ pub struct AgentGain {
     pub rtk_output_tokens: u64,
     pub rtk_saved_tokens: u64,
     pub cache_hits: u64,
+    /// `rma exec` segments that asked the cache, and those it served (hit, pointer or
+    /// wait). A read-only chain has several segments per call; hit rate = served / asked.
+    #[serde(default)]
+    pub cache_segments: u64,
+    #[serde(default)]
+    pub served_segments: u64,
     /// Bytes not re-sent thanks to same-agent pointers (token saving).
     pub pointer_saved_bytes: u64,
     /// Execution time avoided by hits and waits (time saving, no token saving).

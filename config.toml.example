@@ -43,7 +43,7 @@ background_volatile_secs = 600
 # (e.g. `find -delete`, `git diff --output`, `tail -f` are never cached).
 allow = ["git status", "git log", "git diff", "git show", "git ls-files", "git grep",
          "git blame", "git branch", "ls", "tree", "read", "cat", "head", "tail", "wc",
-         "grep", "rg", "find"]
+         "grep", "rg", "find", "sed -n"]
 # F1b: same agent re-reading an unchanged file range gets a short notice (once). Off by default.
 read_dedup = false
 

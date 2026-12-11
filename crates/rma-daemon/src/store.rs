@@ -7,7 +7,7 @@ use rma_core::protocol::{AgentGain, GainQuery, LedgerPost, LedgerPre};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 pub struct Store {
     conn: Connection,
@@ -124,6 +124,14 @@ impl Store {
                 );
                 CREATE INDEX IF NOT EXISTS board_repo_ts ON board (repo, ts_ms);
                 PRAGMA user_version = 4;",
+            )?;
+        }
+        if version < 5 {
+            // One Bash call can hold several `rma exec` segments (read-only chains).
+            self.conn.execute_batch(
+                "ALTER TABLE ledger ADD COLUMN cache_segments INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE ledger ADD COLUMN served_segments INTEGER NOT NULL DEFAULT 0;
+                PRAGMA user_version = 5;",
             )?;
         }
         Ok(())
@@ -299,9 +307,21 @@ impl Store {
         saved_ms: u64,
         note: Option<&str>,
     ) -> Result<()> {
+        // Several segments of one call report here: the most useful status wins
+        // (pointer > hit > wait > miss > bypass), savings add up.
         self.conn.execute(
-            "UPDATE ledger SET cache_status = ?3, pointer_saved_bytes = ?4, saved_ms = ?5,
-                 cache_note = ?6
+            "UPDATE ledger SET
+                 cache_status = CASE WHEN cache_segments = 0
+                     OR (CASE ?3 WHEN 'pointer' THEN 4 WHEN 'hit' THEN 3 WHEN 'wait' THEN 2
+                                 WHEN 'miss' THEN 1 ELSE 0 END)
+                      >= (CASE cache_status WHEN 'pointer' THEN 4 WHEN 'hit' THEN 3
+                                 WHEN 'wait' THEN 2 WHEN 'miss' THEN 1 ELSE 0 END)
+                     THEN ?3 ELSE cache_status END,
+                 pointer_saved_bytes = pointer_saved_bytes + ?4,
+                 saved_ms = saved_ms + ?5,
+                 cache_note = COALESCE(?6, cache_note),
+                 cache_segments = cache_segments + 1,
+                 served_segments = served_segments + (?3 IN ('hit', 'pointer', 'wait'))
              WHERE session_id = ?1 AND tool_use_id = ?2",
             params![
                 session_id,
@@ -493,7 +513,8 @@ impl Store {
                     SUM(CASE WHEN rtk_status = 'matched' THEN rtk_input_tokens ELSE 0 END),
                     SUM(CASE WHEN rtk_status = 'matched' THEN rtk_output_tokens ELSE 0 END),
                     SUM(CASE WHEN rtk_status = 'matched' THEN rtk_saved_tokens ELSE 0 END),
-                    SUM(rtk_status = 'cached')
+                    SUM(rtk_status = 'cached'),
+                    SUM(cache_segments), SUM(served_segments)
              FROM ledger
              WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR ts_ms >= ?2)
              GROUP BY session_id, agent
@@ -519,6 +540,8 @@ impl Store {
                 rtk_output_tokens: r.get::<_, i64>(15)? as u64,
                 rtk_saved_tokens: r.get::<_, i64>(16)? as u64,
                 rtk_cached_calls: r.get::<_, Option<i64>>(17)?.unwrap_or(0) as u64,
+                cache_segments: r.get::<_, i64>(18)? as u64,
+                served_segments: r.get::<_, i64>(19)? as u64,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -744,6 +767,23 @@ mod tests {
             Some("rtk git status"),
             "pre's command kept"
         );
+    }
+
+    #[test]
+    fn chain_segments_merge_into_one_call() {
+        let s = Store::open_in_memory().unwrap();
+        s.ledger_pre(&pre("s", "a", "t1", 1)).unwrap();
+        s.ledger_cache("s", "t1", "miss", 0, 0, None).unwrap();
+        s.ledger_cache("s", "t1", "hit", 0, 40, None).unwrap();
+        s.ledger_cache("s", "t1", "bypass", 0, 0, Some("too many dirty paths"))
+            .unwrap();
+        s.ledger_cache("s", "t1", "hit", 0, 10, None).unwrap();
+        let row = s.ledger_row("s", "t1").unwrap().unwrap();
+        assert_eq!(row.cache_status, "hit", "best status wins");
+        let g = s.gain(&GainQuery::default()).unwrap();
+        assert_eq!((g[0].cache_segments, g[0].served_segments), (4, 2));
+        assert_eq!(g[0].cache_hits, 1, "still one call");
+        assert_eq!(g[0].saved_ms, 50);
     }
 
     #[test]

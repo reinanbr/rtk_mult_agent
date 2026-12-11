@@ -265,6 +265,7 @@ impl Default for CacheConfig {
                 "grep",
                 "rg",
                 "find",
+                "sed -n",
             ]
             .map(String::from)
             .to_vec(),
