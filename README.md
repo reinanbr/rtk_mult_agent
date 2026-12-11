@@ -136,12 +136,12 @@ multi-session scenario, done in M6 (below).
 
 Same setup, after M6 (chain caching), plus a `sessions` workload: three independent
 `claude -p` sessions started together on the same repo, with the same three questions the
-`multi` subagents get. 27 runs, total US$0.30
+`multi` subagents get. 45 runs (single: 9 per config, others: 3), total US$0.37
 ([summary](bench/results/2026-12-11-haiku-m6/summary.md)). Mean (min–max):
 
 | workload | none | rtk | rma |
 |---|---|---|---|
-| single, cost USD | 0.0038 (0.0033–0.0044) | 0.0042 (0.0041–0.0044) | 0.0050 (0.0042–0.0059) |
+| single (9 runs), cost USD | 0.0040 (0.0033–0.0048) | 0.0043 (0.0039–0.0057) | 0.0045 (0.0040–0.0059) |
 | multi (3 subagents), cost USD | 0.0144 (0.0139–0.0149) | 0.0139 (0.0138–0.0141) | 0.0150 (0.0140–0.0166) |
 | sessions (3 independent), cost USD | 0.0145 (0.0134–0.0164) | 0.0141 (0.0137–0.0146) | 0.0140 (0.0129–0.0147) |
 
@@ -159,8 +159,13 @@ Cache hit rate (segments served / segments looked up), reported per scenario:
 - Hits so far go to *other* agents or sessions, which saves command time, not tokens
   (they still read the output). No same-agent pointer fired, so **no token saving is
   measurable** on these tasks; cost differences are within run-to-run noise.
-- `single/rma` took more turns on average (4.7 vs 3.0) and cost more; with 3 runs and a
-  range overlapping the others, we can't tell noise from an effect. Reported as is.
+- `single/rma` took more turns on average. With 3 runs it looked large (4.7 vs 3.0), so
+  we ran 9: turns per run were rma `4 7 3 3 4 3 4 4 5`, rtk `3 4 4 3 5 3 3 4 3`, none
+  `3 3 3 4 3 3 3 3 3`. The layer rma adds on top of RTK (rma vs rtk: +0.5 turns, t≈1) is
+  not significant; most of the gap to `none` already appears with RTK alone, and the
+  7-turn run was a `$(...)` command denied by `dontAsk`. We checked that rma adds no text to
+  the model's context and that wrapped commands print the same bytes as plain `rtk`
+  (apart from ripgrep's own non-deterministic file order). Still: no saving is shown here.
 - Parallel subagents start the same commands at the same moment: those become in-flight
   waits (2) rather than hits.
 
