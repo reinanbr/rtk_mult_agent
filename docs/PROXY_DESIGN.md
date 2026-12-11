@@ -33,8 +33,18 @@ Hence: opt-in, measured-first, conservative.
 3. **P3 (maybe), cross-agent hints.** Inject nothing by default. Any injection costs tokens
    and breaks caching; only with measured net savings.
 
+4. **P4 (opt-in), shared prompt prefixes.** Parallel agents whose requests differ only in
+   small, volatile parts of the system prompt (dates, cwd, session ids) miss each other's
+   prompt cache. Normalizing those parts into a stable form lets them share the cached
+   prefix. Only for fields we can identify exactly; the replaced value is moved after the
+   last cache breakpoint so the model still sees it. Measured before enabling (P2's rule).
+5. **P5 (opt-in), model routing by agent role.** A per-role table (e.g. `Explore` →
+   a cheaper model) applied to requests attributed to that role (§4). Off by default:
+   it changes behaviour and quality, so it needs an explicit user decision per role, a
+   visible marker in the ledger, and benchmark numbers on correctness as well as cost.
+
 Explicitly out of scope: rewriting model outputs, summarizing history (that is the
-client's compaction), changing model or parameters.
+client's compaction), changing parameters other than the model in P5.
 
 ## 3. Architecture
 

@@ -94,6 +94,9 @@ The daemon starts on demand and exits after 30 idle minutes. See
   `rma init --global` (opt-in, see Install).
 - **Handoff compression does not apply to independent sessions**: they don't report to a
   parent. Only Claude Code is supported; Codex and Cursor are not.
+- **Gaps against the original brief:** the repo map lists files per directory and key
+  files, without sizes or exported symbols (symbols come with the M7 API map); test
+  runners, linters and `tsc --noEmit` are never cached (they write build artifacts).
 - Hooks don't see `@file` mentions or commands injected by skills.
 - A project-level install next to a global RTK hook races (see above). Use `--global` for
   deterministic behaviour.
