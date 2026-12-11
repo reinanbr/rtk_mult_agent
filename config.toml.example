@@ -25,17 +25,27 @@ enabled = true
 record_commands = true
 retention_days = 90
 
-# (planned, M2) Shared command cache.
-# [cache]
-# enabled = true
-# scope = "repo"            # "agent" (single-channel) | "session" | "repo" (multi-channel, across sessions)
-# repeat = "pointer"        # same agent re-runs an unchanged command: "pointer" | "full"
-# ttl_secs = 120
-# allow = ["git status", "git log", "git diff", "git show", "ls", "cat", "head", "tail", "wc",
-#          "grep", "rg", "find", "tree"]
-# [[cache.opt_in]]          # test runners / linters: only with explicit inputs
-# command = "cargo clippy"
-# inputs = ["**/*.rs", "Cargo.toml", "Cargo.lock"]
+[cache]
+enabled = true
+# Who shares entries: "agent" (single-channel), "session" (orchestrator + subagents),
+# "repo" (every session on the same repo state, e.g. several terminals).
+scope = "repo"
+# Same agent re-runs an unchanged command: "pointer" (one short line, once; running it again
+# returns the full output) or "full".
+repeat = "pointer"
+ttl_secs = 300
+max_output_bytes = 1000000
+max_dirty_paths = 2000
+writer_timeout_secs = 600
+background_volatile_secs = 600
+# Cacheable commands, matched as prefixes of the command RTK runs (without "rtk").
+# Only commands RTK rewrote are cached, and built-in read-only checks always apply
+# (e.g. `find -delete`, `git diff --output`, `tail -f` are never cached).
+allow = ["git status", "git log", "git diff", "git show", "git ls-files", "git grep",
+         "git blame", "git branch", "ls", "tree", "read", "cat", "head", "tail", "wc",
+         "grep", "rg", "find"]
+# F1b: same agent re-reading an unchanged file range gets a short notice (once). Off by default.
+read_dedup = false
 
 # (planned, M3) Budgets, in estimated tokens of tool output (bytes / 4).
 # [budgets]

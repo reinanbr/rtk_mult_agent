@@ -5,7 +5,9 @@
 //! are recorded in `docs/VERIFIED_ASSUMPTIONS.md`.
 
 pub mod agent;
+pub mod cachekey;
 pub mod client;
+pub mod cmdline;
 pub mod config;
 pub mod paths;
 pub mod payload;

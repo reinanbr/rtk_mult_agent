@@ -25,18 +25,46 @@ impl Client {
         &self.socket
     }
 
-    /// Send one request and wait for its response.
-    pub fn call(&self, op: Op) -> Result<Response> {
+    /// Open a connection that can carry several requests (needed for cache leads:
+    /// `CacheBegin` and `CacheEnd` must use the same connection).
+    pub fn connect(&self) -> Result<Conn> {
         let stream = UnixStream::connect(&self.socket)
             .with_context(|| format!("connect {}", self.socket.display()))?;
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
+        let reader = BufReader::new(stream.try_clone()?);
+        Ok(Conn { stream, reader })
+    }
+
+    /// Send one request on a fresh connection and wait for its response.
+    pub fn call(&self, op: Op) -> Result<Response> {
+        self.connect()?.request(op)
+    }
+
+    pub fn ping(&self) -> bool {
+        matches!(self.call(Op::Ping), Ok(r) if r.ok)
+    }
+}
+
+/// One open connection to the daemon.
+pub struct Conn {
+    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+}
+
+impl Conn {
+    pub fn set_read_timeout(&self, t: Option<Duration>) -> Result<()> {
+        Ok(self.stream.set_read_timeout(t)?)
+    }
+
+    pub fn request(&mut self, op: Op) -> Result<Response> {
         let mut line = serde_json::to_vec(&Request::new(op))?;
         line.push(b'\n');
-        (&stream).write_all(&line)?;
-        let mut reader = BufReader::new(&stream);
+        (&self.stream).write_all(&line)?;
         let mut buf = String::new();
-        reader.read_line(&mut buf).context("read daemon response")?;
+        self.reader
+            .read_line(&mut buf)
+            .context("read daemon response")?;
         if buf.is_empty() {
             bail!("daemon closed the connection");
         }
@@ -48,9 +76,5 @@ impl Client {
             );
         }
         Ok(resp)
-    }
-
-    pub fn ping(&self) -> bool {
-        matches!(self.call(Op::Ping), Ok(r) if r.ok)
     }
 }

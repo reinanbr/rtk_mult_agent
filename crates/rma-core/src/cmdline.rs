@@ -1,0 +1,650 @@
+//! Conservative reading of a shell command line.
+//!
+//! This is not a shell parser. It recognizes a small, safe subset: words with quotes,
+//! the separators `| || && ;`, and redirections. Anything else (command substitution,
+//! subshells, groups, background `&`, heredocs, unbalanced quotes) makes the line
+//! [`Parsed::unsupported`], and callers treat that as "may write, don't cache".
+
+/// A redirection such as `2>/dev/null` or `2>&1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Redirect {
+    pub op: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Segment {
+    /// Leading `NAME=value` assignments.
+    pub env: Vec<String>,
+    /// Words after quote removal (globs and `$VAR` are left as written).
+    pub words: Vec<String>,
+    pub redirects: Vec<Redirect>,
+    /// A word contained an unquoted `$` (variable expansion).
+    pub has_expansion: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Parsed {
+    pub segments: Vec<Segment>,
+    /// Separators between segments (`|`, `||`, `&&`, `;`).
+    pub separators: Vec<String>,
+    /// Why the line is outside the supported subset (None = supported).
+    pub unsupported: Option<&'static str>,
+}
+
+impl Parsed {
+    /// One plain command, no env prefix, no redirections, no separators.
+    pub fn single_simple(&self) -> Option<&Segment> {
+        match (&self.unsupported, self.segments.as_slice()) {
+            (None, [seg]) if seg.env.is_empty() && seg.redirects.is_empty() => Some(seg),
+            _ => None,
+        }
+    }
+}
+
+pub fn parse(line: &str) -> Parsed {
+    let mut p = Parsed::default();
+    let mut seg = Segment::default();
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    let n = chars.len();
+
+    macro_rules! bail {
+        ($why:expr) => {{
+            p.unsupported = Some($why);
+            return p;
+        }};
+    }
+
+    let push_seg = |p: &mut Parsed, seg: &mut Segment| {
+        p.segments.push(std::mem::take(seg));
+    };
+
+    while i < n {
+        let c = chars[i];
+        match c {
+            ' ' | '\t' => {
+                i += 1;
+            }
+            '\n' | ';' => {
+                if seg.words.is_empty() && seg.env.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                push_seg(&mut p, &mut seg);
+                p.separators.push(";".into());
+                i += 1;
+            }
+            '|' | '&' => {
+                let two = i + 1 < n && chars[i + 1] == c;
+                if c == '&' && !two {
+                    // `&>file` redirect or background `&`.
+                    if i + 1 < n && chars[i + 1] == '>' {
+                        let (op, next) = read_redirect_op(&chars, i);
+                        i = next;
+                        let (target, next) = match read_word(&chars, i) {
+                            Ok(Some(w)) => w,
+                            _ => bail!("redirect without target"),
+                        };
+                        i = next;
+                        seg.redirects.push(Redirect {
+                            op,
+                            target: target.0,
+                        });
+                        continue;
+                    }
+                    bail!("background &");
+                }
+                if c == '|' && i + 1 < n && chars[i + 1] == '&' {
+                    bail!("|& pipe");
+                }
+                if seg.words.is_empty() {
+                    bail!("empty command before separator");
+                }
+                push_seg(&mut p, &mut seg);
+                p.separators
+                    .push(if two { format!("{c}{c}") } else { "|".into() });
+                i += if two { 2 } else { 1 };
+            }
+            '>' | '<' => {
+                if c == '<' && i + 1 < n && chars[i + 1] == '<' {
+                    bail!("heredoc");
+                }
+                if c == '<' && i + 1 < n && chars[i + 1] == '(' {
+                    bail!("process substitution");
+                }
+                let (op, next) = read_redirect_op(&chars, i);
+                i = next;
+                let (target, next) = match read_word(&chars, i) {
+                    Ok(Some(w)) => w,
+                    _ => bail!("redirect without target"),
+                };
+                i = next;
+                seg.redirects.push(Redirect {
+                    op,
+                    target: target.0,
+                });
+            }
+            '(' | ')' => bail!("subshell"),
+            '`' => bail!("command substitution"),
+            '#' if seg.words.is_empty()
+                || matches!(chars.get(i.wrapping_sub(1)), Some(' ' | '\t')) =>
+            {
+                // Comment to end of line.
+                while i < n && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            _ => {
+                // An fd-prefixed redirect like `2>`, `2>>`, `2>&1`.
+                if c.is_ascii_digit() {
+                    let mut j = i;
+                    while j < n && chars[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j < n && (chars[j] == '>' || chars[j] == '<') {
+                        let fd: String = chars[i..j].iter().collect();
+                        let (op, next) = read_redirect_op(&chars, j);
+                        let (target, next) = match read_word(&chars, next) {
+                            Ok(Some(w)) => w,
+                            _ => bail!("redirect without target"),
+                        };
+                        i = next;
+                        seg.redirects.push(Redirect {
+                            op: format!("{fd}{op}"),
+                            target: target.0,
+                        });
+                        continue;
+                    }
+                }
+                let ((word, expansion, quoted_any), next) = match read_word(&chars, i) {
+                    Ok(Some(w)) => w,
+                    Ok(None) => {
+                        i += 1;
+                        continue;
+                    }
+                    Err(why) => bail!(why),
+                };
+                i = next;
+                seg.has_expansion |= expansion;
+                let is_assignment = !quoted_any
+                    && seg.words.is_empty()
+                    && word.split_once('=').is_some_and(|(k, _)| is_name(k));
+                if is_assignment {
+                    seg.env.push(word);
+                } else if seg.words.is_empty() && (word == "{" || word == "}") {
+                    bail!("command group");
+                } else {
+                    seg.words.push(word);
+                }
+            }
+        }
+    }
+    if !seg.words.is_empty() || !seg.env.is_empty() || !seg.redirects.is_empty() {
+        p.segments.push(seg);
+    } else if !p.separators.is_empty() && p.separators.last().map(String::as_str) != Some(";") {
+        p.unsupported = Some("trailing operator");
+    }
+    // A trailing `;` leaves a separator with nothing after it: drop it.
+    if p.separators.len() >= p.segments.len() && !p.separators.is_empty() {
+        p.separators.pop();
+    }
+    if p.segments.is_empty() {
+        p.unsupported = Some("empty command");
+    }
+    p
+}
+
+fn is_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn read_redirect_op(chars: &[char], mut i: usize) -> (String, usize) {
+    let mut op = String::new();
+    while i < chars.len() && matches!(chars[i], '>' | '<' | '&' | '|') && op.len() < 3 {
+        op.push(chars[i]);
+        i += 1;
+    }
+    while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+        i += 1;
+    }
+    (op, i)
+}
+
+type Word = (String, bool, bool);
+
+/// Read one word starting at `i`. Returns (word, had unquoted `$`, had quotes).
+fn read_word(chars: &[char], mut i: usize) -> Result<Option<(Word, usize)>, &'static str> {
+    let n = chars.len();
+    let mut w = String::new();
+    let mut expansion = false;
+    let mut quoted = false;
+    let start = i;
+    while i < n {
+        let c = chars[i];
+        match c {
+            ' ' | '\t' | '\n' | ';' | '|' | '&' | '>' | '<' | '(' | ')' => break,
+            '`' => return Err("command substitution"),
+            '\\' => {
+                if i + 1 < n {
+                    w.push(chars[i + 1]);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            '\'' => {
+                quoted = true;
+                i += 1;
+                while i < n && chars[i] != '\'' {
+                    w.push(chars[i]);
+                    i += 1;
+                }
+                if i >= n {
+                    return Err("unbalanced quote");
+                }
+                i += 1;
+            }
+            '"' => {
+                quoted = true;
+                i += 1;
+                while i < n && chars[i] != '"' {
+                    match chars[i] {
+                        '`' => return Err("command substitution"),
+                        '$' if i + 1 < n && chars[i + 1] == '(' => {
+                            return Err("command substitution")
+                        }
+                        '$' => {
+                            expansion = true;
+                            w.push('$');
+                            i += 1;
+                        }
+                        '\\' if i + 1 < n && matches!(chars[i + 1], '"' | '\\' | '$' | '`') => {
+                            w.push(chars[i + 1]);
+                            i += 2;
+                        }
+                        ch => {
+                            w.push(ch);
+                            i += 1;
+                        }
+                    }
+                }
+                if i >= n {
+                    return Err("unbalanced quote");
+                }
+                i += 1;
+            }
+            '$' => {
+                if i + 1 < n && chars[i + 1] == '(' {
+                    return Err("command substitution");
+                }
+                expansion = true;
+                w.push('$');
+                i += 1;
+            }
+            ch => {
+                w.push(ch);
+                i += 1;
+            }
+        }
+    }
+    if i == start {
+        return Ok(None);
+    }
+    Ok(Some(((w, expansion, quoted), i)))
+}
+
+/// The command a segment really runs: env prefix dropped, a leading `rtk` dropped.
+/// `rtk git status` → `["git", "status"]`; `rtk read f` → `["read", "f"]`.
+pub fn logical_argv(seg: &Segment) -> &[String] {
+    let w = seg.words.as_slice();
+    match w.first().map(String::as_str) {
+        Some(first) if basename(first) == "rtk" => &w[1..],
+        _ => w,
+    }
+}
+
+pub fn basename(s: &str) -> &str {
+    s.rsplit('/').next().unwrap_or(s)
+}
+
+/// Redirections that cannot write files.
+fn harmless_redirect(r: &Redirect) -> bool {
+    let to_null = r.target == "/dev/null";
+    let dup = r.op.ends_with(">&") && r.target.chars().all(|c| c.is_ascii_digit());
+    let stdin_from_null = r.op.ends_with('<') && r.target == "/dev/null";
+    to_null || dup || stdin_from_null
+}
+
+/// True when every part of the line is known not to modify files. Anything we can't
+/// prove read-only returns false; the caller then treats the command as a writer.
+pub fn is_read_only(p: &Parsed) -> bool {
+    if p.unsupported.is_some() {
+        return false;
+    }
+    p.segments
+        .iter()
+        .all(|seg| seg.redirects.iter().all(harmless_redirect) && read_only_argv(logical_argv(seg)))
+}
+
+fn has_flag(args: &[String], flags: &[&str]) -> bool {
+    args.iter().any(|a| {
+        flags
+            .iter()
+            .any(|f| a == f || (f.starts_with("--") && a.starts_with(&format!("{f}="))))
+    })
+}
+
+fn positional(args: &[String]) -> Vec<&String> {
+    args.iter().filter(|a| !a.starts_with('-')).collect()
+}
+
+/// Read-only check for one logical command.
+pub fn read_only_argv(argv: &[String]) -> bool {
+    let Some(cmd) = argv.first() else {
+        return false;
+    };
+    let args = &argv[1..];
+    match basename(cmd) {
+        "git" => git_read_only(args),
+        "ls" | "wc" | "cat" | "head" | "grep" | "egrep" | "fgrep" | "cut" | "tr" | "nl"
+        | "basename" | "dirname" | "realpath" | "readlink" | "pwd" | "echo" | "printf" | "true"
+        | "false" | "which" | "type" | "stat" | "file" | "du" | "diff" | "cmp" | "comm" | "jq"
+        | "cd" | "read" | "smart" | "json" | "deps" => true,
+        "tail" => !has_flag(args, &["-f", "-F", "--follow", "--retry"]),
+        "tree" => !has_flag(args, &["-o"]),
+        "sort" => !has_flag(args, &["-o", "--output"]),
+        "uniq" => positional(args).len() <= 1,
+        "rg" => !has_flag(args, &["--pre", "--pre-glob"]),
+        "find" => !has_flag(
+            args,
+            &[
+                "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf",
+                "-fls",
+            ],
+        ),
+        _ => false,
+    }
+}
+
+fn git_read_only(args: &[String]) -> bool {
+    let Some(sub) = args.first() else {
+        return false;
+    };
+    let rest = &args[1..];
+    if has_flag(rest, &["--output"]) {
+        return false;
+    }
+    match sub.as_str() {
+        "status" | "log" | "diff" | "show" | "ls-files" | "ls-tree" | "grep" | "blame"
+        | "rev-parse" | "describe" | "shortlog" | "cat-file" | "rev-list" | "merge-base"
+        | "name-rev" | "whatchanged" => true,
+        "branch" => rest.iter().all(|a| {
+            matches!(
+                a.as_str(),
+                "-a" | "-r"
+                    | "-v"
+                    | "-vv"
+                    | "-l"
+                    | "--list"
+                    | "--all"
+                    | "--remotes"
+                    | "--verbose"
+                    | "--show-current"
+                    | "--no-color"
+                    | "--color=never"
+            )
+        }),
+        "remote" => rest.iter().all(|a| a == "-v" || a == "--verbose"),
+        "tag" => rest.iter().all(|a| a == "-l" || a == "--list"),
+        "stash" => rest.first().map(String::as_str) == Some("list"),
+        "config" => has_flag(
+            rest,
+            &["--get", "--get-all", "--get-regexp", "--list", "-l"],
+        ),
+        _ => false,
+    }
+}
+
+/// How the cache key must cover a command's inputs (see `cachekey`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputClass {
+    /// Output depends only on git-visible state (git subcommands, `rg` respecting ignores).
+    GitState,
+    /// Reads the files named in its arguments.
+    Files,
+    /// Lists directory entries (non-recursive `ls`).
+    Listing,
+    /// Walks directory trees (`find`, `tree`, `grep -r`, `ls -R`, `rg --no-ignore`).
+    Recursive,
+}
+
+/// Is this logical command cacheable, and how is its key built?
+/// `allow` are prefixes such as `"git status"` or `"ls"`.
+pub fn cacheable(argv: &[String], allow: &[String]) -> Option<InputClass> {
+    if !read_only_argv(argv) {
+        return None;
+    }
+    let joined = argv.join(" ");
+    let allowed = allow.iter().any(|a| {
+        let a = a.trim();
+        joined == a || joined.starts_with(&format!("{a} "))
+    });
+    if !allowed {
+        return None;
+    }
+    let cmd = basename(&argv[0]);
+    let args = &argv[1..];
+    let recursive_flag = |fs: &[&str]| {
+        args.iter().any(|a| {
+            fs.contains(&a.as_str())
+                || (a.starts_with('-')
+                    && !a.starts_with("--")
+                    && fs.iter().any(|f| f.len() == 2 && a.contains(&f[1..])))
+        })
+    };
+    Some(match cmd {
+        // `tail -f` was excluded above; time-relative `find` predicates are not cacheable.
+        "find"
+            if has_flag(
+                args,
+                &[
+                    "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-newer", "-anewer",
+                    "-cnewer", "-used", "-newermt",
+                ],
+            ) =>
+        {
+            return None
+        }
+        "git" => InputClass::GitState,
+        "rg" if has_flag(
+            args,
+            &[
+                "--no-ignore",
+                "-u",
+                "-uu",
+                "-uuu",
+                "--unrestricted",
+                "--hidden",
+                "--follow",
+                "-L",
+            ],
+        ) =>
+        {
+            InputClass::Recursive
+        }
+        "rg" => InputClass::GitState,
+        "find" | "tree" => InputClass::Recursive,
+        "grep" | "egrep" | "fgrep"
+            if recursive_flag(&["-r", "-R", "--recursive", "--dereference-recursive"]) =>
+        {
+            InputClass::Recursive
+        }
+        "ls" if recursive_flag(&["-R", "--recursive"]) => InputClass::Recursive,
+        "ls" => InputClass::Listing,
+        _ => InputClass::Files,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(line: &str) -> Vec<String> {
+        parse(line).segments[0].words.clone()
+    }
+
+    fn allow() -> Vec<String> {
+        crate::config::CacheConfig::default().allow
+    }
+
+    fn class(line: &str) -> Option<InputClass> {
+        let p = parse(line);
+        let seg = p.single_simple()?;
+        cacheable(logical_argv(seg), &allow())
+    }
+
+    #[test]
+    fn quotes_and_escapes() {
+        assert_eq!(
+            words(r#"grep -n "a b" 'c d' e\ f"#),
+            ["grep", "-n", "a b", "c d", "e f"]
+        );
+        assert_eq!(words(r#"echo "x\"y""#), ["echo", "x\"y"]);
+        assert!(parse("echo 'oops").unsupported.is_some());
+    }
+
+    #[test]
+    fn separators_and_segments() {
+        let p = parse("git status && ls | head -5; wc -l a");
+        assert_eq!(p.segments.len(), 4);
+        assert_eq!(p.separators, ["&&", "|", ";"]);
+        assert!(p.single_simple().is_none());
+        assert!(parse("git status;").single_simple().is_some());
+    }
+
+    #[test]
+    fn unsupported_constructs() {
+        for line in [
+            "echo $(rm -rf x)",
+            "echo `id`",
+            "(cd x && ls)",
+            "{ ls; }",
+            "sleep 1 &",
+            "cat <<EOF\nx\nEOF",
+            "diff <(ls a) <(ls b)",
+            "ls |& cat",
+            "ls |",
+            r#"echo "$(id)""#,
+        ] {
+            assert!(parse(line).unsupported.is_some(), "{line}");
+        }
+    }
+
+    #[test]
+    fn redirects_and_env() {
+        let p = parse("FOO=1 git log 2>/dev/null > out.txt");
+        let s = &p.segments[0];
+        assert_eq!(s.env, ["FOO=1"]);
+        assert_eq!(s.words, ["git", "log"]);
+        assert_eq!(s.redirects.len(), 2);
+        assert_eq!(s.redirects[0].op, "2>");
+        assert_eq!(s.redirects[1].target, "out.txt");
+        assert!(!is_read_only(&p), "> out.txt writes");
+        assert!(is_read_only(&parse("git log 2>/dev/null")));
+        assert!(is_read_only(&parse("git log 2>&1 | head")));
+        assert!(!is_read_only(&parse("ls &> log.txt")));
+        assert!(p.single_simple().is_none());
+    }
+
+    #[test]
+    fn variables_are_kept_and_flagged() {
+        let p = parse("ls $HOME");
+        assert!(p.segments[0].has_expansion);
+        assert_eq!(p.segments[0].words[1], "$HOME");
+    }
+
+    #[test]
+    fn read_only_classification() {
+        for ro in [
+            "git status",
+            "rtk git status",
+            "git log --oneline -5",
+            "git diff HEAD~1",
+            "git branch -a",
+            "ls -la src",
+            "rtk read src/main.rs",
+            "grep -rn foo src | head -20",
+            "find . -name '*.rs'",
+            "cat a b | wc -l",
+            "cd sub && git status",
+        ] {
+            assert!(is_read_only(&parse(ro)), "{ro}");
+        }
+        for w in [
+            "cargo build",
+            "rtk cargo test",
+            "git commit -m x",
+            "git branch new-feature",
+            "git diff --output=x.patch",
+            "git checkout main",
+            "git stash",
+            "git -C other status",
+            "find . -delete",
+            "find . -name x -exec rm {} ;",
+            "sort -o out in",
+            "uniq in out",
+            "tree -o out.txt",
+            "rg --pre ./script foo",
+            "sed -i s/a/b/ f",
+            "tail -f log",
+            "npm test",
+            "rm -rf target",
+            "touch x",
+            "echo hi > f",
+            "",
+        ] {
+            assert!(!is_read_only(&parse(w)), "{w:?}");
+        }
+    }
+
+    #[test]
+    fn cacheable_classes() {
+        assert_eq!(class("rtk git status"), Some(InputClass::GitState));
+        assert_eq!(class("rtk rg foo"), Some(InputClass::GitState));
+        assert_eq!(class("rtk rg --no-ignore foo"), Some(InputClass::Recursive));
+        assert_eq!(class("rtk read src/lib.rs"), Some(InputClass::Files));
+        assert_eq!(class("rtk ls src"), Some(InputClass::Listing));
+        assert_eq!(class("rtk ls -laR src"), Some(InputClass::Recursive));
+        assert_eq!(class("rtk grep -rn foo src"), Some(InputClass::Recursive));
+        assert_eq!(class("rtk grep -n foo a.rs"), Some(InputClass::Files));
+        assert_eq!(
+            class("rtk find src -name '*.rs'"),
+            Some(InputClass::Recursive)
+        );
+        assert_eq!(class("rtk find . -mmin -5"), None, "time-relative");
+        assert_eq!(class("rtk cargo test"), None, "not read-only");
+        assert_eq!(class("rtk git push"), None);
+        assert_eq!(
+            class("rtk git rev-parse HEAD"),
+            None,
+            "read-only but not allowlisted"
+        );
+        assert_eq!(class("rtk git status | head"), None, "not simple");
+        assert_eq!(class("FOO=1 rtk git status"), None, "env prefix");
+        assert_eq!(class("rtk git status > s.txt"), None, "redirect");
+        assert_eq!(class("rtk tail -f log"), None);
+    }
+
+    #[test]
+    fn allow_matches_whole_words_only() {
+        let allow = vec!["git log".to_string()];
+        let argv = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        assert!(cacheable(&argv("git log -5"), &allow).is_some());
+        assert!(cacheable(&argv("git log"), &allow).is_some());
+        assert!(cacheable(&argv("git logx"), &allow).is_none());
+        assert!(cacheable(&argv("git status"), &allow).is_none());
+    }
+}

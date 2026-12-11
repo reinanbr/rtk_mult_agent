@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Request {
@@ -32,7 +32,123 @@ pub enum Op {
     LedgerPost(LedgerPost),
     /// Aggregated ledger rows.
     Gain(GainQuery),
+    /// `rma exec`: look up / lead / wait for a cacheable run. Reply data: [`CacheReply`].
+    /// After `lead`, the same connection must send `CacheEnd` (or disconnect).
+    CacheBegin(CacheBegin),
+    CacheEnd(CacheEnd),
+    /// A command or tool that may write started / finished in a repo.
+    WriterBegin(WriterEvent),
+    WriterEnd(WriterEvent),
+    /// Context of a session was compacted/cleared/resumed: forget what agents "have seen".
+    Compacted {
+        session_id: String,
+    },
+    /// F1b: may this Read be answered with "unchanged"? Reply data: [`ReadReply`].
+    ReadCheck(ReadEvent),
+    /// F1b: the agent received this Read's content.
+    ReadDelivered(ReadEvent),
     Shutdown,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CacheBegin {
+    /// Who shares entries (depends on `cache.scope`).
+    pub scope_id: String,
+    pub key: String,
+    pub repo: String,
+    pub session_id: String,
+    pub agent: String,
+    pub agent_type: Option<String>,
+    pub tool_use_id: String,
+    pub cmd: String,
+    pub ttl_ms: u64,
+    /// Same-agent repeats get a pointer instead of the output.
+    pub repeat_pointer: bool,
+    /// Ledger only: the caller couldn't use the cache (key error, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CacheEnd {
+    /// Key recomputed after the run; `None` if it couldn't be computed.
+    pub key_after: Option<String>,
+    pub stdout_b64: String,
+    pub stderr_b64: String,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    /// The caller judged the result storable (exit code, size).
+    pub storable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CachedOutput {
+    pub entry_id: i64,
+    pub stdout_b64: String,
+    pub stderr_b64: String,
+    pub exit_code: i32,
+    pub producer_session: String,
+    pub producer_agent: String,
+    pub producer_agent_type: Option<String>,
+    pub age_ms: i64,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CacheReply {
+    /// Serve this output. `pointer`: same agent already has it; print the short notice.
+    /// `waited`: it came from an identical run that was in flight.
+    Hit {
+        entry: CachedOutput,
+        pointer: bool,
+        waited: bool,
+        same_agent: bool,
+    },
+    /// Run it, then send `CacheEnd` on this connection.
+    Lead,
+    /// Run it without caching.
+    Bypass { reason: String },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct WriterEvent {
+    pub repo: String,
+    pub session_id: String,
+    pub agent: String,
+    pub tool_use_id: String,
+    /// `bash` (bumps the repo epoch) or `edit` (only opens a write window).
+    pub kind: String,
+    pub background: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ReadEvent {
+    pub session_id: String,
+    pub agent: String,
+    pub path: String,
+    /// `offset:limit` as requested (empty = whole file).
+    pub range: String,
+    /// File stat signature at the time of the call.
+    pub sig: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ReadReply {
+    pub dedup: bool,
+    pub since_ms: i64,
+}
+
+pub fn b64(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+pub fn unb64(s: &str) -> Vec<u8> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(s)
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -85,6 +201,10 @@ pub struct AgentGain {
     /// Sum of raw bytes where known (RTK correlation, M3). `None` until then.
     pub raw_bytes: Option<u64>,
     pub cache_hits: u64,
+    /// Bytes not re-sent thanks to same-agent pointers (token saving).
+    pub pointer_saved_bytes: u64,
+    /// Execution time avoided by hits and waits (time saving, no token saving).
+    pub saved_ms: u64,
     pub first_ts_ms: i64,
     pub last_ts_ms: i64,
 }
@@ -134,7 +254,7 @@ mod tests {
     fn request_round_trip_is_flat_json() {
         let req = Request::new(Op::Ping);
         let line = serde_json::to_string(&req).unwrap();
-        assert_eq!(line, r#"{"v":1,"op":"ping"}"#);
+        assert_eq!(line, r#"{"v":2,"op":"ping"}"#);
         assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), req);
     }
 

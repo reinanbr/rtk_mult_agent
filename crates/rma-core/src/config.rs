@@ -11,6 +11,7 @@ pub struct Config {
     pub daemon: DaemonConfig,
     pub rtk: RtkConfig,
     pub ledger: LedgerConfig,
+    pub cache: CacheConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -68,6 +69,91 @@ impl Default for LedgerConfig {
             enabled: true,
             record_commands: true,
             retention_days: 90,
+        }
+    }
+}
+
+/// Who shares cache entries (docs/STRATEGY.md §2).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheScope {
+    /// Single-channel: each agent only reuses its own runs.
+    Agent,
+    /// Orchestrator and its subagents share.
+    Session,
+    /// Every session on the same repo state shares (multi-channel across terminals).
+    Repo,
+}
+
+/// What a same agent gets when it re-runs a command whose output it already received.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RepeatMode {
+    /// One short "unchanged" line (once; the next identical run gets the full output).
+    Pointer,
+    /// The full output again, with a hit header.
+    Full,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CacheConfig {
+    pub enabled: bool,
+    pub scope: CacheScope,
+    pub repeat: RepeatMode,
+    /// Entries older than this are never served.
+    pub ttl_secs: u64,
+    /// Outputs larger than this (stdout + stderr) are not stored.
+    pub max_output_bytes: u64,
+    /// More modified/untracked paths than this: don't cache (key would be expensive).
+    pub max_dirty_paths: usize,
+    /// A Bash writer with no PostToolUse after this long is considered finished.
+    pub writer_timeout_secs: u64,
+    /// A non-cacheable command started with `run_in_background` makes the repo
+    /// uncacheable for this long.
+    pub background_volatile_secs: u64,
+    /// Commands that may be cached, matched as prefixes of the command RTK runs
+    /// (without the leading `rtk`). Built-in read-only checks still apply on top.
+    pub allow: Vec<String>,
+    /// F1b: a same agent re-reading an unchanged file range gets a short notice instead
+    /// (once). Off by default until the benchmark shows Edit keeps working.
+    pub read_dedup: bool,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            scope: CacheScope::Repo,
+            repeat: RepeatMode::Pointer,
+            ttl_secs: 300,
+            max_output_bytes: 1_000_000,
+            max_dirty_paths: 2_000,
+            writer_timeout_secs: 600,
+            background_volatile_secs: 600,
+            allow: [
+                "git status",
+                "git log",
+                "git diff",
+                "git show",
+                "git ls-files",
+                "git grep",
+                "git blame",
+                "git branch",
+                "ls",
+                "tree",
+                "read",
+                "cat",
+                "head",
+                "tail",
+                "wc",
+                "grep",
+                "rg",
+                "find",
+            ]
+            .map(String::from)
+            .to_vec(),
+            read_dedup: false,
         }
     }
 }
