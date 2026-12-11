@@ -16,6 +16,7 @@
 //! Everything fails open: no daemon, a broken payload, a missing or slow rtk — the agent's
 //! command still runs, at worst without RTK's rewrite or without caching.
 
+pub mod checkpoint;
 pub mod daemon;
 pub mod exec;
 pub mod rtk;
@@ -56,6 +57,15 @@ pub fn handle(stdin: &[u8], ctx: &Ctx) -> HookOutput {
         // Unparseable payload: let RTK decide, exactly as if we weren't installed.
         return passthrough(stdin, ctx.cfg).0;
     };
+    if ctx.cfg.checkpoint.enabled
+        && matches!(
+            p.event(),
+            "UserPromptSubmit" | "Stop" | "SubagentStop" | "PreCompact" | "SessionEnd"
+        )
+    {
+        // Best effort, silent: a failed copy must never affect the agent.
+        let _ = checkpoint::on_event(&p, &ctx.cfg.checkpoint.dir, now_ms());
+    }
     match (p.event(), p.tool()) {
         ("PreToolUse", "Bash") => pre_bash(stdin, &p, ctx),
         ("PostToolUse" | "PostToolUseFailure", "Bash") => {

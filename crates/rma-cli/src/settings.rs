@@ -21,6 +21,12 @@ pub const OUR_ENTRIES: &[(&str, Option<&str>)] = &[
     ("PostToolUseFailure", Some(TOOL_MATCHER)),
     ("PreCompact", None),
     ("SessionStart", None),
+    // F7 checkpoints (no-ops unless `checkpoint.enabled`; we never print on these, which
+    // matters for UserPromptSubmit, whose stdout would be added to the context).
+    ("UserPromptSubmit", None),
+    ("Stop", None),
+    ("SubagentStop", None),
+    ("SessionEnd", None),
 ];
 
 fn tokens(cmd: &str) -> Vec<&str> {

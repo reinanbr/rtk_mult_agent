@@ -31,5 +31,10 @@ Versions follow [SemVer](https://semver.org/).
 - M2: `init` installs `PreToolUse`/`PostToolUse`/`PostToolUseFailure` for
   `Bash|Edit|Write|NotebookEdit|Read`, plus `PreCompact` and `SessionStart`; upgrades
   M1 entries in place. Daemon protocol and DB schema v2.
+- F7: session checkpoints (`[checkpoint] enabled`, off by default): on
+  `UserPromptSubmit`/`Stop`/`SubagentStop`/`PreCompact`/`SessionEnd` the hook copies the
+  session and subagent transcripts into `<project>/.rma/sessions/` (incremental, atomic,
+  `.gitignore` = `*`), printing nothing, so it costs no tokens. `sessions` lists them;
+  `restore` puts a lost transcript back for `claude --resume`.
 - CI: fmt, clippy `-D warnings`, tests on Linux and macOS (integration tests use `rtk-oss`
   when available).

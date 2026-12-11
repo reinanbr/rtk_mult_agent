@@ -84,6 +84,20 @@ enum Cmd {
         format: Format,
     },
     /// Control the daemon (rmad).
+    /// List session checkpoints saved in this project (F7, `checkpoint.enabled`).
+    Sessions {
+        /// Project dir (default: current dir's repo root).
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Put a checkpointed transcript back where Claude Code looks for it, then print the
+    /// command to resume. Never overwrites a longer original.
+    Restore {
+        /// Session id or unique prefix (default: most recent checkpoint).
+        session: Option<String>,
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
     Daemon {
         #[arg(value_enum)]
         action: DaemonAction,
@@ -184,6 +198,8 @@ fn run(cli: Cli) -> Result<i32> {
             session,
             format,
         } => gain(session, format),
+        Cmd::Sessions { project } => sessions(project),
+        Cmd::Restore { session, project } => restore(session, project),
         Cmd::Daemon { action } => daemon(action),
     }
 }
@@ -392,6 +408,79 @@ fn gain(session: Option<String>, format: Format) -> Result<i32> {
         ms as f64 / 1000.0
     );
     println!("RTK = calls RTK rewrote. HITS = calls served by the rma cache. RTK raw-vs-filtered savings arrive in M3.");
+    Ok(0)
+}
+
+fn checkpoint_dir(project: Option<PathBuf>) -> Result<PathBuf> {
+    let cfg = Config::load_or_default();
+    let project = match project {
+        Some(p) => p,
+        None => {
+            let cwd = std::env::current_dir()?;
+            rma_core::cachekey::find_repo_root_fast(&cwd).unwrap_or(cwd)
+        }
+    };
+    Ok(rma_hook::checkpoint::checkpoint_dir(
+        &project,
+        &cfg.checkpoint.dir,
+    ))
+}
+
+fn sessions(project: Option<PathBuf>) -> Result<i32> {
+    let dir = checkpoint_dir(project)?;
+    let all = rma_hook::checkpoint::list(&dir);
+    if all.is_empty() {
+        println!(
+            "no checkpoints in {} (enable with [checkpoint] enabled = true)",
+            dir.display()
+        );
+        return Ok(0);
+    }
+    let now = rma_core::protocol::now_ms();
+    println!(
+        "{:<38} {:>8} {:>10} {:>5}  {:<14} HEAD",
+        "SESSION", "AGO", "BYTES", "SUBS", "LAST EVENT"
+    );
+    for m in &all {
+        println!(
+            "{:<38} {:>8} {:>10} {:>5}  {:<14} {}",
+            m.session_id,
+            rma_hook::exec::human_age(now - m.updated_ms),
+            m.transcript_bytes,
+            m.subagents.len(),
+            m.last_event,
+            m.git_head.as_deref().unwrap_or("-")
+        );
+    }
+    println!("resume: rtk_mult_agent restore [<session>]  then  claude --resume <session>");
+    Ok(0)
+}
+
+fn restore(session: Option<String>, project: Option<PathBuf>) -> Result<i32> {
+    use rma_hook::checkpoint::{self, Restore};
+    let dir = checkpoint_dir(project)?;
+    let all = checkpoint::list(&dir);
+    let matches: Vec<_> = match &session {
+        None => all.iter().take(1).collect(),
+        Some(id) => all
+            .iter()
+            .filter(|m| m.session_id.starts_with(id.as_str()))
+            .collect(),
+    };
+    let m = match matches.as_slice() {
+        [m] => *m,
+        [] => anyhow::bail!("no matching checkpoint in {}", dir.display()),
+        _ => anyhow::bail!("{} checkpoints match; give a longer prefix", matches.len()),
+    };
+    match checkpoint::restore(&dir, m)? {
+        Restore::AlreadyPresent => println!("transcript already present: {}", m.transcript_source),
+        Restore::Restored { to, subagents } => println!(
+            "restored {} ({} subagent transcripts)",
+            to.display(),
+            subagents
+        ),
+    }
+    println!("cd {} && claude --resume {}", m.project_dir, m.session_id);
     Ok(0)
 }
 

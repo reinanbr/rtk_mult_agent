@@ -12,6 +12,26 @@ pub struct Config {
     pub rtk: RtkConfig,
     pub ledger: LedgerConfig,
     pub cache: CacheConfig,
+    pub checkpoint: CheckpointConfig,
+}
+
+/// F7: copy session transcripts into the project so a closed/crashed agent can resume.
+/// Zero token cost (hooks only copy files, print nothing).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CheckpointConfig {
+    pub enabled: bool,
+    /// Relative to the project dir. Gets a `.gitignore` with `*` (transcripts hold secrets).
+    pub dir: String,
+}
+
+impl Default for CheckpointConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: ".rma/sessions".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

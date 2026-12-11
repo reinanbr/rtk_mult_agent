@@ -114,6 +114,18 @@ SQLite (`cache_entries`), but are wiped at daemon start because epochs are in me
 the receiving agent still reads the output. Tokens are saved only by pointers
 (`pointer_saved_bytes`). Both are shown by `gain`, labelled as estimates.
 
+## 4b. F7 session checkpoints
+
+Claude Code already writes each transcript live to `~/.claude/projects/…/<session>.jsonl`
+and resumes with `claude --continue` / `--resume`. F7 adds a copy that lives with the
+project and survives `cleanupPeriodDays` deletion or a lost `~/.claude`: the hook copies
+`transcript_path` / `agent_transcript_path` into `<project>/.rma/sessions/` on
+`UserPromptSubmit`, `Stop`, `SubagentStop`, `PreCompact` and `SessionEnd` (append-only
+tail copy, atomic rename for full copies, manifest with git HEAD). The hook prints nothing
+on these events, so no tokens are spent. In particular, `UserPromptSubmit` stdout would
+otherwise be injected into the context. A generated "work summary" would cost model
+tokens, so it is deliberately not offered. `restore` never overwrites a longer original.
+
 ## 5. Failure model
 
 Fail-open everywhere: daemon down, socket timeout (50 ms), SQLite error, rtk missing →

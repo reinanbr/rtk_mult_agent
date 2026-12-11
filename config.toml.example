@@ -47,6 +47,14 @@ allow = ["git status", "git log", "git diff", "git show", "git ls-files", "git g
 # F1b: same agent re-reading an unchanged file range gets a short notice (once). Off by default.
 read_dedup = false
 
+# F7: keep a copy of each session's transcript (and subagent transcripts) in the project,
+# so a closed or crashed agent can be resumed with `rtk_mult_agent restore` +
+# `claude --resume <id>` instead of starting over. Costs no tokens: the hooks only copy
+# files and print nothing. The dir gets a .gitignore with `*` (transcripts may hold secrets).
+[checkpoint]
+enabled = false
+dir = ".rma/sessions"
+
 # (planned, M3) Budgets, in estimated tokens of tool output (bytes / 4).
 # [budgets]
 # per_agent_soft = 40000
