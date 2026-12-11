@@ -9,7 +9,7 @@ use install::Scope;
 use rma_core::protocol::{AgentGain, GainQuery, Op};
 use rma_core::{estimate_tokens, Config};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(
@@ -80,6 +80,9 @@ enum Cmd {
         /// One row per agent (default: totals only).
         #[arg(long)]
         by_agent: bool,
+        /// Break down by repository (with --by-agent: repo, session and agent).
+        #[arg(long)]
+        by_repo: bool,
         /// Only this session.
         #[arg(long)]
         session: Option<String>,
@@ -214,9 +217,10 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Status => status(),
         Cmd::Gain {
             by_agent,
+            by_repo,
             session,
             format,
-        } => gain(session, by_agent, format),
+        } => gain(session, by_agent, by_repo, format),
         Cmd::Budget { session, format } => budget(session, format),
         Cmd::Map { max_chars } => {
             let cfg = Config::load_or_default();
@@ -363,6 +367,13 @@ fn daemon(action: DaemonAction) -> Result<i32> {
 }
 
 fn load_gain(session: Option<String>) -> Result<Vec<AgentGain>> {
+    load_gain_q(GainQuery {
+        session_id: session,
+        ..Default::default()
+    })
+}
+
+fn load_gain_q(q: GainQuery) -> Result<Vec<AgentGain>> {
     let db = rma_core::paths::db_file();
     if !db.exists() {
         return Ok(vec![]);
@@ -374,10 +385,7 @@ fn load_gain(session: Option<String>) -> Result<Vec<AgentGain>> {
             eprintln!("note: RTK history correlation skipped: {e}");
         }
     }
-    store.gain(&GainQuery {
-        session_id: session,
-        since_ms: None,
-    })
+    store.gain(&q)
 }
 
 fn short(s: &str, n: usize) -> String {
@@ -394,6 +402,7 @@ fn pct(part: u64, whole: u64) -> String {
 
 fn gain_json(r: &AgentGain) -> serde_json::Value {
     serde_json::json!({
+        "repo": r.repo,
         "session_id": r.session_id,
         "agent": r.agent,
         "agent_type": r.agent_type,
@@ -452,9 +461,33 @@ fn total(rows: &[AgentGain]) -> AgentGain {
     t
 }
 
-fn gain(session: Option<String>, by_agent: bool, format: Format) -> Result<i32> {
-    let rows = load_gain(session)?;
+/// One row per repository: the per-agent rows of each repo summed.
+fn per_repo(rows: &[AgentGain]) -> Vec<AgentGain> {
+    let mut by: std::collections::BTreeMap<Option<String>, Vec<AgentGain>> = Default::default();
+    for r in rows {
+        by.entry(r.repo.clone()).or_default().push(r.clone());
+    }
+    by.into_iter()
+        .map(|(repo, rs)| {
+            let mut t = total(&rs);
+            t.agent = "REPO".into();
+            t.repo = repo;
+            t
+        })
+        .collect()
+}
+
+fn gain(session: Option<String>, by_agent: bool, by_repo: bool, format: Format) -> Result<i32> {
+    let mut rows = load_gain_q(GainQuery {
+        session_id: session,
+        by_repo,
+        ..Default::default()
+    })?;
     let t = total(&rows);
+    if by_repo && !by_agent {
+        rows = per_repo(&rows);
+    }
+    let by_agent = by_agent || by_repo;
     if format == Format::Json {
         let mut out = serde_json::json!({
             "estimates": "all token figures are byte/char counts divided by 4 (no tokenizer)",
@@ -463,7 +496,8 @@ fn gain(session: Option<String>, by_agent: bool, format: Format) -> Result<i32> 
             "total": gain_json(&t),
         });
         if by_agent {
-            out["agents"] = rows.iter().map(gain_json).collect();
+            let key = if by_repo { "rows" } else { "agents" };
+            out[key] = rows.iter().map(gain_json).collect();
         }
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(0);
@@ -477,6 +511,23 @@ fn gain(session: Option<String>, by_agent: bool, format: Format) -> Result<i32> 
     } else {
         vec![&t]
     };
+    let repo_col = |r: &AgentGain| -> String {
+        if !by_repo {
+            return String::new();
+        }
+        let name = match &r.repo {
+            Some(p) => Path::new(p)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.clone()),
+            None if r.agent == "TOTAL" => "ALL".into(),
+            None => "(no repo)".into(),
+        };
+        format!("{:<16} ", short(&name, 16))
+    };
+    if by_repo {
+        print!("{:<16} ", "REPO");
+    }
     println!(
         "{:<9} {:<18} {:<14} {:>6} {:>9} | {:>9} {:>9} {:>5} | {:>5} {:>9} {:>8}",
         "SESSION",
@@ -492,6 +543,7 @@ fn gain(session: Option<String>, by_agent: bool, format: Format) -> Result<i32> 
         "TIME"
     );
     for r in shown {
+        print!("{}", repo_col(r));
         println!(
             "{:<9} {:<18} {:<14} {:>6} {:>9} | {:>9} {:>9} {:>5} | {:>5} {:>9} {:>7.1}s",
             short(&r.session_id, 8),

@@ -463,6 +463,7 @@ fn ledger_post(p: &HookPayload, ctx: &Ctx, cmd: Option<&str>) {
         output_bytes: p.tool_output_bytes(),
         duration_ms: p.duration_ms,
         failed: p.event() == "PostToolUseFailure",
+        cwd: p.cwd.clone(),
     }));
 }
 

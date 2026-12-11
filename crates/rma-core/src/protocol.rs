@@ -196,11 +196,17 @@ pub struct LedgerPost {
     pub output_bytes: Option<u64>,
     pub duration_ms: Option<u64>,
     pub failed: bool,
+    /// The payload's cwd (for the per-repo breakdown when no PreToolUse row exists).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct GainQuery {
     pub session_id: Option<String>,
+    /// Group by repository as well (`gain --by-repo`).
+    #[serde(default)]
+    pub by_repo: bool,
     /// Only rows newer than this (ms since epoch).
     pub since_ms: Option<i64>,
 }
@@ -259,6 +265,9 @@ pub struct BudgetStatus {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AgentGain {
+    /// Repository root (only filled when grouping by repo; `None` = outside any repo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     pub session_id: String,
     pub agent: String,
     pub agent_type: Option<String>,

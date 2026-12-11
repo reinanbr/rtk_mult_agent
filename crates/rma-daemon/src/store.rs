@@ -8,7 +8,18 @@ use rma_core::protocol::{AgentGain, GainQuery, LedgerPost, LedgerPre};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
-const SCHEMA_VERSION: i64 = 5;
+/// Canonical repo root of a cwd (no git spawn), for the per-repo breakdown. A cwd that no
+/// longer exists gives `None`: walking up from it could land in an unrelated outer repo.
+fn repo_of(cwd: Option<&str>) -> Option<String> {
+    let cwd = Path::new(cwd?);
+    if !cwd.is_dir() {
+        return None;
+    }
+    let root = rma_core::cachekey::find_repo_root_fast(cwd)?;
+    Some(root.canonicalize().unwrap_or(root).display().to_string())
+}
+
+const SCHEMA_VERSION: i64 = 6;
 
 pub struct Store {
     conn: Connection,
@@ -134,6 +145,25 @@ impl Store {
                 ALTER TABLE ledger ADD COLUMN served_segments INTEGER NOT NULL DEFAULT 0;
                 PRAGMA user_version = 5;",
             )?;
+        }
+        if version < 6 {
+            // Repository of each call, for `gain --by-repo` (M7). Old rows: from cwd.
+            self.conn.execute_batch(
+                "ALTER TABLE ledger ADD COLUMN repo TEXT;
+                CREATE INDEX IF NOT EXISTS ledger_repo ON ledger (repo);
+                PRAGMA user_version = 6;",
+            )?;
+            let cwds: Vec<String> = self
+                .conn
+                .prepare("SELECT DISTINCT cwd FROM ledger WHERE cwd IS NOT NULL")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for cwd in cwds {
+                self.conn.execute(
+                    "UPDATE ledger SET repo = ?2 WHERE cwd = ?1",
+                    params![cwd, repo_of(Some(&cwd))],
+                )?;
+            }
         }
         Ok(())
     }
@@ -341,8 +371,8 @@ impl Store {
     pub fn ledger_pre(&self, e: &LedgerPre) -> Result<()> {
         self.conn.execute(
             "INSERT INTO ledger (ts_ms, session_id, agent, agent_type, tool_use_id, tool_name, cwd,
-                                 original_cmd, final_cmd, rtk_rewritten, cache_status, pre_ts_ms, cache_note)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?1, ?12)
+                                 original_cmd, final_cmd, rtk_rewritten, cache_status, pre_ts_ms, cache_note, repo)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?1, ?12, ?13)
              ON CONFLICT (session_id, tool_use_id) DO UPDATE SET
                  cwd = excluded.cwd,
                  original_cmd = excluded.original_cmd,
@@ -350,7 +380,8 @@ impl Store {
                  rtk_rewritten = excluded.rtk_rewritten,
                  cache_status = excluded.cache_status,
                  pre_ts_ms = excluded.pre_ts_ms,
-                 cache_note = COALESCE(excluded.cache_note, ledger.cache_note)",
+                 cache_note = COALESCE(excluded.cache_note, ledger.cache_note),
+                 repo = COALESCE(excluded.repo, ledger.repo)",
             params![
                 e.ts_ms,
                 e.session_id,
@@ -364,6 +395,7 @@ impl Store {
                 e.rtk_rewritten,
                 e.cache_status,
                 e.note,
+                repo_of(e.cwd.as_deref()),
             ],
         )?;
         Ok(())
@@ -373,14 +405,16 @@ impl Store {
     pub fn ledger_post(&self, e: &LedgerPost) -> Result<()> {
         self.conn.execute(
             "INSERT INTO ledger (ts_ms, session_id, agent, agent_type, tool_use_id, tool_name,
-                                 final_cmd, post_ts_ms, output_bytes, duration_ms, failed)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?1, ?8, ?9, ?10)
+                                 final_cmd, post_ts_ms, output_bytes, duration_ms, failed, cwd, repo)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?1, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT (session_id, tool_use_id) DO UPDATE SET
                  final_cmd = COALESCE(ledger.final_cmd, excluded.final_cmd),
                  post_ts_ms = excluded.post_ts_ms,
                  output_bytes = excluded.output_bytes,
                  duration_ms = excluded.duration_ms,
-                 failed = excluded.failed",
+                 failed = excluded.failed,
+                 cwd = COALESCE(ledger.cwd, excluded.cwd),
+                 repo = COALESCE(ledger.repo, excluded.repo)",
             params![
                 e.ts_ms,
                 e.session_id,
@@ -392,6 +426,8 @@ impl Store {
                 e.output_bytes.map(|b| b as i64),
                 e.duration_ms.map(|d| d as i64),
                 e.failed,
+                e.cwd,
+                repo_of(e.cwd.as_deref()),
             ],
         )?;
         Ok(())
@@ -514,7 +550,7 @@ impl Store {
     }
 
     pub fn gain(&self, q: &GainQuery) -> Result<Vec<AgentGain>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT session_id, agent, MAX(agent_type), COUNT(*), SUM(rtk_rewritten),
                     SUM(COALESCE(output_bytes, 0)), SUM(tool_name = 'Read'),
                     SUM(cache_status IN ('hit', 'pointer', 'wait')), MIN(ts_ms), MAX(ts_ms),
@@ -524,12 +560,14 @@ impl Store {
                     SUM(CASE WHEN rtk_status = 'matched' THEN rtk_output_tokens ELSE 0 END),
                     SUM(CASE WHEN rtk_status = 'matched' THEN rtk_saved_tokens ELSE 0 END),
                     SUM(rtk_status = 'cached'),
-                    SUM(cache_segments), SUM(served_segments)
+                    SUM(cache_segments), SUM(served_segments), {repo_col}
              FROM ledger
              WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR ts_ms >= ?2)
-             GROUP BY session_id, agent
+             GROUP BY {group}session_id, agent
              ORDER BY MIN(ts_ms)",
-        )?;
+            repo_col = if q.by_repo { "repo" } else { "NULL" },
+            group = if q.by_repo { "repo, " } else { "" },
+        ))?;
         let rows = stmt.query_map(params![q.session_id, q.since_ms], |r| {
             Ok(AgentGain {
                 session_id: r.get(0)?,
@@ -552,6 +590,7 @@ impl Store {
                 rtk_cached_calls: r.get::<_, Option<i64>>(17)?.unwrap_or(0) as u64,
                 cache_segments: r.get::<_, i64>(18)? as u64,
                 served_segments: r.get::<_, i64>(19)? as u64,
+                repo: r.get(20)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -684,7 +723,7 @@ mod tests {
         let s1 = s
             .gain(&GainQuery {
                 session_id: Some("s1".into()),
-                since_ms: None,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(s1.len(), 2);
@@ -798,6 +837,54 @@ mod tests {
         .unwrap();
         let sp = s.spend("s1", "main", now).unwrap();
         assert_eq!((sp.agent, sp.session, sp.global_24h), (100, 100, 300));
+    }
+
+    #[test]
+    fn gain_by_repo_groups_by_the_cwd_repository() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        for d in [&a, &b] {
+            std::fs::create_dir(d.path().join(".git")).unwrap();
+        }
+        let sub = a.path().join("src");
+        std::fs::create_dir(&sub).unwrap();
+        let s = Store::open_in_memory().unwrap();
+        let mut p = pre("s1", "main", "t1", 1);
+        p.cwd = Some(sub.display().to_string());
+        s.ledger_pre(&p).unwrap();
+        let mut q = post("s1", "main", "t2", 40, 2);
+        q.cwd = Some(b.path().display().to_string());
+        q.tool_name = "Read".into();
+        s.ledger_post(&q).unwrap();
+        let g = s
+            .gain(&GainQuery {
+                by_repo: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let repos: Vec<_> = g.iter().map(|r| r.repo.clone().unwrap()).collect();
+        assert_eq!(repos.len(), 2, "same session, two repos: two rows");
+        assert_eq!(
+            repos[0],
+            a.path().canonicalize().unwrap().display().to_string(),
+            "a subdirectory counts for its repo"
+        );
+        let mut gone = post("s1", "main", "t3", 1, 3);
+        gone.cwd = Some(sub.join("deleted/dir").display().to_string());
+        s.ledger_post(&gone).unwrap();
+        let g = s
+            .gain(&GainQuery {
+                by_repo: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            g.iter().any(|r| r.repo.is_none()),
+            "missing cwd: unknown repo"
+        );
+        let flat = s.gain(&GainQuery::default()).unwrap();
+        assert_eq!(flat.len(), 1);
+        assert_eq!(flat[0].repo, None);
     }
 
     #[test]
