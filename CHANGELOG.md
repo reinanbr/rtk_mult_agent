@@ -6,6 +6,20 @@ Versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- M5: reproducible benchmark (`scripts/bench.sh`, `bench-lib.sh`, `bench-report.py`):
+  no tools / RTK / RTK + rma, single- and multi-agent workloads, N runs, cost caps;
+  first results in `bench/` (no measurable savings on small tasks; reasons in README).
+- M5: `docs/PROXY_DESIGN.md` (phase-2 API proxy, design only).
+- M5: the ledger records why a Bash call was not wrapped (`compound`, `not-allowed`,
+  `not-cacheable`, …) in `cache_note`.
+- M5: `scripts/probe-m5.sh` (map injection and handoff, verified live).
+
+### Fixed
+- Unix socket paths longer than `sun_path` made `rmad` fail to bind and every hook fail
+  open silently; long paths now map to a private short directory. Fatal `rmad` errors are
+  logged.
+
+### Added (earlier milestones)
 - M0: `docs/VERIFIED_ASSUMPTIONS.md` (Claude Code hook events, payloads and capabilities;
   RTK hook, rewrite, tracking and licensing), with sanitized recorded payloads from
   Claude Code 2.1.345 and `scripts/probe-hooks.sh` to re-verify them.

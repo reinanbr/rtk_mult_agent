@@ -167,9 +167,24 @@ Prints the rewrite, exit codes: `0` rewritten + allow rules cover it, `1` no rew
   denial; in default mode, a prompt. Hence the wrap policy in ARCHITECTURE §4d.
 - `rtk_mult_agent mcp` works with Claude Code (`claude -p --strict-mcp-config`, haiku):
   the tool is discovered through tool search, called, and its text result used.
-- Not yet verified live: `SubagentStart` `additionalContext` reaching the subagent
-  (documented [DOC]); the parent receiving the *rewritten* report after a `SubagentStop`
-  block (the M0 probe shows the subagent's new final message, not the parent's view).
+
+### M5 checks [PROBE] (Claude Code 2.1.345, `scripts/probe-m5.sh`)
+- `SubagentStart` `additionalContext` reaches the subagent; it sees it prefixed with
+  `SubagentStart hook additional context:`.
+- After a `SubagentStop` block, the **parent** receives the rewritten report (sections,
+  284 chars in the probe). With a tiny `max_tokens` (60) the rewrite dropped the substance
+  of the answer: the budget must leave room for content (default 800).
+- Subagent transcripts (`agent_transcript_path`) carry real `usage` on each assistant
+  message, plus `agentId`; a message can appear more than once (dedup by message id).
+  Undocumented format, but enough for real per-agent token counts without a proxy.
+- Project-settings `permissions.allow` is **ignored in an untrusted workspace** ("this
+  workspace has not been trusted"); hooks from project/local settings still run. The
+  benchmark passes the same rules with `--allowedTools`.
+- Benchmark (haiku, 2026-12-11): agents chain shell commands heavily; all 31 Bash calls in
+  the rma runs were chains, so none was cacheable. RTK writes one history row per rewritten
+  segment, which makes chained calls ambiguous for attribution.
+- Unix socket paths are limited to ~104–108 bytes: a long `RMA_HOME`/`XDG_RUNTIME_DIR`
+  made `rmad` fail to bind (fixed: deterministic short fallback path).
 
 ## 6. How we chain with RTK (the plan)
 
@@ -187,12 +202,12 @@ Claude Code PreToolUse(Bash) ──▶ rma hook (only Bash rewriter)
 - `rtk hook claude` is used rather than `rtk rewrite` because it carries RTK's full behaviour (pipelines, swaps, fish handling, permission logic). `rtk rewrite` is the fallback for `rtk-oss`/older versions if needed.
 - Risk: re-running `rtk init -g` re-adds a `Bash` entry → two rewriters race again. `rtk_mult_agent doctor` detects this; `init` is idempotent and repairs it.
 
-## 7. Open items to verify during M1–M4
+## 7. Open items
 
 1. Does `rtk hook check` warn when RTK's entry is narrowed to `Read`? (M1)
 2. Does Claude see the rewritten command anywhere (transcript / tool_use block)? Affects how short the wrapper must be. (M1)
-3. Which `cwd` does the payload carry after a `cd` inside the persistent Bash shell? We avoid depending on it by computing the cache key inside `rma exec` from `$PWD`. (M2)
+3. Which `cwd` does the payload carry after a `cd` inside the persistent Bash shell? **Designed around** (M2): the cache key is computed inside `rma exec` from the real `$PWD`; only repo attribution of writers uses the payload `cwd`.
 4. `PostToolUse` timing for `run_in_background: true` Bash calls (fires at launch?). Affects write-window tracking. (M2)
-5. Do subagent transcripts (`agent_transcript_path`) carry per-message `usage`? Would give real token counts before the proxy. Transcript format is not a documented API. (M3)
+5. ~~Do subagent transcripts carry per-message `usage`?~~ **Answered in M5: yes** (see M5 checks).
 6. `PostCompact` / `SessionStart(compact)` inside a subagent: does it carry `agent_id`? (M2, for the "seen" reset)
-7. `SubagentHandback` path under auto mode (documented, not probed). (M4)
+7. `SubagentHandback` path under auto mode (documented, not probed). Implemented (deny once per agent, M4) and unit-tested; still not probed live.

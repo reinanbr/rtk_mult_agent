@@ -86,10 +86,44 @@ The daemon starts on demand and exits after 30 idle minutes. See
 - **A shared cache saves time across agents, not tokens.** When agent B gets agent A's
   cached output, B still reads it. Token savings come from same-agent repeats, the shared
   map, handoffs and the findings board ([STRATEGY.md §2](docs/STRATEGY.md)).
+- **Chained commands are not cached** (`a && b | c`): only single simple read-only
+  commands are. Agents chain a lot (see the benchmark); this is the first M6 item.
+- **Handoff compression does not apply to independent sessions**: they don't report to a
+  parent. Only Claude Code is supported; Codex and Cursor are not.
 - Hooks don't see `@file` mentions or commands injected by skills.
 - A project-level install next to a global RTK hook races (see above). Use `--global` for
   deterministic behaviour.
 - Windows is out of scope for now: the daemon uses Unix sockets.
+
+## Benchmark (M5): no measurable savings yet
+
+Haiku, 3 runs per cell, total cost US$0.16 ([bench/](bench/README.md)). Mean (min–max):
+
+| workload | config | cost USD | input tokens | wall s |
+|---|---|---|---|---|
+| single | none | 0.0039 (0.0038–0.0040) | 63,430 (62,839–63,967) | 7 |
+| single | rtk | 0.0041 (0.0038–0.0043) | 72,337 (61,937–88,597) | 8 |
+| single | rma | 0.0034 (0.0032–0.0038) | 63,639 (62,283–64,594) | 7 |
+| multi (3 subagents) | none | 0.0143 (0.0130–0.0162) | 35,764 (26,011–40,707) | 15 |
+| multi (3 subagents) | rtk | 0.0135 (0.0134–0.0136) | 40,752 (40,673–40,812) | 22 |
+| multi (3 subagents) | rma | 0.0140 (0.0127–0.0148) | 40,899 (40,598–41,205) | 22 |
+
+All 18 answers passed the keyword check. Read it plainly:
+
+- **The differences are noise.** The ranges overlap, and these tasks are too small (1–11 shell
+  calls) for tool output to dominate the bill: most input is the system prompt, which is
+  served from the prompt cache.
+- **rma's cache served nothing.** Every one of the 31 Bash calls in the rma runs was a
+  chained command (`rtk git status && git ls-files | head -100 && rtk rg …`). rma caches
+  single simple commands only, so none was eligible. The subagents did repeat
+  `git status` and `git ls-files`, but inside different chains.
+- **RTK attribution was mostly ambiguous** for the same reason: one chained call produces
+  several RTK history rows (1 matched, 20 ambiguous, 1 unmatched out of 22 rewritten multi-agent calls).
+- Hooks add no visible latency in the single workload; the multi `none` runs were faster
+  partly because the model sometimes answered without delegating (1 turn).
+
+Next steps follow from this: caching read-only segments of chained commands (M6) and the
+multi-session scenarios below, before any savings claim.
 
 ## Roadmap
 
@@ -100,7 +134,9 @@ The daemon starts on demand and exits after 30 idle minutes. See
 | M2 | Shared command cache, in-flight dedup, invalidation, same-agent repeat pointers; session checkpoints | done |
 | M3 | `gain --by-agent` (RTK vs rma savings), per-agent budgets | done |
 | M4 | Subagent handoff, shared repo map, MCP server (map, board, handoff, recall, cached bulk-read), secret handling | done |
-| M5 | Reproducible benchmark (no tools / RTK / RTK + rma), docs, proxy design | next |
+| M5 | Reproducible benchmark (no tools / RTK / RTK + rma), docs, proxy design | done |
+| M6 | Independent sessions on the same repo: global/daily budgets, cross-session invalidation test, shared map cache, opt-in content-keyed worktree cache, chained-command caching, N-session benchmark | next |
+| M7 | Sessions on different repos: dependency-store content cache, cross-repo map, repo-independent allowlisted cache, `gain --by-repo`, N-repo benchmark | planned |
 
 ## Licence
 

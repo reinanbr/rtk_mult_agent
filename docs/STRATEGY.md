@@ -131,3 +131,50 @@ Changes against the brief are marked **new**. Each needs your OK at its mileston
 - **M4, F4/F5 + MCP (new):** `rma-mcp` crate with map/board/handoff/recall/budget. SubagentStop enforcement. Secret redaction for shared entries (**new**, idea 6).
 - **M4+, R5 shared delegation (new):** single-flight + cache around `rtk bulk-read`, only when the user's RTK has a delegation upstream configured.
 - **M5:** bench (no tools / RTK / RTK + rma, single- and multi-channel scenarios, real `usage` where available, N > 1 runs), docs, PROXY_DESIGN.md.
+
+## 7. Independent concurrent sessions (addendum, M6–M7)
+
+Several Claude Code terminals open at once share one `rmad` per user (the socket lives in
+the per-user runtime dir), so the daemon already sees every session. Each session needs
+the hook installed: project install per repo, or `rma init --global` (opt-in; it narrows
+RTK's entry, keeps a backup and uninstalls exactly). Only Claude Code is supported;
+Codex and Cursor have hook systems but are not verified, so nothing is claimed for them.
+
+What carries over from subagents, and what doesn't:
+
+| Mechanism | Subagents of one session | Independent sessions, same repo | Different repos |
+|---|---|---|---|
+| Command cache (scope `repo`) | yes | yes, same key = same repo state | ~none: the key includes the repo |
+| Invalidation | global per repo | global per repo (epochs are not per session) | n/a |
+| Same-agent pointer | yes | per agent of each session | per agent |
+| Handoff compression (F4) | yes | **does not apply**: independent sessions don't report to a parent | does not apply |
+| Repo map (F5) | yes | shared when the repo state is the same (M6) | cross-repo map of dependencies (M7) |
+| Ledger / budgets | per agent and session | + global (daily) budget (M6) | + per-repo breakdown (M7) |
+
+**M6, same repo.** Global daily budget across sessions; a test that a write in one session
+invalidates the other sessions' entries; a shared map cache keyed by repo state; an opt-in
+`content` key mode so identical git worktrees (same HEAD and the same dirty contents) share
+results; a benchmark scenario with N independent sessions, its hit rate reported apart.
+
+Key modes and their risks:
+- `path` (default): the key includes the absolute cwd and repo root. Two worktrees never
+  share. Safe, and loses nothing when paths appear in the output.
+- `content` (opt-in): the key uses HEAD plus a hash of the dirty and untracked *contents*
+  in place of absolute paths. Risks: outputs that embed absolute paths (errors, `pwd`,
+  `rg` with absolute arguments) would show the other worktree's path, so commands with an
+  absolute-path argument stay path-keyed; ignored files (build output) differ between
+  worktrees and aren't hashed, which is why ignored scopes are refused as in path mode.
+
+**M7, different repos.** The repo-state cache gives about nothing here, and the docs and
+benchmark say so. Only what saves or controls tokens:
+- A content-addressed cache for reads and greps inside dependency stores
+  (`~/.cargo/registry`, Go module cache, npm/pnpm stores, `vendor/`): the key is the
+  content hash of the files read, so two repos reading the same crate version share.
+- A cross-repo map: when repo B depends on repo A (Cargo path/git deps, go.mod `replace`,
+  package.json `file:`/`workspace:`, or configured), sessions in B can get A's map.
+- A repo-independent command cache (`--version`, `--help`, `docker ps`, `kubectl get`, `gh`
+  queries, `npm view`) behind an explicit allowlist with a short TTL, and a header that
+  states its age. Volatile entries (`docker ps`, `kubectl`) are opt-in.
+- `gain --by-repo`, and global budgets across repos.
+- A benchmark scenario with N sessions on N repos, its (likely low) hit rate reported
+  separately and never mixed with same-repo numbers.
