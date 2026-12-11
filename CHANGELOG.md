@@ -21,5 +21,15 @@ Versions follow [SemVer](https://semver.org/).
 - M1: `init` / `uninstall` (project `.claude/settings.local.json` by default, `--global`
   opt-in, `--dry-run`, byte-exact restore or surgical removal), `doctor`, `status`,
   `gain` (table / JSON), `daemon start|stop|restart|status`.
+- M2: shared cross-agent cache for read-only Bash commands (`rma exec` wrapper inserted by
+  the hook after RTK's rewrite): content-based key computed before and after each run,
+  repo epochs and write windows (Bash writers, Edit/Write/NotebookEdit), TTL, in-flight
+  dedup, `[rma cache hit: …]` header on every served result, same-agent "unchanged"
+  pointer (once, reset on compaction), scopes agent/session/repo.
+- M2: F1b same-agent Read dedup (`cache.read_dedup`, off by default).
+- M2: `gain` shows cache-served calls, pointer-saved bytes and command time saved.
+- M2: `init` installs `PreToolUse`/`PostToolUse`/`PostToolUseFailure` for
+  `Bash|Edit|Write|NotebookEdit|Read`, plus `PreCompact` and `SessionStart`; upgrades
+  M1 entries in place. Daemon protocol and DB schema v2.
 - CI: fmt, clippy `-D warnings`, tests on Linux and macOS (integration tests use `rtk-oss`
   when available).

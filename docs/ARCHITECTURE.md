@@ -1,4 +1,4 @@
-# rtk_mult_agent — architecture (M0 draft)
+# rtk_mult_agent — architecture
 
 Facts this design relies on are in [VERIFIED_ASSUMPTIONS.md](VERIFIED_ASSUMPTIONS.md); section
 references like (§4) point there.
@@ -60,23 +60,59 @@ path is sync std + a blocking socket client, only the daemon uses tokio.
 - Repo identity = `git rev-parse --show-toplevel` (+ worktree path). Non-git directories are never cached.
 - SQLite tables (sketch): `ledger`, `cache_entries`, `repo_epochs`, `budgets_state`, `agents`, `seen` (agent ↔ cache entry delivered), `maps`.
 
-## 4. F1 cache key and invalidation (design, refined in M2)
+## 4. F1 cache: what is cached, key, invalidation (as built in M2)
 
-Key = BLAKE3 over:
-1. normalized argv of the **final** command (after RTK rewrite) — only single simple commands are cacheable; any `&&`, `|`, `;`, `$(…)`, redirect, env prefix → bypass;
-2. canonical `$PWD`;
-3. repo toplevel + `git rev-parse HEAD` + current branch/ref;
-4. hash of `git status --porcelain=v2 -z --untracked-files=all`;
-5. hash of (path, size, mtime_ns, inode, content hash) for every modified/untracked file;
-6. for every explicit path argument: (path, size, mtime_ns, inode) — covers **gitignored** files, which (4)/(5) don't see;
-7. relevant env (`RMA_KEY_ENV` list, default `LANG`, `LC_ALL`, `NO_COLOR`, `GIT_*`) + rtk version.
+**Where.** The hook can't return a result, so `PreToolUse` replaces RTK's rewritten command
+with `<abs path>/rma exec --session S --agent A --tool-use T [--agent-type X] -- <rtk cmd>`
+(rest of RTK's JSON, other `tool_input` fields and its `permissionDecision` kept).
+Wrapped only if all hold: RTK rewrote it; RTK's decision is `allow` or unset (RTK already
+applied the user's deny/ask rules); a single simple command (`cmdline::parse`: no
+operators, `$(…)`, backticks, subshells, heredocs, non-trivial redirects); the logical argv
+(leading `rtk` stripped) is on the read-only allowlist with per-command flag checks
+(`cmdline::cacheable`); `cwd` is inside a git repo; not `run_in_background`.
+`rma exec` re-checks the argv **after shell expansion**.
 
-Invalidation is layered (any one of these is sufficient; we do all of them):
-- **Repo epoch**: every non-cacheable Bash command and every `Edit`/`Write`/`NotebookEdit` bumps the repo's epoch at PreToolUse **and again** at PostToolUse/PostToolUseFailure; the epoch is part of the stored entry, so the write window (Pre→Post) can't serve or store stale results. A run whose epoch changed between start and finish is **not stored**.
-- **Content key**: (4)–(6) catch writes we never saw (editor, external process, background jobs).
-- **TTL** (default 120 s) as a backstop.
-- Commands that recurse into possibly-ignored trees (`grep -r`, `rg`, `find`, `ls -R`, `tree`) are cached only when a `.gitignore`d path can't be inside their scope, or when `rg`/`git grep` are used with ignore rules on; otherwise bypass. (Conservative default, revisit with benchmarks.)
-- Background Bash (`run_in_background: true`) that isn't cacheable marks the repo **volatile** until it finishes (or for the session if we can't observe the end, see open item §7.4).
+**Key** (`cachekey::compute`, computed in `rma exec` before *and* after the run):
+BLAKE3 over argv, canonical cwd, repo root, an env subset (`LANG`, `LC_*`, `NO_COLOR`,
+`COLUMNS`, `TERM`, `TZ`, `HOME`, `PATH`, `GIT_*`, `RTK_*`), stat of the executable and of
+RTK's config dir, `git status --porcelain=v2 -z --branch --untracked-files=all`, stat of
+every dirty path; plus per input class: *GitState* (all refs, git config stats,
+`check-ignore` of path args), *Files* (stat of each path arg), *Listing* (stat of each
+entry of the listed dirs), *Recursive* (refuses scopes containing ignored entries or
+`.git`, then directory mtimes). Any error → bypass (the command runs, nothing stored).
+
+**Daemon state** (`rma-daemon/src/cache.rs`): per repo an epoch and the writers in
+flight; in-flight runs keyed by (scope, key) with their waiters; per (session, agent,
+entry) what the agent received; per session a compaction generation. Entries live in
+SQLite (`cache_entries`), but are wiped at daemon start because epochs are in memory.
+
+**Rules.**
+- Writers: a non-read-only Bash command opens a write window at `PreToolUse` and closes
+  it at `PostToolUse(Failure)`, bumping the repo epoch at both. `Edit`/`Write`/
+  `NotebookEdit` open/close a window without an epoch bump (the content key sees their
+  effect). While any window is open: no serving, no storing. Windows expire after
+  `writer_timeout_secs` (lost Post event). A background writer makes the repo volatile
+  for `background_volatile_secs`.
+- Store only if: exit 0 (or 1 for grep/rg = no match), size ≤ `max_output_bytes`, key
+  after run == key before, epoch unchanged and no window opened meanwhile.
+- Serve only if: same scope, same key, entry epoch == current epoch, age ≤ `ttl_secs`.
+- In-flight dedup: a second identical request waits for the leader (same socket
+  connection carries begin/end; if the leader disconnects without `CacheEnd`, waiters
+  run the command themselves).
+- Never silent: every served result starts with `[rma cache hit: …]`.
+- Same-agent pointer (`repeat = "pointer"`): if this agent already received this exact
+  entry in the current compaction generation, print a one-line notice instead of the
+  output — once; the next identical call gets the full output. Outputs ≤ 300 bytes are
+  re-sent (a pointer wouldn't be smaller). `PreCompact` and `SessionStart`
+  (compact/clear/resume/fork) reset pointers.
+- Scopes: `agent` (only same agent), `session`, `repo` (default; cross-session).
+- F1b read dedup (`read_dedup`, default off): `PreToolUse Read` of the same path+range
+  with an unchanged stat signature, already delivered to this agent in this generation →
+  deny with a factual reason, once.
+
+**Savings accounting.** A cross-agent hit saves command time (`saved_ms`), not tokens —
+the receiving agent still reads the output. Tokens are saved only by pointers
+(`pointer_saved_bytes`). Both are shown by `gain`, labelled as estimates.
 
 ## 5. Failure model
 
