@@ -97,6 +97,13 @@ enum Cmd {
         #[arg(long)]
         project: Option<PathBuf>,
     },
+    /// Print the shared repo map (F5) for the current repo.
+    Map {
+        #[arg(long)]
+        max_chars: Option<usize>,
+    },
+    /// Stdio MCP server (register with: claude mcp add rma -- rtk_mult_agent mcp).
+    Mcp,
     /// Per-agent tool-output spend against the [budgets] limits (F3).
     Budget {
         #[arg(long)]
@@ -206,6 +213,20 @@ fn run(cli: Cli) -> Result<i32> {
             format,
         } => gain(session, by_agent, format),
         Cmd::Budget { session, format } => budget(session, format),
+        Cmd::Map { max_chars } => {
+            let cfg = Config::load_or_default();
+            let cwd = std::env::current_dir()?;
+            let root = rma_core::cachekey::find_repo_root_fast(&cwd)
+                .ok_or_else(|| anyhow::anyhow!("not inside a git repository"))?;
+            let m = rma_map::build(&root, max_chars.unwrap_or(cfg.map.max_chars))?;
+            print!("{}", m.text);
+            Ok(0)
+        }
+        Cmd::Mcp => {
+            let cfg = Config::load_or_default();
+            rma_mcp::serve(cfg, std::io::stdin().lock(), std::io::stdout().lock())?;
+            Ok(0)
+        }
         Cmd::Sessions { project } => sessions(project),
         Cmd::Restore { session, project } => restore(session, project),
         Cmd::Daemon { action } => daemon(action),

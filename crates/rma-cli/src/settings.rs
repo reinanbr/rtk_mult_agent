@@ -11,8 +11,9 @@ use serde_json::{json, Map, Value};
 
 /// Events and matcher our hook is installed on (M1).
 /// Tools whose calls we see: Bash (RTK chaining, cache, writers), edits (write windows),
-/// Read (F1b read dedup; a no-op unless `cache.read_dedup` is on).
-pub const TOOL_MATCHER: &str = "Bash|Edit|Write|NotebookEdit|Read";
+/// Read (ledger, budgets, F1b read dedup).
+/// SubagentHandback (auto mode) for F4.
+pub const TOOL_MATCHER: &str = "Bash|Edit|Write|NotebookEdit|Read|SubagentHandback";
 
 /// (event, matcher) pairs we install. `None` = no matcher (event has no tool).
 pub const OUR_ENTRIES: &[(&str, Option<&str>)] = &[
@@ -21,6 +22,8 @@ pub const OUR_ENTRIES: &[(&str, Option<&str>)] = &[
     ("PostToolUseFailure", Some(TOOL_MATCHER)),
     ("PreCompact", None),
     ("SessionStart", None),
+    // F5 map injection (no-op unless `map.inject` is set).
+    ("SubagentStart", None),
     // F7 checkpoints (no-ops unless `checkpoint.enabled`; we never print on these, which
     // matters for UserPromptSubmit, whose stdout would be added to the context).
     ("UserPromptSubmit", None),

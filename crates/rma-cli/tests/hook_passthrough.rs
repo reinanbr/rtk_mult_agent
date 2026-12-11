@@ -509,3 +509,144 @@ fn real_rtk_history_correlation() {
     assert_eq!(sub.rtk_matched_calls, 1, "{g:?}");
     assert!(sub.rtk_input_tokens > 0);
 }
+
+// ---------------------------------------------------------------- M4: MCP server
+
+fn mcp(
+    h: &Harness,
+    project: &Path,
+    path_prefix: Option<&Path>,
+    msgs: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    let mut path = std::env::var("PATH").unwrap_or_default();
+    if let Some(p) = path_prefix {
+        path = format!("{}:{path}", p.display());
+    }
+    let mut child = Command::new(RMA)
+        .arg("mcp")
+        .current_dir(project)
+        .env("PATH", path)
+        .env("RMA_HOME", h.home())
+        .env("RMA_CONFIG", h.home().join("config.toml"))
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for m in msgs {
+        writeln!(stdin, "{m}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn call(id: u64, name: &str, args: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}})
+}
+
+fn tool_text(v: &serde_json::Value) -> &str {
+    v["result"]["content"][0]["text"].as_str().unwrap()
+}
+
+#[test]
+fn mcp_board_shared_between_calls_and_secrets_redacted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let h = Harness::with_config("/nonexistent", "");
+    let out = mcp(
+        &h,
+        &r,
+        None,
+        &[
+            serde_json::json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            call(
+                1,
+                "rma_board_post",
+                serde_json::json!({"topic": "bug", "text": "parser.rs:42 panics; key AKIAIOSFODNN7EXAMPLE"}),
+            ),
+        ],
+    );
+    assert_eq!(out.len(), 2, "notification gets no reply");
+    assert!(tool_text(&out[1]).contains("1 secret-like value(s) redacted"));
+    // A second MCP session (another agent) sees it.
+    let out = mcp(
+        &h,
+        &r,
+        None,
+        &[call(
+            2,
+            "rma_board_query",
+            serde_json::json!({"topic": "bug"}),
+        )],
+    );
+    let t = tool_text(&out[0]);
+    assert!(
+        t.contains("parser.rs:42 panics") && t.contains("[REDACTED]") && !t.contains("AKIA"),
+        "{t}"
+    );
+}
+
+#[test]
+fn mcp_bulk_read_is_cached_until_a_file_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let counter = tmp.path().join("runs");
+    // Fake `rtk bulk-read`: count runs, answer with the question and file contents.
+    std::fs::write(
+        bin.join("rtk"),
+        format!(
+            "#!/bin/sh\necho run >> '{}'\nshift; shift; q=\"$1\"; shift\necho \"answer to $q:\"; cat \"$@\"\n",
+            counter.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("rtk"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(r.join("notes.md"), "v1\n").unwrap();
+    let h = Harness::with_config("/nonexistent", "[rtk]\n");
+    // [rtk] binary defaults to "rtk" on PATH (the harness's own rtk setting is overridden below).
+    std::fs::write(
+        h.home().join("config.toml"),
+        "[daemon]\nautostart = false\n",
+    )
+    .unwrap();
+    let args = serde_json::json!({"question": "what version?", "paths": ["notes.md"]});
+    let first = mcp(
+        &h,
+        &r,
+        Some(&bin),
+        &[call(1, "rma_bulk_read", args.clone())],
+    );
+    assert!(tool_text(&first[0]).starts_with("answer to what version?:\nv1"));
+    let second = mcp(
+        &h,
+        &r,
+        Some(&bin),
+        &[call(2, "rma_bulk_read", args.clone())],
+    );
+    assert!(tool_text(&second[0]).starts_with("[rma cache hit: same bulk-read answer"));
+    assert!(tool_text(&second[0]).ends_with("v1\n"));
+    assert_eq!(
+        std::fs::read_to_string(&counter).unwrap().lines().count(),
+        1
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(r.join("notes.md"), "v2 changed\n").unwrap();
+    let third = mcp(&h, &r, Some(&bin), &[call(3, "rma_bulk_read", args)]);
+    assert!(
+        tool_text(&third[0]).contains("v2 changed"),
+        "file changed: re-run"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&counter).unwrap().lines().count(),
+        2
+    );
+}
