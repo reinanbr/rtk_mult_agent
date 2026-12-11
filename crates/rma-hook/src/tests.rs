@@ -134,6 +134,7 @@ fn not_wrapped_when_rtk_did_not_rewrite_or_asked_or_not_cacheable() {
     for (rtk_out, cmd) in [
         (String::new(), "git status"), // no rewrite (e.g. deny rule)
         (rtk_rewrite("rtk git status", Some("ask")), "git status"), // ask
+        (rtk_rewrite("rtk git status", None), "git status"), // left to the host
         (
             rtk_rewrite("rtk git status | head", None),
             "git status | head",
@@ -147,9 +148,31 @@ fn not_wrapped_when_rtk_did_not_rewrite_or_asked_or_not_cacheable() {
 }
 
 #[test]
+fn undecided_rewrite_is_wrapped_only_when_permissions_are_bypassed() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo();
+    let cfg = cfg_with(fake_rtk(
+        dir.path(),
+        &rtk_rewrite("rtk git status", None),
+        0,
+    ));
+    let mut p: Value = serde_json::from_str(&pre(r.path(), "git status")).unwrap();
+    for (mode, wrapped) in [
+        ("default", false),
+        ("auto", false),
+        ("dontAsk", false),
+        ("bypassPermissions", true),
+    ] {
+        p["permission_mode"] = mode.into();
+        let out = run(&p.to_string(), &cfg, &Recorder::default());
+        assert_eq!(updated_command(&out).contains(" exec "), wrapped, "{mode}");
+    }
+}
+
+#[test]
 fn not_wrapped_outside_a_repo_or_in_background_or_when_disabled() {
     let dir = tempfile::tempdir().unwrap();
-    let rtk_out = rtk_rewrite("rtk git status", None);
+    let rtk_out = rtk_rewrite("rtk git status", Some("allow"));
     let cfg = cfg_with(fake_rtk(dir.path(), &rtk_out, 0));
     let no_repo = tempfile::tempdir().unwrap();
     let out = run(

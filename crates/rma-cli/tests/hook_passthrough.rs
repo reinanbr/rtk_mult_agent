@@ -413,6 +413,9 @@ fn real_rtk_wrapped_command_end_to_end() {
     let mut payload: serde_json::Value =
         serde_json::from_str(&pre("git status", None, "t1")).unwrap();
     payload["cwd"] = r.display().to_string().into();
+    // No allow rules in this environment: RTK leaves the decision unset, so wrapping
+    // happens only with permissions bypassed.
+    payload["permission_mode"] = "bypassPermissions".into();
     let hook = h.hook(&payload.to_string());
     let v: serde_json::Value = serde_json::from_slice(&hook.stdout).unwrap();
     let cmd = v["hookSpecificOutput"]["updatedInput"]["command"]

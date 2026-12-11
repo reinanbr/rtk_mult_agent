@@ -243,10 +243,15 @@ fn try_wrap(p: &HookPayload, rtk_out: &HookOutput, ctx: &Ctx) -> Option<Vec<u8>>
     }
     let mut v: Value = serde_json::from_slice(&rtk_out.stdout).ok()?;
     let hso = v.get_mut("hookSpecificOutput")?;
-    // RTK checks the user's deny/ask rules: wrap only what it allowed or left to the host.
+    // Claude Code evaluates permission rules against the *rewritten* command. Wrapping a
+    // call whose decision is left to the host would make the user approve
+    // `rma exec … -- rtk …` (or get it denied in auto/dontAsk mode). So wrap only when RTK
+    // allowed it (the user's allow rules cover the original command), or when permissions
+    // are bypassed anyway. We never emit `allow` ourselves.
     match hso.get("permissionDecision").and_then(Value::as_str) {
-        None | Some("allow") => {}
-        Some(_) => return None,
+        Some("allow") => {}
+        None if p.permission_mode.as_deref() == Some("bypassPermissions") => {}
+        _ => return None,
     }
     let final_cmd = hso
         .get("updatedInput")?
