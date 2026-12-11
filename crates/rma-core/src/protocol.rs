@@ -176,8 +176,11 @@ pub struct LedgerPre {
     pub final_cmd: Option<String>,
     /// True when RTK rewrote the command.
     pub rtk_rewritten: bool,
-    /// `hit`, `miss`, `wait`, `bypass` (only `bypass` until M2).
+    /// `wrapped` or `bypass` at pre time; the daemon later records hit/miss/wait.
     pub cache_status: String,
+    /// Why a call was not wrapped (`compound`, `not-allowed`, …); stored in `cache_note`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

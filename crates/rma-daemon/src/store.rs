@@ -320,15 +320,16 @@ impl Store {
     pub fn ledger_pre(&self, e: &LedgerPre) -> Result<()> {
         self.conn.execute(
             "INSERT INTO ledger (ts_ms, session_id, agent, agent_type, tool_use_id, tool_name, cwd,
-                                 original_cmd, final_cmd, rtk_rewritten, cache_status, pre_ts_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?1)
+                                 original_cmd, final_cmd, rtk_rewritten, cache_status, pre_ts_ms, cache_note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?1, ?12)
              ON CONFLICT (session_id, tool_use_id) DO UPDATE SET
                  cwd = excluded.cwd,
                  original_cmd = excluded.original_cmd,
                  final_cmd = COALESCE(ledger.final_cmd, excluded.final_cmd),
                  rtk_rewritten = excluded.rtk_rewritten,
                  cache_status = excluded.cache_status,
-                 pre_ts_ms = excluded.pre_ts_ms",
+                 pre_ts_ms = excluded.pre_ts_ms,
+                 cache_note = COALESCE(excluded.cache_note, ledger.cache_note)",
             params![
                 e.ts_ms,
                 e.session_id,
@@ -341,6 +342,7 @@ impl Store {
                 e.final_cmd,
                 e.rtk_rewritten,
                 e.cache_status,
+                e.note,
             ],
         )?;
         Ok(())

@@ -314,14 +314,21 @@ pub fn wrap(rma_bin: &Path, p: &HookPayload, final_cmd: &str) -> String {
     w
 }
 
-/// Decide whether RTK's rewrite can be wrapped; returns the new hook stdout if so.
-fn try_wrap(p: &HookPayload, rtk_out: &HookOutput, ctx: &Ctx) -> Option<Vec<u8>> {
+/// Decide whether RTK's rewrite can be wrapped: the new hook stdout, or why not (recorded
+/// in the ledger so a benchmark can explain its hit rate).
+fn try_wrap(p: &HookPayload, rtk_out: &HookOutput, ctx: &Ctx) -> Result<Vec<u8>, &'static str> {
     let cache = &ctx.cfg.cache;
-    if !cache.enabled || rtk_out.code != 0 || p.run_in_background() {
-        return None;
+    if !cache.enabled {
+        return Err("cache-off");
     }
-    let mut v: Value = serde_json::from_slice(&rtk_out.stdout).ok()?;
-    let hso = v.get_mut("hookSpecificOutput")?;
+    if rtk_out.code != 0 {
+        return Err("rtk-error");
+    }
+    if p.run_in_background() {
+        return Err("background");
+    }
+    let mut v: Value = serde_json::from_slice(&rtk_out.stdout).map_err(|_| "no-rewrite")?;
+    let hso = v.get_mut("hookSpecificOutput").ok_or("no-rewrite")?;
     // Claude Code evaluates permission rules against the *rewritten* command. Wrapping a
     // call whose decision is left to the host would make the user approve
     // `rma exec … -- rtk …` (or get it denied in auto/dontAsk mode). So wrap only when RTK
@@ -330,19 +337,23 @@ fn try_wrap(p: &HookPayload, rtk_out: &HookOutput, ctx: &Ctx) -> Option<Vec<u8>>
     match hso.get("permissionDecision").and_then(Value::as_str) {
         Some("allow") => {}
         None if p.permission_mode.as_deref() == Some("bypassPermissions") => {}
-        _ => return None,
+        _ => return Err("not-allowed"),
     }
     let final_cmd = hso
-        .get("updatedInput")?
-        .get("command")?
-        .as_str()?
+        .get("updatedInput")
+        .and_then(|u| u.get("command"))
+        .and_then(Value::as_str)
+        .ok_or("no-rewrite")?
         .to_string();
     let parsed = cmdline::parse(&final_cmd);
-    let seg = parsed.single_simple()?;
-    cmdline::cacheable(cmdline::logical_argv(seg), &cache.allow)?;
-    repo_of(Path::new(p.cwd.as_deref()?))?;
+    let seg = parsed.single_simple().ok_or("compound")?;
+    cmdline::cacheable(cmdline::logical_argv(seg), &cache.allow).ok_or("not-cacheable")?;
+    p.cwd
+        .as_deref()
+        .and_then(|c| repo_of(Path::new(c)))
+        .ok_or("not-a-repo")?;
     hso["updatedInput"]["command"] = Value::String(wrap(&ctx.rma_bin, p, &final_cmd));
-    serde_json::to_vec(&v).ok()
+    serde_json::to_vec(&v).map_err(|_| "no-rewrite")
 }
 
 fn pre_bash(stdin: &[u8], p: &HookPayload, ctx: &Ctx) -> HookOutput {
@@ -362,7 +373,10 @@ fn pre_bash(stdin: &[u8], p: &HookPayload, ctx: &Ctx) -> HookOutput {
         .clone()
         .unwrap_or_else(|| original.clone());
 
-    let wrapped = try_wrap(p, &out, ctx);
+    let (wrapped, note) = match try_wrap(p, &out, ctx) {
+        Ok(w) => (Some(w), None),
+        Err(why) => (None, Some(why.to_string())),
+    };
     if wrapped.is_none() {
         if let Some(w) = bash_writer(p, &final_cmd) {
             if w.kind == "bash" {
@@ -391,6 +405,7 @@ fn pre_bash(stdin: &[u8], p: &HookPayload, ctx: &Ctx) -> HookOutput {
                 "bypass"
             }
             .into(),
+            note,
         }));
     }
     if let Some(new_stdout) = wrapped {

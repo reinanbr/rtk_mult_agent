@@ -170,6 +170,26 @@ fn undecided_rewrite_is_wrapped_only_when_permissions_are_bypassed() {
 }
 
 #[test]
+fn ledger_records_why_a_call_was_not_wrapped() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo();
+    for (rewrite, decision, why) in [
+        ("rtk git status && rtk git log", Some("allow"), "compound"),
+        ("rtk git status", None, "not-allowed"),
+    ] {
+        let cfg = cfg_with(fake_rtk(dir.path(), &rtk_rewrite(rewrite, decision), 0));
+        let rec = Recorder::default();
+        run(&pre(r.path(), "git status"), &cfg, &rec);
+        let ops = rec.ops.borrow();
+        let Some(Op::LedgerPre(e)) = ops.last() else {
+            panic!("{ops:?}")
+        };
+        assert_eq!(e.cache_status, "bypass");
+        assert_eq!(e.note.as_deref(), Some(why), "{rewrite}");
+    }
+}
+
+#[test]
 fn not_wrapped_outside_a_repo_or_in_background_or_when_disabled() {
     let dir = tempfile::tempdir().unwrap();
     let rtk_out = rtk_rewrite("rtk git status", Some("allow"));
