@@ -304,18 +304,26 @@ impl Server {
             .map(|r| rma_core::estimate_tokens(r.output_bytes))
             .sum();
         let b = &self.cfg.budgets;
+        let now = rma_core::protocol::now_ms();
         let mut out = format!(
-            "session {} (estimated tokens of tool output; limits: agent soft {} hard {}, session soft {} hard {}; 0 = none)\n",
+            "session {} (estimated tokens of tool output; limits: agent soft {} hard {}, session soft {} hard {}, all sessions/24h soft {} hard {}; 0 = none)\n",
             &session[..session.len().min(8)],
             b.per_agent_soft,
             b.per_agent_hard,
             b.per_session_soft,
-            b.per_session_hard
+            b.per_session_hard,
+            b.global_daily_soft,
+            b.global_daily_hard
         );
+        let mut global = 0;
         for r in rows {
             let t = rma_core::estimate_tokens(r.output_bytes);
             let is_main = r.agent == rma_core::agent::MAIN_AGENT;
-            let (level, _) = rma_core::budget::level(b, t, total, is_main);
+            let spent = store
+                .spend(&r.session_id, &r.agent, now)
+                .map_err(|e| e.to_string())?;
+            global = spent.global_24h;
+            let (level, _) = rma_core::budget::level(b, spent, is_main);
             out.push_str(&format!(
                 "{} ({}): ~{t} tokens, {:?}\n",
                 r.agent,
@@ -323,7 +331,9 @@ impl Server {
                 level
             ));
         }
-        out.push_str(&format!("session total: ~{total} tokens"));
+        out.push_str(&format!(
+            "session total: ~{total} tokens; all sessions, last 24h: ~{global} tokens"
+        ));
         Ok(out)
     }
 

@@ -66,6 +66,9 @@ per_agent_soft = 0
 per_agent_hard = 0
 per_session_soft = 0
 per_session_hard = 0
+# Across ALL sessions and repos on this machine (one daemon per user), rolling 24 hours.
+global_daily_soft = 0
+global_daily_hard = 0
 apply_to_main = false
 hard_action = "deny"
 

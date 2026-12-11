@@ -248,6 +248,9 @@ pub struct BudgetQuery {
 pub struct BudgetStatus {
     pub agent_tokens: u64,
     pub session_tokens: u64,
+    /// Every session on this machine, last 24 hours.
+    #[serde(default)]
+    pub global_tokens: u64,
     pub level: crate::budget::Level,
     pub scope: crate::budget::Scope,
     /// With `notify`: true the first time this agent is told about this level.

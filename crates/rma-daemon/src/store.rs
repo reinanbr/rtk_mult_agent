@@ -3,6 +3,7 @@
 //! writes.
 
 use anyhow::{Context, Result};
+use rma_core::budget::Spent;
 use rma_core::protocol::{AgentGain, GainQuery, LedgerPost, LedgerPre};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
@@ -397,7 +398,9 @@ impl Store {
     }
 
     /// Estimated tokens of tool output received by (session, agent) and by the session.
-    pub fn spend(&self, session_id: &str, agent: &str) -> Result<(u64, u64)> {
+    /// Tool output received (estimated tokens): by the agent, its session, and by every
+    /// session over the 24 hours before `now_ms` (global budget).
+    pub fn spend(&self, session_id: &str, agent: &str, now_ms: i64) -> Result<Spent> {
         let (a, s): (i64, i64) = self.conn.query_row(
             "SELECT COALESCE(SUM(CASE WHEN agent = ?2 THEN output_bytes END), 0),
                     COALESCE(SUM(output_bytes), 0)
@@ -405,10 +408,17 @@ impl Store {
             params![session_id, agent],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        Ok((
-            rma_core::estimate_tokens(a.max(0) as u64),
-            rma_core::estimate_tokens(s.max(0) as u64),
-        ))
+        let g: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(output_bytes), 0) FROM ledger WHERE ts_ms >= ?1",
+            params![now_ms - rma_core::budget::GLOBAL_WINDOW_MS],
+            |r| r.get(0),
+        )?;
+        let t = |b: i64| rma_core::estimate_tokens(b.max(0) as u64);
+        Ok(Spent {
+            agent: t(a),
+            session: t(s),
+            global_24h: t(g),
+        })
     }
 
     /// Correlate finished Bash calls with RTK's history.db (read-only, best effort).
@@ -770,6 +780,27 @@ mod tests {
     }
 
     #[test]
+    fn global_spend_spans_sessions_over_a_rolling_day() {
+        let s = Store::open_in_memory().unwrap();
+        let now = 10 * rma_core::budget::GLOBAL_WINDOW_MS;
+        s.ledger_post(&post("s1", "main", "t1", 400, now - 1000))
+            .unwrap();
+        s.ledger_post(&post("s2", "a", "t2", 800, now - 2000))
+            .unwrap();
+        // Older than 24 h: out of the window.
+        s.ledger_post(&post(
+            "s3",
+            "main",
+            "t3",
+            4000,
+            now - rma_core::budget::GLOBAL_WINDOW_MS - 1,
+        ))
+        .unwrap();
+        let sp = s.spend("s1", "main", now).unwrap();
+        assert_eq!((sp.agent, sp.session, sp.global_24h), (100, 100, 300));
+    }
+
+    #[test]
     fn chain_segments_merge_into_one_call() {
         let s = Store::open_in_memory().unwrap();
         s.ledger_pre(&pre("s", "a", "t1", 1)).unwrap();
@@ -792,8 +823,12 @@ mod tests {
         s.ledger_post(&post("s", "a", "t1", 400, 1)).unwrap();
         s.ledger_post(&post("s", "b", "t2", 800, 2)).unwrap();
         s.ledger_post(&post("other", "a", "t3", 4000, 3)).unwrap();
-        assert_eq!(s.spend("s", "a").unwrap(), (100, 300));
-        assert_eq!(s.spend("s", "nobody").unwrap(), (0, 300));
+        let sp = s.spend("s", "a", rma_core::protocol::now_ms()).unwrap();
+        assert_eq!((sp.agent, sp.session), (100, 300));
+        let sp = s
+            .spend("s", "nobody", rma_core::protocol::now_ms())
+            .unwrap();
+        assert_eq!((sp.agent, sp.session), (0, 300));
     }
 
     #[test]

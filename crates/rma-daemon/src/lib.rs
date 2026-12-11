@@ -361,16 +361,15 @@ async fn dispatch(op: Op, state: &Arc<State>, conn: &mut Conn) -> (Response, boo
         }
         Op::BudgetCheck(q) => respond(
             blocking(move || {
-                let (agent_tokens, session_tokens) =
-                    lock(&st.store).spend(&q.session_id, &q.agent)?;
-                let (level, scope) =
-                    rma_core::budget::level(&q.limits, agent_tokens, session_tokens, q.is_main);
+                let spent = lock(&st.store).spend(&q.session_id, &q.agent, now_ms())?;
+                let (level, scope) = rma_core::budget::level(&q.limits, spent, q.is_main);
                 let newly = q.notify
                     && level != rma_core::budget::Level::Ok
                     && lock(&st.budget_told).insert((q.session_id.clone(), q.agent.clone(), level));
                 Ok(rma_core::protocol::BudgetStatus {
-                    agent_tokens,
-                    session_tokens,
+                    agent_tokens: spent.agent,
+                    session_tokens: spent.session,
+                    global_tokens: spent.global_24h,
                     level,
                     scope,
                     newly,

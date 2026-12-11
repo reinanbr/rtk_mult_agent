@@ -721,3 +721,51 @@ fn closed_pipe_kills_the_producer_and_nothing_is_stored() {
         assert!(!String::from_utf8_lossy(&o.stderr).contains("[rma cache hit"));
     }
 }
+
+fn exec_in(session: &str, agent: &str, tool_use: &str, cmd: &str) -> String {
+    format!("{RMA} exec --session {session} --agent {agent} --tool-use {tool_use} -- {cmd}")
+}
+
+fn bash_event(event: &str, session: &str, cwd: &Path, cmd: &str, tool_use: &str) -> String {
+    serde_json::json!({
+        "session_id": session,
+        "cwd": cwd,
+        "hook_event_name": event,
+        "tool_name": "Bash",
+        "tool_use_id": tool_use,
+        "tool_input": {"command": cmd},
+        "tool_response": {"stdout": "", "stderr": "", "interrupted": false, "isImage": false},
+    })
+    .to_string()
+}
+
+#[test]
+fn a_write_in_any_session_invalidates_every_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    // RTK prints nothing (no rewrite): the hook only tracks the writer.
+    let h = Harness::with_config(&fake_rtk(&bin, ""), "");
+    let hit = |o: &std::process::Output| text(o).starts_with("[rma cache hit");
+
+    assert!(!hit(&h.sh(&exec_in("s1", "main", "t1", "ls"), &r, None)));
+    assert!(
+        hit(&h.sh(&exec_in("s3", "main", "t2", "ls"), &r, None)),
+        "independent sessions share by default (scope = repo)"
+    );
+
+    // Session 2 starts a command that may write (its effect on `ls` is invisible to the
+    // key, e.g. a build writing ignored files): nobody is served while it runs...
+    let o = h.hook(&bash_event("PreToolUse", "s2", &r, "make build", "w1"));
+    assert!(o.status.success());
+    assert!(!hit(&h.sh(&exec_in("s3", "main", "t3", "ls"), &r, None)));
+    assert!(!hit(&h.sh(&exec_in("s1", "main", "t4", "ls"), &r, None)));
+    // ...nor from entries made before it ended.
+    h.hook(&bash_event("PostToolUse", "s2", &r, "make build", "w1"));
+    assert!(!hit(&h.sh(&exec_in("s1", "main", "t5", "ls"), &r, None)));
+    assert!(
+        hit(&h.sh(&exec_in("s4", "main", "t6", "ls"), &r, None)),
+        "a fresh entry after the write is shared again"
+    );
+}

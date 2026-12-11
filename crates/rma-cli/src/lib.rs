@@ -519,24 +519,30 @@ fn budget(session: Option<String>, format: Format) -> Result<i32> {
     let cfg = Config::load_or_default();
     let b = &cfg.budgets;
     let rows = load_gain(session)?;
-    let mut session_tokens: std::collections::HashMap<&str, u64> = Default::default();
+    let db = rma_core::paths::db_file();
+    let store = if rows.is_empty() {
+        None
+    } else {
+        Some(rma_daemon::store::Store::open(&db)?)
+    };
+    let now = rma_core::protocol::now_ms();
+    let mut global = 0;
+    let mut view = Vec::new();
     for r in &rows {
-        *session_tokens.entry(&r.session_id).or_default() += estimate_tokens(r.output_bytes);
+        let spent = match &store {
+            Some(s) => s.spend(&r.session_id, &r.agent, now)?,
+            None => Default::default(),
+        };
+        global = spent.global_24h;
+        let is_main = r.agent == rma_core::agent::MAIN_AGENT;
+        let (level, scope) = rma_core::budget::level(b, spent, is_main);
+        view.push((r, spent.agent, spent.session, level, scope));
     }
-    let view: Vec<_> = rows
-        .iter()
-        .map(|r| {
-            let at = estimate_tokens(r.output_bytes);
-            let st = session_tokens[r.session_id.as_str()];
-            let is_main = r.agent == rma_core::agent::MAIN_AGENT;
-            let (level, scope) = rma_core::budget::level(b, at, st, is_main);
-            (r, at, st, level, scope)
-        })
-        .collect();
     if format == Format::Json {
         let out = serde_json::json!({
             "limits": b,
             "estimate": "tokens of tool output received = bytes / 4",
+            "global_24h_tokens_est": global,
             "agents": view.iter().map(|(r, at, st, level, scope)| serde_json::json!({
                 "session_id": r.session_id, "agent": r.agent, "agent_type": r.agent_type,
                 "agent_tokens_est": at, "session_tokens_est": st,
@@ -547,7 +553,7 @@ fn budget(session: Option<String>, format: Format) -> Result<i32> {
         return Ok(0);
     }
     if !b.any() {
-        println!("budgets are off (set [budgets] per_agent_soft / per_agent_hard / per_session_* in the config)");
+        println!("budgets are off (set [budgets] per_agent_* / per_session_* / global_daily_* in the config)");
     } else {
         let lim = |v: u64| {
             if v == 0 {
@@ -557,8 +563,9 @@ fn budget(session: Option<String>, format: Format) -> Result<i32> {
             }
         };
         println!(
-            "limits (est. tokens): agent soft {} hard {} | session soft {} hard {} | main agent {} | hard action {:?}",
+            "limits (est. tokens): agent soft {} hard {} | session soft {} hard {} | all sessions, 24h: soft {} hard {} (now ~{global}) | main agent {} | hard action {:?}",
             lim(b.per_agent_soft), lim(b.per_agent_hard), lim(b.per_session_soft), lim(b.per_session_hard),
+            lim(b.global_daily_soft), lim(b.global_daily_hard),
             if b.apply_to_main { "included" } else { "exempt from per-agent limits" },
             b.hard_action
         );

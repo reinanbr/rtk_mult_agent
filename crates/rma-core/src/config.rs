@@ -88,6 +88,10 @@ pub struct BudgetConfig {
     pub per_agent_hard: u64,
     pub per_session_soft: u64,
     pub per_session_hard: u64,
+    /// Across every session and repo on this machine (one daemon per user), over the last
+    /// 24 hours (rolling window). 0 = off.
+    pub global_daily_soft: u64,
+    pub global_daily_hard: u64,
     /// Per-agent limits also apply to the main (user-driven) agent. Session limits always do.
     pub apply_to_main: bool,
     pub hard_action: HardAction,
@@ -95,7 +99,12 @@ pub struct BudgetConfig {
 
 impl BudgetConfig {
     pub fn any(&self) -> bool {
-        self.per_agent_soft + self.per_agent_hard + self.per_session_soft + self.per_session_hard
+        self.per_agent_soft
+            + self.per_agent_hard
+            + self.per_session_soft
+            + self.per_session_hard
+            + self.global_daily_soft
+            + self.global_daily_hard
             > 0
     }
 }
