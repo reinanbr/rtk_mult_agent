@@ -44,6 +44,7 @@ hook time.
 | `rma-handoff` | lib | report schema, size check, `SubagentStop` block reason, agent templates |
 | `rma-map` | lib | repo map builder, cached by HEAD + dirty hash, ≤ 9,000-char injected form |
 | `rma-cli` | bin `rtk_mult_agent` **and** short alias bin `rma` | `init/uninstall/doctor/status/gain/map/budget`, plus the hot-path subcommands `hook claude` and `exec` |
+| `rma-mcp` | bin (M4, planned) | thin stdio MCP server, a client of `rmad`: map, findings board, handoff, recall, budget (see [STRATEGY.md §5](STRATEGY.md)) |
 | `rma-proxy` | — | phase 2, design only |
 
 **Change from the brief:** `rma-hook` becomes a library used by the CLI binary instead of a
