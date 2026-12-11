@@ -7,7 +7,7 @@ use rma_core::protocol::{AgentGain, GainQuery, LedgerPost, LedgerPre};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 pub struct Store {
     conn: Connection,
@@ -97,6 +97,17 @@ impl Store {
                 );
                 CREATE INDEX IF NOT EXISTS cache_created ON cache_entries (created_ms);
                 PRAGMA user_version = 2;",
+            )?;
+        }
+        if version < 3 {
+            self.conn.execute_batch(
+                "ALTER TABLE ledger ADD COLUMN rtk_status TEXT;
+                ALTER TABLE ledger ADD COLUMN rtk_rows INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE ledger ADD COLUMN rtk_input_tokens INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE ledger ADD COLUMN rtk_output_tokens INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE ledger ADD COLUMN rtk_saved_tokens INTEGER NOT NULL DEFAULT 0;
+                CREATE INDEX IF NOT EXISTS ledger_session_agent ON ledger (session_id, agent);
+                PRAGMA user_version = 3;",
             )?;
         }
         Ok(())
@@ -283,12 +294,124 @@ impl Store {
         Ok(())
     }
 
+    /// Estimated tokens of tool output received by (session, agent) and by the session.
+    pub fn spend(&self, session_id: &str, agent: &str) -> Result<(u64, u64)> {
+        let (a, s): (i64, i64) = self.conn.query_row(
+            "SELECT COALESCE(SUM(CASE WHEN agent = ?2 THEN output_bytes END), 0),
+                    COALESCE(SUM(output_bytes), 0)
+             FROM ledger WHERE session_id = ?1",
+            params![session_id, agent],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((
+            rma_core::estimate_tokens(a.max(0) as u64),
+            rma_core::estimate_tokens(s.max(0) as u64),
+        ))
+    }
+
+    /// Correlate finished Bash calls with RTK's history.db (read-only, best effort).
+    /// Returns how many ledger rows were settled.
+    pub fn reconcile_rtk(&self, rtk_db: &Path, now_ms: i64) -> Result<usize> {
+        use crate::rtk_history::{correlate, read_rows, Call, SLACK_AFTER_MS, SLACK_BEFORE_MS};
+        // Settle calls finished a few seconds ago (RTK may still be writing its row).
+        let settle_before = now_ms - 5_000;
+        // Calls served by the rma cache never ran rtk: settle them, and keep them out of
+        // the candidates (they would make real matches look ambiguous).
+        let cached = self.conn.execute(
+            "UPDATE ledger SET rtk_status = 'cached'
+             WHERE rtk_status IS NULL AND tool_name = 'Bash'
+               AND cache_status IN ('hit', 'pointer', 'wait')
+               AND post_ts_ms IS NOT NULL AND post_ts_ms < ?1",
+            [settle_before],
+        )?;
+        let mut pend = self.conn.prepare(
+            "SELECT MIN(pre_ts_ms), MAX(post_ts_ms) FROM ledger
+             WHERE rtk_status IS NULL AND tool_name = 'Bash' AND cwd IS NOT NULL
+               AND pre_ts_ms IS NOT NULL AND post_ts_ms IS NOT NULL AND post_ts_ms < ?1
+               AND COALESCE(cache_status, '') NOT IN ('hit', 'pointer', 'wait')",
+        )?;
+        let (lo, hi): (Option<i64>, Option<i64>) =
+            pend.query_row([settle_before], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (Some(lo), Some(hi)) = (lo, hi) else {
+            return Ok(cached);
+        };
+        let (from, to) = (lo - SLACK_BEFORE_MS, hi + SLACK_AFTER_MS);
+        // Every Bash call overlapping the window is a candidate (settled or not), so a
+        // row is never attributed when another call could also have produced it.
+        let mut stmt = self.conn.prepare(
+            "SELECT id, cwd, pre_ts_ms, post_ts_ms, original_cmd, final_cmd, rtk_status
+             FROM ledger
+             WHERE tool_name = 'Bash' AND cwd IS NOT NULL AND pre_ts_ms IS NOT NULL
+               AND COALESCE(cache_status, '') NOT IN ('hit', 'pointer', 'wait')
+               AND pre_ts_ms <= ?2 AND COALESCE(post_ts_ms, ?3) >= ?1",
+        )?;
+        let mut calls = Vec::new();
+        let mut pending = Vec::new();
+        let rows = stmt.query_map(params![from, to, now_ms], |r| {
+            Ok((
+                Call {
+                    id: r.get(0)?,
+                    cwd: r.get(1)?,
+                    pre_ts_ms: r.get(2)?,
+                    post_ts_ms: r.get(3)?,
+                    cmds: [
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+                },
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        for row in rows {
+            let (c, status) = row?;
+            if status.is_none() && c.post_ts_ms.is_some_and(|p| p < settle_before) {
+                pending.push(c.id);
+            }
+            calls.push(c);
+        }
+        let mut cwds: Vec<String> = calls.iter().map(|c| c.cwd.clone()).collect();
+        cwds.sort();
+        cwds.dedup();
+        let rtk_rows = if rtk_db.is_file() {
+            read_rows(rtk_db, &cwds, from, to)?
+        } else {
+            vec![]
+        };
+        let out = correlate(&calls, &rtk_rows, now_ms);
+        let tx = self.conn.unchecked_transaction()?;
+        for id in &pending {
+            let o = &out[id];
+            tx.execute(
+                "UPDATE ledger SET rtk_status = ?2, rtk_rows = ?3, rtk_input_tokens = ?4,
+                     rtk_output_tokens = ?5, rtk_saved_tokens = ?6 WHERE id = ?1",
+                params![
+                    id,
+                    o.status(),
+                    o.rows as i64,
+                    o.input_tokens as i64,
+                    o.output_tokens as i64,
+                    o.saved_tokens as i64
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(pending.len() + cached)
+    }
+
     pub fn gain(&self, q: &GainQuery) -> Result<Vec<AgentGain>> {
         let mut stmt = self.conn.prepare(
             "SELECT session_id, agent, MAX(agent_type), COUNT(*), SUM(rtk_rewritten),
-                    SUM(COALESCE(output_bytes, 0)), SUM(raw_bytes),
+                    SUM(COALESCE(output_bytes, 0)), SUM(tool_name = 'Read'),
                     SUM(cache_status IN ('hit', 'pointer', 'wait')), MIN(ts_ms), MAX(ts_ms),
-                    SUM(pointer_saved_bytes), SUM(saved_ms)
+                    SUM(pointer_saved_bytes), SUM(saved_ms),
+                    SUM(rtk_status = 'matched'), SUM(rtk_status = 'ambiguous'),
+                    SUM(CASE WHEN rtk_status = 'matched' THEN rtk_input_tokens ELSE 0 END),
+                    SUM(CASE WHEN rtk_status = 'matched' THEN rtk_output_tokens ELSE 0 END),
+                    SUM(CASE WHEN rtk_status = 'matched' THEN rtk_saved_tokens ELSE 0 END),
+                    SUM(rtk_status = 'cached')
              FROM ledger
              WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR ts_ms >= ?2)
              GROUP BY session_id, agent
@@ -302,12 +425,18 @@ impl Store {
                 calls: r.get::<_, i64>(3)? as u64,
                 rtk_rewritten_calls: r.get::<_, i64>(4)? as u64,
                 output_bytes: r.get::<_, i64>(5)? as u64,
-                raw_bytes: r.get::<_, Option<i64>>(6)?.map(|b| b as u64),
+                read_calls: r.get::<_, i64>(6)? as u64,
                 cache_hits: r.get::<_, i64>(7)? as u64,
                 first_ts_ms: r.get(8)?,
                 last_ts_ms: r.get(9)?,
                 pointer_saved_bytes: r.get::<_, i64>(10)? as u64,
                 saved_ms: r.get::<_, i64>(11)? as u64,
+                rtk_matched_calls: r.get::<_, Option<i64>>(12)?.unwrap_or(0) as u64,
+                rtk_ambiguous_calls: r.get::<_, Option<i64>>(13)?.unwrap_or(0) as u64,
+                rtk_input_tokens: r.get::<_, i64>(14)? as u64,
+                rtk_output_tokens: r.get::<_, i64>(15)? as u64,
+                rtk_saved_tokens: r.get::<_, i64>(16)? as u64,
+                rtk_cached_calls: r.get::<_, Option<i64>>(17)?.unwrap_or(0) as u64,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -445,7 +574,7 @@ mod tests {
         assert_eq!(s1[0].agent, "main");
         assert_eq!(s1[0].calls, 2);
         assert_eq!(s1[0].output_bytes, 150);
-        assert_eq!(s1[0].raw_bytes, None);
+        assert_eq!(s1[0].read_calls, 0);
         assert_eq!(s1[1].output_bytes, 7);
     }
 
@@ -529,6 +658,77 @@ mod tests {
             row.final_cmd.as_deref(),
             Some("rtk git status"),
             "pre's command kept"
+        );
+    }
+
+    #[test]
+    fn spend_per_agent_and_session() {
+        let s = Store::open_in_memory().unwrap();
+        s.ledger_post(&post("s", "a", "t1", 400, 1)).unwrap();
+        s.ledger_post(&post("s", "b", "t2", 800, 2)).unwrap();
+        s.ledger_post(&post("other", "a", "t3", 4000, 3)).unwrap();
+        assert_eq!(s.spend("s", "a").unwrap(), (100, 300));
+        assert_eq!(s.spend("s", "nobody").unwrap(), (0, 300));
+    }
+
+    #[test]
+    fn reconcile_with_rtk_history() {
+        let d = tempfile::tempdir().unwrap();
+        let rtk = d.path().join("history.db");
+        let c = rusqlite::Connection::open(&rtk).unwrap();
+        c.execute_batch(
+            "CREATE TABLE commands (id INTEGER PRIMARY KEY, timestamp TEXT NOT NULL,
+               original_cmd TEXT NOT NULL, rtk_cmd TEXT NOT NULL, input_tokens INTEGER NOT NULL,
+               output_tokens INTEGER NOT NULL, saved_tokens INTEGER NOT NULL,
+               savings_pct REAL NOT NULL, exec_time_ms INTEGER DEFAULT 0,
+               project_path TEXT DEFAULT '', invocation_id TEXT);",
+        )
+        .unwrap();
+        let t0 = crate::rtk_history::parse_ts_ms("2026-12-11T10:00:00Z").unwrap();
+        let ts = |ms: i64| {
+            format!(
+                "{}.{:03}000000+00:00",
+                crate::rtk_history::format_utc(ms),
+                ms % 1000
+            )
+        };
+        c.execute(
+            "INSERT INTO commands (timestamp, original_cmd, rtk_cmd, input_tokens, output_tokens,
+                 saved_tokens, savings_pct, project_path) VALUES (?1, 'git status', 'rtk git status',
+                 300, 60, 240, 80.0, '/p')",
+            [ts(t0 + 500)],
+        )
+        .unwrap();
+        drop(c);
+
+        let s = Store::open_in_memory().unwrap();
+        let mut p = pre("s", "a", "t1", t0);
+        p.cwd = Some("/p".into());
+        p.original_cmd = Some("git status".into());
+        s.ledger_pre(&p).unwrap();
+        s.ledger_post(&post("s", "a", "t1", 240, t0 + 900)).unwrap();
+        // Too recent: not settled yet.
+        assert_eq!(s.reconcile_rtk(&rtk, t0 + 1_000).unwrap(), 0);
+        assert_eq!(s.reconcile_rtk(&rtk, t0 + 60_000).unwrap(), 1);
+        let g = s.gain(&GainQuery::default()).unwrap();
+        assert_eq!(g[0].rtk_matched_calls, 1);
+        assert_eq!(g[0].rtk_input_tokens, 300);
+        assert_eq!(g[0].rtk_saved_tokens, 240);
+        // Settled rows are not reconsidered.
+        assert_eq!(s.reconcile_rtk(&rtk, t0 + 120_000).unwrap(), 0);
+        // Missing RTK db: settles as "none".
+        s.ledger_pre(&{
+            let mut p = pre("s", "a", "t2", t0 + 200_000);
+            p.cwd = Some("/p".into());
+            p
+        })
+        .unwrap();
+        s.ledger_post(&post("s", "a", "t2", 10, t0 + 200_100))
+            .unwrap();
+        assert_eq!(
+            s.reconcile_rtk(&d.path().join("nope.db"), t0 + 300_000)
+                .unwrap(),
+            1
         );
     }
 }

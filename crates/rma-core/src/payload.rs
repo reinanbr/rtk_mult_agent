@@ -77,6 +77,28 @@ impl HookPayload {
             _ => None,
         }
     }
+
+    /// Estimated size of what the tool returned to the model: Bash stdout+stderr, Read
+    /// file content, otherwise the serialized response. `None` if there is no response.
+    pub fn tool_output_bytes(&self) -> Option<u64> {
+        if self.tool_response.is_null() {
+            return None;
+        }
+        if self.tool() == "Bash" {
+            return self.bash_output_bytes();
+        }
+        if let Some(c) = self
+            .tool_response
+            .pointer("/file/content")
+            .and_then(Value::as_str)
+        {
+            return Some(c.len() as u64);
+        }
+        match &self.tool_response {
+            Value::String(s) => Some(s.len() as u64),
+            v => Some(v.to_string().len() as u64),
+        }
+    }
 }
 
 #[cfg(test)]
