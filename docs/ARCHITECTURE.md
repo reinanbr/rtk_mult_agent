@@ -182,6 +182,41 @@ fail open until the old daemon's idle timeout.
   command, so the hook wraps only when RTK emitted `allow` or the session bypasses
   permissions; otherwise RTK's output is forwarded unchanged (no cache for that call).
 
+## 4e. Independent sessions and chained commands (M6)
+
+- **One daemon, many sessions.** The socket is per user, so every Claude Code session
+  with the hook installed (project install per repo, or `init --global`) talks to the
+  same `rmad`. Cache scope `repo` (default) shares between sessions; writer windows and
+  epochs are per repo, not per session, so a write in any session blocks and then
+  invalidates every session's entries (integration test
+  `a_write_in_any_session_invalidates_every_session`).
+- **Chained commands.** If a whole line is read-only (`cmdline::is_read_only`), each
+  segment that is cacheable on its own gets its own `rma exec`, inserted at the segment's
+  byte offset (no re-quoting), so `&& || ; |` keep their meaning. Never wrapped: segments
+  reading a pipe (`… | head`: output depends on input), env-prefixed segments, and
+  `2>&1` on a pipe producer. A pipe producer runs with `--piped`: hit header on stderr,
+  never a pointer (the consumer must see the real bytes). Capture streams (tee): if the
+  consumer exits early, rma stops reading, the producer gets SIGPIPE as it would have,
+  and the partial run is not stored. One call can hold several segments: the ledger keeps
+  the best status per call and counts `cache_segments` / `served_segments` (schema v5).
+- **Pointer correctness (fix).** An entry re-stored under the same key keeps its row id,
+  but its output can differ after a write the key cannot see. The same-agent "unchanged"
+  pointer now requires a hash of the output the agent received to match.
+- **Global budget.** `global_daily_soft/hard`: estimated tokens of tool output across all
+  sessions and repos in the last 24 hours (rolling). Checked after agent and session
+  limits; applies to the main agent too.
+- **Shared map.** `rma_map::build_shared` keys the map on root, size limit and `git status
+  --porcelain=v2 --branch --untracked-files=all` (which fixes the path list and HEAD), in
+  `<data>/maps`. Same repo state → same map text for every session.
+- **Content-keyed mode (opt-in, `key_mode = "content"`).** For content-only programs
+  (git, rg, grep, cat, head, tail, wc, sed -n, …) with relative arguments: key = argv,
+  relative cwd, env, tool stats, HEAD and status entries (branch name only for git
+  itself), and a BLAKE3 of every modified/untracked file (up to 64 MiB). Identical
+  worktrees share. Freshness uses the epoch of the repo that *produced* the entry, so a
+  write in worktree A invalidates what A produced for B. Path mode is unchanged.
+- **Handoff (F4) does not apply to independent sessions**: they have no parent to
+  report to.
+
 ## 5. Failure model
 
 Fail-open everywhere: daemon down, socket timeout (50 ms), SQLite error, rtk missing →

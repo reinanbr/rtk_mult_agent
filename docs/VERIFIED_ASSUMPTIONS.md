@@ -186,6 +186,17 @@ Prints the rewrite, exit codes: `0` rewritten + allow rules cover it, `1` no rew
 - Unix socket paths are limited to ~104–108 bytes: a long `RMA_HOME`/`XDG_RUNTIME_DIR`
   made `rmad` fail to bind (fixed: deterministic short fallback path).
 
+### M6 checks (multi-session addendum)
+- `session_id` is present in every recorded Claude Code 2.1.345 hook payload: all 10
+  fixtures (PreToolUse main and subagent, PostToolUse ×3, SessionStart, SubagentStart,
+  SubagentStop ×2, PreToolUse Agent) [PROBE]. Ledger, budgets and cache attribution rely on
+  it; the main agent has no `agent_id` and is recorded as `main`.
+- Only Claude Code is supported. Codex and Cursor have hook systems, but their payloads
+  (and whether they carry a session id) are **not verified**; nothing is claimed for them.
+- Benchmark finding: RTK emits no decision for commands it doesn't rewrite (e.g. plain
+  `sed -n`), so such calls can't be wrapped (`no-rewrite` in the ledger); chains with a
+  command outside the user's allow rules get no `allow` from RTK (`not-allowed`).
+
 ## 6. How we chain with RTK (the plan)
 
 ```

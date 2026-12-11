@@ -6,15 +6,31 @@ Versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- M6: read-only chained commands are cached segment by segment (`a && b | head`), with
+  `--piped` producers (header on stderr, no pointer) and streaming capture that keeps
+  SIGPIPE semantics; strict `sed -n '<range>p'` is cacheable.
+- M6: global budget across all sessions and repos (`global_daily_soft/hard`, rolling 24 h).
+- M6: repo map shared by every session on the same repo state (`<data>/maps`).
+- M6: opt-in `key_mode = "content"`: identical git worktrees share cache results.
+- M6: benchmark workload with N independent sessions on the same repo; hit rate per
+  workload.
+- M6: ledger schema v5 (`cache_segments`, `served_segments`); `gain` JSON exposes them.
+
+### Fixed
+- M6: the same-agent "unchanged" pointer could be wrong after an entry was re-stored under
+  the same key with different output (a write the key can't see); it now compares a hash
+  of the output itself.
+
+### Added (M5)
 - M5: reproducible benchmark (`scripts/bench.sh`, `bench-lib.sh`, `bench-report.py`):
   no tools / RTK / RTK + rma, single- and multi-agent workloads, N runs, cost caps;
   first results in `bench/` (no measurable savings on small tasks; reasons in README).
 - M5: `docs/PROXY_DESIGN.md` (phase-2 API proxy, design only).
-- M5: the ledger records why a Bash call was not wrapped (`compound`, `not-allowed`,
-  `not-cacheable`, …) in `cache_note`.
+- M5: the ledger records why a Bash call was not wrapped (`writes`, `not-allowed`,
+  `no-rewrite`, `not-cacheable`, …) in `cache_note`.
 - M5: `scripts/probe-m5.sh` (map injection and handoff, verified live).
 
-### Fixed
+### Fixed (M5)
 - Unix socket paths longer than `sun_path` made `rmad` fail to bind and every hook fail
   open silently; long paths now map to a private short directory. Fatal `rmad` errors are
   logged.

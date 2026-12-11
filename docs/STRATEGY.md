@@ -151,19 +151,22 @@ What carries over from subagents, and what doesn't:
 | Repo map (F5) | yes | shared when the repo state is the same (M6) | cross-repo map of dependencies (M7) |
 | Ledger / budgets | per agent and session | + global (daily) budget (M6) | + per-repo breakdown (M7) |
 
-**M6, same repo.** Global daily budget across sessions; a test that a write in one session
+**M6, same repo (done; see ARCHITECTURE §4e).** Global daily budget across sessions; a test that a write in one session
 invalidates the other sessions' entries; a shared map cache keyed by repo state; an opt-in
 `content` key mode so identical git worktrees (same HEAD and the same dirty contents) share
 results; a benchmark scenario with N independent sessions, its hit rate reported apart.
 
-Key modes and their risks:
+Key modes and their risks (as built, `[cache] key_mode`):
 - `path` (default): the key includes the absolute cwd and repo root. Two worktrees never
   share. Safe, and loses nothing when paths appear in the output.
 - `content` (opt-in): the key uses HEAD plus a hash of the dirty and untracked *contents*
   in place of absolute paths. Risks: outputs that embed absolute paths (errors, `pwd`,
-  `rg` with absolute arguments) would show the other worktree's path, so commands with an
-  absolute-path argument stay path-keyed; ignored files (build output) differ between
-  worktrees and aren't hashed, which is why ignored scopes are refused as in path mode.
+  `rg` with absolute arguments) would show the other worktree's path, so content mode only
+  covers programs whose output depends on contents (git, rg, grep, cat, head, tail, wc,
+  sed -n, …) with relative arguments; `ls`, `find`, `stat`, `du` (mtimes, sizes, inodes)
+  stay path-keyed. Ignored files differ between worktrees and aren't hashed: rg and git
+  ignore them, and explicit ignored paths are refused as in path mode. Hashing modified
+  files costs time (capped at 64 MiB per key, else no caching).
 
 **M7, different repos.** The repo-state cache gives about nothing here, and the docs and
 benchmark say so. Only what saves or controls tokens:

@@ -86,8 +86,12 @@ The daemon starts on demand and exits after 30 idle minutes. See
 - **A shared cache saves time across agents, not tokens.** When agent B gets agent A's
   cached output, B still reads it. Token savings come from same-agent repeats, the shared
   map, handoffs and the findings board ([STRATEGY.md §2](docs/STRATEGY.md)).
-- **Chained commands are not cached** (`a && b | c`): only single simple read-only
-  commands are. Agents chain a lot (see the benchmark); this is the first M6 item.
+- **Only calls RTK allows can be cached.** Chains are cached segment by segment when the
+  whole line is read-only (M6), but RTK emits no decision for commands it doesn't rewrite
+  (plain `sed`), nor `allow` for a chain with any command outside your allow rules; those
+  calls run uncached (the ledger says why: `no-rewrite`, `not-allowed`).
+- **Several terminals share one daemon**, but each needs the hook: install per project, or
+  `rma init --global` (opt-in, see Install).
 - **Handoff compression does not apply to independent sessions**: they don't report to a
   parent. Only Claude Code is supported; Codex and Cursor are not.
 - Hooks don't see `@file` mentions or commands injected by skills.
@@ -122,8 +126,40 @@ All 18 answers passed the keyword check. Read it plainly:
 - Hooks add no visible latency in the single workload; the multi `none` runs were faster
   partly because the model sometimes answered without delegating (1 turn).
 
-Next steps follow from this: caching read-only segments of chained commands (M6) and the
-multi-session scenarios below, before any savings claim.
+Next steps follow from this: caching read-only segments of chained commands and the
+multi-session scenario, done in M6 (below).
+
+## Benchmark (M6): chains cached, independent sessions
+
+Same setup, after M6 (chain caching), plus a `sessions` workload: three independent
+`claude -p` sessions started together on the same repo, with the same three questions the
+`multi` subagents get. 27 runs, total US$0.30
+([summary](bench/results/2026-12-11-haiku-m6/summary.md)). Mean (min–max):
+
+| workload | none | rtk | rma |
+|---|---|---|---|
+| single, cost USD | 0.0038 (0.0033–0.0044) | 0.0042 (0.0041–0.0044) | 0.0050 (0.0042–0.0059) |
+| multi (3 subagents), cost USD | 0.0144 (0.0139–0.0149) | 0.0139 (0.0138–0.0141) | 0.0150 (0.0140–0.0166) |
+| sessions (3 independent), cost USD | 0.0145 (0.0134–0.0164) | 0.0141 (0.0137–0.0146) | 0.0140 (0.0129–0.0147) |
+
+Cache hit rate (segments served / segments looked up), reported per scenario:
+
+| scenario | lookups per run | served | hit rate |
+|---|---|---|---|
+| subagents of one session (`multi`) | 21.0 | 0.3 | 2% (0–6%) |
+| independent sessions, same repo (`sessions`) | 13.3 | 2.0 | 15% (0–29%) |
+| single agent | 1.0 | 0 | 0% |
+
+- Chains are now looked up (M5: 0 lookups). Of 62 rma Bash calls, 17 could not be wrapped
+  because RTK emits no decision for commands it doesn't rewrite (`no-rewrite`), 1 was
+  `not-allowed`.
+- Hits so far go to *other* agents or sessions, which saves command time, not tokens
+  (they still read the output). No same-agent pointer fired, so **no token saving is
+  measurable** on these tasks; cost differences are within run-to-run noise.
+- `single/rma` took more turns on average (4.7 vs 3.0) and cost more; with 3 runs and a
+  range overlapping the others, we can't tell noise from an effect. Reported as is.
+- Parallel subagents start the same commands at the same moment: those become in-flight
+  waits (2) rather than hits.
 
 ## Roadmap
 
@@ -135,8 +171,8 @@ multi-session scenarios below, before any savings claim.
 | M3 | `gain --by-agent` (RTK vs rma savings), per-agent budgets | done |
 | M4 | Subagent handoff, shared repo map, MCP server (map, board, handoff, recall, cached bulk-read), secret handling | done |
 | M5 | Reproducible benchmark (no tools / RTK / RTK + rma), docs, proxy design | done |
-| M6 | Independent sessions on the same repo: global/daily budgets, cross-session invalidation test, shared map cache, opt-in content-keyed worktree cache, chained-command caching, N-session benchmark | next |
-| M7 | Sessions on different repos: dependency-store content cache, cross-repo map, repo-independent allowlisted cache, `gain --by-repo`, N-repo benchmark | planned |
+| M6 | Independent sessions on the same repo: global/daily budgets, cross-session invalidation test, shared map cache, opt-in content-keyed worktree cache, chained-command caching, N-session benchmark | done |
+| M7 | Sessions on different repos: dependency-store content cache, cross-repo map, repo-independent allowlisted cache, `gain --by-repo`, N-repo benchmark | next |
 
 ## Licence
 

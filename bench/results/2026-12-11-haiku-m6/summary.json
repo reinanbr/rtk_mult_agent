@@ -1,0 +1,428 @@
+{
+  "multi/none": {
+    "runs": 3,
+    "errors": 0,
+    "cost_usd": {
+      "mean": 0.014420175,
+      "min": 0.013913165,
+      "max": 0.014942569999999999
+    },
+    "duration_s": {
+      "mean": 25.65533333333333,
+      "min": 21.427,
+      "max": 29.598
+    },
+    "input_tokens": {
+      "mean": 40823,
+      "min": 40709,
+      "max": 40896
+    },
+    "keywords_found": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "output_tokens": {
+      "mean": 2560.6666666666665,
+      "min": 2426,
+      "max": 2745
+    },
+    "turns": {
+      "mean": 4,
+      "min": 4,
+      "max": 4
+    }
+  },
+  "multi/rma": {
+    "runs": 3,
+    "errors": 0,
+    "bash_calls": {
+      "mean": 8.666666666666666,
+      "min": 7,
+      "max": 10
+    },
+    "cache_segments": {
+      "mean": 21,
+      "min": 17,
+      "max": 28
+    },
+    "chained_calls": {
+      "mean": 8.666666666666666,
+      "min": 7,
+      "max": 10
+    },
+    "cost_usd": {
+      "mean": 0.014989613333333334,
+      "min": 0.014006520000000001,
+      "max": 0.016621645
+    },
+    "duration_s": {
+      "mean": 24.861333333333334,
+      "min": 22.164,
+      "max": 29.783
+    },
+    "hit_rate": {
+      "mean": 0.018518518518518517,
+      "min": 0.0,
+      "max": 0.05555555555555555
+    },
+    "input_tokens": {
+      "mean": 41227.333333333336,
+      "min": 40974,
+      "max": 41723
+    },
+    "keywords_found": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "output_tokens": {
+      "mean": 2657.3333333333335,
+      "min": 2536,
+      "max": 2756
+    },
+    "rma_cache_served": {
+      "mean": 0.3333333333333333,
+      "min": 0,
+      "max": 1
+    },
+    "rma_pointer_tokens": {
+      "mean": 0,
+      "min": 0,
+      "max": 0
+    },
+    "rtk_saved_tokens": {
+      "mean": 33.333333333333336,
+      "min": 0,
+      "max": 100
+    },
+    "served_segments": {
+      "mean": 0.3333333333333333,
+      "min": 0,
+      "max": 1
+    },
+    "turns": {
+      "mean": 4,
+      "min": 4,
+      "max": 4
+    }
+  },
+  "multi/rtk": {
+    "runs": 3,
+    "errors": 0,
+    "cost_usd": {
+      "mean": 0.013901511666666668,
+      "min": 0.013777715,
+      "max": 0.014130445000000002
+    },
+    "duration_s": {
+      "mean": 21.658,
+      "min": 20.703,
+      "max": 23.402
+    },
+    "input_tokens": {
+      "mean": 40984,
+      "min": 40965,
+      "max": 41007
+    },
+    "keywords_found": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "output_tokens": {
+      "mean": 2557.3333333333335,
+      "min": 2351,
+      "max": 2696
+    },
+    "turns": {
+      "mean": 4,
+      "min": 4,
+      "max": 4
+    }
+  },
+  "sessions/none": {
+    "runs": 3,
+    "errors": 0,
+    "cost_usd": {
+      "mean": 0.01451377,
+      "min": 0.01336761,
+      "max": 0.01638551
+    },
+    "duration_s": {
+      "mean": 10.185666666666666,
+      "min": 9.892,
+      "max": 10.393
+    },
+    "input_tokens": {
+      "mean": 265877,
+      "min": 236081,
+      "max": 283849
+    },
+    "keywords_found": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "output_tokens": {
+      "mean": 4487.666666666667,
+      "min": 4283,
+      "max": 4835
+    },
+    "turns": {
+      "mean": 13.333333333333334,
+      "min": 12,
+      "max": 14
+    }
+  },
+  "sessions/rma": {
+    "runs": 3,
+    "errors": 0,
+    "bash_calls": {
+      "mean": 9.666666666666666,
+      "min": 7,
+      "max": 12
+    },
+    "cache_segments": {
+      "mean": 13.333333333333334,
+      "min": 12,
+      "max": 14
+    },
+    "chained_calls": {
+      "mean": 9,
+      "min": 7,
+      "max": 11
+    },
+    "cost_usd": {
+      "mean": 0.01402827,
+      "min": 0.012875290000000001,
+      "max": 0.01465392
+    },
+    "duration_s": {
+      "mean": 10.473333333333333,
+      "min": 9.016,
+      "max": 12.17
+    },
+    "hit_rate": {
+      "mean": 0.15079365079365079,
+      "min": 0.0,
+      "max": 0.2857142857142857
+    },
+    "input_tokens": {
+      "mean": 241141.33333333334,
+      "min": 202293,
+      "max": 283606
+    },
+    "keywords_found": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "output_tokens": {
+      "mean": 4499.666666666667,
+      "min": 3843,
+      "max": 4846
+    },
+    "rma_cache_served": {
+      "mean": 1,
+      "min": 0,
+      "max": 2
+    },
+    "rma_pointer_tokens": {
+      "mean": 0,
+      "min": 0,
+      "max": 0
+    },
+    "rtk_saved_tokens": {
+      "mean": 13,
+      "min": 0,
+      "max": 39
+    },
+    "served_segments": {
+      "mean": 2,
+      "min": 0,
+      "max": 4
+    },
+    "turns": {
+      "mean": 12.666666666666666,
+      "min": 10,
+      "max": 15
+    }
+  },
+  "sessions/rtk": {
+    "runs": 3,
+    "errors": 0,
+    "cost_usd": {
+      "mean": 0.0140754,
+      "min": 0.013734060000000001,
+      "max": 0.01464788
+    },
+    "duration_s": {
+      "mean": 10.480666666666666,
+      "min": 9.481,
+      "max": 11.215
+    },
+    "input_tokens": {
+      "mean": 246390.66666666666,
+      "min": 240382,
+      "max": 251598
+    },
+    "keywords_found": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "output_tokens": {
+      "mean": 4619.666666666667,
+      "min": 4514,
+      "max": 4674
+    },
+    "turns": {
+      "mean": 13,
+      "min": 12,
+      "max": 15
+    }
+  },
+  "single/none": {
+    "runs": 3,
+    "errors": 0,
+    "cost_usd": {
+      "mean": 0.0038440200000000005,
+      "min": 0.00330698,
+      "max": 0.004397160000000001
+    },
+    "duration_s": {
+      "mean": 7.067666666666667,
+      "min": 6.623,
+      "max": 7.325
+    },
+    "input_tokens": {
+      "mean": 63554,
+      "min": 60470,
+      "max": 67136
+    },
+    "keywords_found": {
+      "mean": 0.7777777777777778,
+      "min": 0.6666666666666666,
+      "max": 1.0
+    },
+    "output_tokens": {
+      "mean": 1124,
+      "min": 1016,
+      "max": 1217
+    },
+    "turns": {
+      "mean": 3,
+      "min": 3,
+      "max": 3
+    }
+  },
+  "single/rma": {
+    "runs": 3,
+    "errors": 0,
+    "bash_calls": {
+      "mean": 2.3333333333333335,
+      "min": 2,
+      "max": 3
+    },
+    "cache_segments": {
+      "mean": 1,
+      "min": 1,
+      "max": 1
+    },
+    "chained_calls": {
+      "mean": 2.3333333333333335,
+      "min": 2,
+      "max": 3
+    },
+    "cost_usd": {
+      "mean": 0.004953083333333334,
+      "min": 0.00424825,
+      "max": 0.005930390000000001
+    },
+    "duration_s": {
+      "mean": 10.232333333333333,
+      "min": 8.734,
+      "max": 12.968
+    },
+    "hit_rate": {
+      "mean": 0.0,
+      "min": 0.0,
+      "max": 0.0
+    },
+    "input_tokens": {
+      "mean": 92761.33333333333,
+      "min": 65404,
+      "max": 120799
+    },
+    "keywords_found": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "output_tokens": {
+      "mean": 1649.6666666666667,
+      "min": 1350,
+      "max": 2166
+    },
+    "rma_cache_served": {
+      "mean": 0,
+      "min": 0,
+      "max": 0
+    },
+    "rma_pointer_tokens": {
+      "mean": 0,
+      "min": 0,
+      "max": 0
+    },
+    "rtk_saved_tokens": {
+      "mean": 0,
+      "min": 0,
+      "max": 0
+    },
+    "served_segments": {
+      "mean": 0,
+      "min": 0,
+      "max": 0
+    },
+    "turns": {
+      "mean": 4.666666666666667,
+      "min": 3,
+      "max": 7
+    }
+  },
+  "single/rtk": {
+    "runs": 3,
+    "errors": 0,
+    "cost_usd": {
+      "mean": 0.004225090000000001,
+      "min": 0.0040563100000000005,
+      "max": 0.00443272
+    },
+    "duration_s": {
+      "mean": 8.195,
+      "min": 7.737,
+      "max": 8.937
+    },
+    "input_tokens": {
+      "mean": 72373,
+      "min": 62966,
+      "max": 88256
+    },
+    "keywords_found": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "output_tokens": {
+      "mean": 1344.3333333333333,
+      "min": 1195,
+      "max": 1522
+    },
+    "turns": {
+      "mean": 3.6666666666666665,
+      "min": 3,
+      "max": 4
+    }
+  }
+}
