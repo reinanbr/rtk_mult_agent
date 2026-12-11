@@ -3,8 +3,10 @@
 //!
 //! Detected: Cargo `path` dependencies and `git` dependencies (through Cargo.lock and the
 //! Cargo git checkouts), Go `replace` directives with local paths, package.json `file:` /
-//! `link:` dependencies, plus `[map] related` paths from the config. Dependencies inside
-//! the repo itself (workspace members, `workspace:` links) are not "related repos".
+//! `link:` dependencies and `workspace:` dependencies resolved through the workspace
+//! globs (pnpm-workspace.yaml, package.json `workspaces`), plus `[map] related` paths from
+//! the config. Dependencies inside the repo itself (workspace members in it) are not
+//! "related repos".
 
 use crate::git;
 use std::path::{Path, PathBuf};
@@ -68,9 +70,15 @@ pub fn detect(root: &Path, manual: &[String]) -> Vec<Related> {
             add(name, dir, format!("go.mod replace ({f})"));
         }
     }
+    let members = workspace_members(&root);
     for f in files.iter().filter(|f| file_name(f) == "package.json") {
         for (name, dir) in npm_links(&root.join(f)) {
             add(name, dir, format!("package.json link ({f})"));
+        }
+        for name in npm_workspace_deps(&root.join(f)) {
+            if let Some((_, dir)) = members.iter().find(|(n, _)| *n == name) {
+                add(name, dir.clone(), format!("package.json workspace: ({f})"));
+            }
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)));
@@ -331,6 +339,96 @@ fn npm_links(pkg: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
+/// Names of `workspace:` dependencies in a package.json.
+fn npm_workspace_deps(pkg: &Path) -> Vec<String> {
+    let Some(doc) = std::fs::read_to_string(pkg)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+    else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for k in [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ] {
+        if let Some(m) = doc.get(k).and_then(|v| v.as_object()) {
+            for (name, v) in m {
+                if v.as_str().is_some_and(|s| s.starts_with("workspace:")) {
+                    out.push(name.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Workspace members declared at the repo root: `(package name, directory)`. Patterns come
+/// from pnpm-workspace.yaml (`packages:` list) and package.json `workspaces` (array or
+/// `{ packages: [...] }`); supported forms are a plain path and a path ending in `/*` or
+/// `/**` (one level of directories; `**` is not walked deeper). Negated patterns are skipped.
+fn workspace_members(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut patterns: Vec<String> = Vec::new();
+    if let Ok(y) = std::fs::read_to_string(root.join("pnpm-workspace.yaml")) {
+        let mut in_packages = false;
+        for line in y.lines() {
+            let t = line.trim();
+            if !line.starts_with(char::is_whitespace) && !t.is_empty() {
+                in_packages = t.starts_with("packages:");
+                continue;
+            }
+            if let Some(item) = t.strip_prefix("- ").filter(|_| in_packages) {
+                patterns.push(item.trim().trim_matches(['\'', '"']).to_string());
+            }
+        }
+    }
+    if let Some(doc) = std::fs::read_to_string(root.join("package.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+    {
+        let ws = doc.get("workspaces");
+        let list = ws.and_then(|w| w.as_array()).or_else(|| {
+            ws.and_then(|w| w.get("packages"))
+                .and_then(|p| p.as_array())
+        });
+        patterns.extend(
+            list.into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(String::from)),
+        );
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for p in patterns.iter().filter(|p| !p.starts_with('!')) {
+        let (base, children) = match p.strip_suffix("/**").or_else(|| p.strip_suffix("/*")) {
+            Some(b) => (b, true),
+            None => (p.as_str(), false),
+        };
+        if base.contains('*') {
+            continue;
+        }
+        let base = root.join(base);
+        if !children {
+            dirs.push(base);
+        } else if let Ok(rd) = std::fs::read_dir(&base) {
+            dirs.extend(
+                rd.filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|d| d.is_dir()),
+            );
+        }
+    }
+    dirs.into_iter()
+        .filter_map(|d| {
+            let doc: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(d.join("package.json")).ok()?)
+                    .ok()?;
+            Some((doc.get("name")?.as_str()?.to_string(), d))
+        })
+        .collect()
+}
+
 /// One line per related directory, for the injected repo map and the CLI.
 pub fn summary(related: &[Related]) -> String {
     if related.is_empty() {
@@ -402,6 +500,37 @@ mod tests {
                 ("liba".into(), "liba".into()),
                 ("manual".into(), "manual".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn workspace_links_outside_the_repo_are_related_inside_are_not() {
+        let t = tempfile::tempdir().unwrap();
+        let app = t.path().join("app");
+        repo(&app);
+        write(
+            &app.join("pnpm-workspace.yaml"),
+            "packages:\n  - 'pkgs/*'\n  - \"../shared/*\"\n  - '!**/test'\nother: x\n",
+        );
+        write(&app.join("pkgs/ui/package.json"), r#"{"name": "@a/ui"}"#);
+        write(
+            &t.path().join("shared/core/package.json"),
+            r#"{"name": "@a/core"}"#,
+        );
+        write(
+            &app.join("package.json"),
+            r#"{"dependencies": {"@a/ui": "workspace:*", "@a/core": "workspace:^1"}}"#,
+        );
+        let got: Vec<(String, String)> = detect(&app, &[])
+            .into_iter()
+            .map(|r| (r.name, r.via))
+            .collect();
+        assert_eq!(
+            got,
+            [(
+                "@a/core".to_string(),
+                "package.json workspace: (package.json)".to_string()
+            )]
         );
     }
 

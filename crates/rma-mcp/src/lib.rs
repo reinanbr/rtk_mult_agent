@@ -6,7 +6,7 @@
 //! project (repo) and never return per-agent private data (e.g. cache entries that looked
 //! like they contained secrets).
 //!
-//! Tools: `rma_map`, `rma_board_post`, `rma_board_query`, `rma_handoff`, `rma_recall`,
+//! Tools: `rma_map`, `rma_deps_map` (M7), `rma_board_post`, `rma_board_query`, `rma_handoff`, `rma_recall`,
 //! `rma_budget`, `rma_bulk_read` (shared cache in front of `rtk bulk-read`).
 
 use rma_core::protocol::{
