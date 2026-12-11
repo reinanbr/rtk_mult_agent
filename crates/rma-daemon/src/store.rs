@@ -7,7 +7,7 @@ use rma_core::protocol::{AgentGain, GainQuery, LedgerPost, LedgerPre};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 pub struct Store {
     conn: Connection,
@@ -73,6 +73,154 @@ impl Store {
                 PRAGMA user_version = 1;",
             )?;
         }
+        if version < 2 {
+            self.conn.execute_batch(
+                "ALTER TABLE ledger ADD COLUMN pointer_saved_bytes INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE ledger ADD COLUMN saved_ms INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE ledger ADD COLUMN cache_note TEXT;
+                CREATE TABLE IF NOT EXISTS cache_entries (
+                    id                  INTEGER PRIMARY KEY,
+                    scope               TEXT    NOT NULL,
+                    key                 TEXT    NOT NULL,
+                    repo                TEXT    NOT NULL,
+                    epoch               INTEGER NOT NULL,
+                    cmd                 TEXT    NOT NULL,
+                    stdout              BLOB    NOT NULL,
+                    stderr              BLOB    NOT NULL,
+                    exit_code           INTEGER NOT NULL,
+                    producer_session    TEXT    NOT NULL,
+                    producer_agent      TEXT    NOT NULL,
+                    producer_agent_type TEXT,
+                    created_ms          INTEGER NOT NULL,
+                    duration_ms         INTEGER NOT NULL,
+                    UNIQUE (scope, key)
+                );
+                CREATE INDEX IF NOT EXISTS cache_created ON cache_entries (created_ms);
+                PRAGMA user_version = 2;",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn cache_get(&self, scope: &str, key: &str) -> Result<Option<Entry>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, repo, epoch, cmd, stdout, stderr, exit_code, producer_session,
+                        producer_agent, producer_agent_type, created_ms, duration_ms
+                 FROM cache_entries WHERE scope = ?1 AND key = ?2",
+                [scope, key],
+                |r| {
+                    Ok(Entry {
+                        id: r.get(0)?,
+                        repo: r.get(1)?,
+                        epoch: r.get::<_, i64>(2)? as u64,
+                        cmd: r.get(3)?,
+                        stdout: r.get(4)?,
+                        stderr: r.get(5)?,
+                        exit_code: r.get(6)?,
+                        producer_session: r.get(7)?,
+                        producer_agent: r.get(8)?,
+                        producer_agent_type: r.get(9)?,
+                        created_ms: r.get(10)?,
+                        duration_ms: r.get::<_, i64>(11)? as u64,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Insert or replace the entry for (scope, key); returns its id.
+    pub fn cache_put(&self, scope: &str, key: &str, e: &Entry) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO cache_entries (scope, key, repo, epoch, cmd, stdout, stderr, exit_code,
+                 producer_session, producer_agent, producer_agent_type, created_ms, duration_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT (scope, key) DO UPDATE SET
+                 repo = excluded.repo, epoch = excluded.epoch, cmd = excluded.cmd,
+                 stdout = excluded.stdout, stderr = excluded.stderr,
+                 exit_code = excluded.exit_code, producer_session = excluded.producer_session,
+                 producer_agent = excluded.producer_agent,
+                 producer_agent_type = excluded.producer_agent_type,
+                 created_ms = excluded.created_ms, duration_ms = excluded.duration_ms",
+            params![
+                scope,
+                key,
+                e.repo,
+                e.epoch as i64,
+                e.cmd,
+                e.stdout,
+                e.stderr,
+                e.exit_code,
+                e.producer_session,
+                e.producer_agent,
+                e.producer_agent_type,
+                e.created_ms,
+                e.duration_ms as i64,
+            ],
+        )?;
+        Ok(self.conn.query_row(
+            "SELECT id FROM cache_entries WHERE scope = ?1 AND key = ?2",
+            [scope, key],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn cache_delete(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM cache_entries WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Drop entries older than `max_age_ms`, then keep at most `max_entries` newest.
+    pub fn cache_sweep(&self, now_ms: i64, max_age_ms: i64, max_entries: i64) -> Result<usize> {
+        let mut n = self.conn.execute(
+            "DELETE FROM cache_entries WHERE created_ms < ?1",
+            [now_ms - max_age_ms],
+        )?;
+        n += self.conn.execute(
+            "DELETE FROM cache_entries WHERE id NOT IN
+                 (SELECT id FROM cache_entries ORDER BY created_ms DESC LIMIT ?1)",
+            [max_entries],
+        )?;
+        Ok(n)
+    }
+
+    /// Entries are only valid for the daemon run that created them (epochs live in memory).
+    pub fn cache_clear(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM cache_entries", [])?;
+        Ok(())
+    }
+
+    pub fn cache_count(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM cache_entries", [], |r| r.get(0))?)
+    }
+
+    /// Record how `rma exec` served a ledger row.
+    pub fn ledger_cache(
+        &self,
+        session_id: &str,
+        tool_use_id: &str,
+        status: &str,
+        pointer_saved_bytes: u64,
+        saved_ms: u64,
+        note: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE ledger SET cache_status = ?3, pointer_saved_bytes = ?4, saved_ms = ?5,
+                 cache_note = ?6
+             WHERE session_id = ?1 AND tool_use_id = ?2",
+            params![
+                session_id,
+                tool_use_id,
+                status,
+                pointer_saved_bytes as i64,
+                saved_ms as i64,
+                note
+            ],
+        )?;
         Ok(())
     }
 
@@ -114,7 +262,7 @@ impl Store {
                                  final_cmd, post_ts_ms, output_bytes, duration_ms, failed)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?1, ?8, ?9, ?10)
              ON CONFLICT (session_id, tool_use_id) DO UPDATE SET
-                 final_cmd = COALESCE(excluded.final_cmd, ledger.final_cmd),
+                 final_cmd = COALESCE(ledger.final_cmd, excluded.final_cmd),
                  post_ts_ms = excluded.post_ts_ms,
                  output_bytes = excluded.output_bytes,
                  duration_ms = excluded.duration_ms,
@@ -139,7 +287,8 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT session_id, agent, MAX(agent_type), COUNT(*), SUM(rtk_rewritten),
                     SUM(COALESCE(output_bytes, 0)), SUM(raw_bytes),
-                    SUM(cache_status = 'hit'), MIN(ts_ms), MAX(ts_ms)
+                    SUM(cache_status IN ('hit', 'pointer', 'wait')), MIN(ts_ms), MAX(ts_ms),
+                    SUM(pointer_saved_bytes), SUM(saved_ms)
              FROM ledger
              WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR ts_ms >= ?2)
              GROUP BY session_id, agent
@@ -157,6 +306,8 @@ impl Store {
                 cache_hits: r.get::<_, i64>(7)? as u64,
                 first_ts_ms: r.get(8)?,
                 last_ts_ms: r.get(9)?,
+                pointer_saved_bytes: r.get::<_, i64>(10)? as u64,
+                saved_ms: r.get::<_, i64>(11)? as u64,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -194,6 +345,22 @@ impl Store {
             )
             .optional()?)
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub id: i64,
+    pub repo: String,
+    pub epoch: u64,
+    pub cmd: String,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: i32,
+    pub producer_session: String,
+    pub producer_agent: String,
+    pub producer_agent_type: Option<String>,
+    pub created_ms: i64,
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -304,5 +471,64 @@ mod tests {
             .unwrap();
         let s = Store::open(&path).unwrap();
         assert!(s.ledger_row("s", "t").unwrap().is_some());
+    }
+
+    fn entry(out: &str, created: i64) -> Entry {
+        Entry {
+            id: 0,
+            repo: "/r".into(),
+            epoch: 3,
+            cmd: "rtk git status".into(),
+            stdout: out.as_bytes().to_vec(),
+            stderr: vec![],
+            exit_code: 0,
+            producer_session: "s".into(),
+            producer_agent: "main".into(),
+            producer_agent_type: None,
+            created_ms: created,
+            duration_ms: 12,
+        }
+    }
+
+    #[test]
+    fn cache_put_get_replace_sweep() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.cache_put("r", "k", &entry("one", 100)).unwrap();
+        let got = s.cache_get("r", "k").unwrap().unwrap();
+        assert_eq!(got.id, id);
+        assert_eq!(got.stdout, b"one");
+        assert_eq!(got.epoch, 3);
+        assert!(s.cache_get("other-scope", "k").unwrap().is_none());
+        s.cache_put("r", "k", &entry("two", 200)).unwrap();
+        assert_eq!(s.cache_get("r", "k").unwrap().unwrap().stdout, b"two");
+        assert_eq!(s.cache_count().unwrap(), 1);
+        s.cache_put("r", "k2", &entry("x", 50)).unwrap();
+        assert_eq!(s.cache_sweep(1_000, 900, 10).unwrap(), 1, "k2 too old");
+        s.cache_put("r", "k3", &entry("y", 300)).unwrap();
+        assert_eq!(
+            s.cache_sweep(1_000, 10_000, 1).unwrap(),
+            1,
+            "cap keeps newest"
+        );
+        assert!(s.cache_get("r", "k3").unwrap().is_some());
+    }
+
+    #[test]
+    fn ledger_cache_status_and_savings() {
+        let s = Store::open_in_memory().unwrap();
+        s.ledger_pre(&pre("s", "a", "t1", 1)).unwrap();
+        s.ledger_cache("s", "t1", "pointer", 400, 30, None).unwrap();
+        s.ledger_post(&post("s", "a", "t1", 60, 2)).unwrap();
+        let g = s.gain(&GainQuery::default()).unwrap();
+        assert_eq!(g[0].cache_hits, 1);
+        assert_eq!(g[0].pointer_saved_bytes, 400);
+        assert_eq!(g[0].saved_ms, 30);
+        let row = s.ledger_row("s", "t1").unwrap().unwrap();
+        assert_eq!(row.cache_status, "pointer");
+        assert_eq!(
+            row.final_cmd.as_deref(),
+            Some("rtk git status"),
+            "pre's command kept"
+        );
     }
 }
