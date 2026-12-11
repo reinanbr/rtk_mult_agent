@@ -436,3 +436,73 @@ fn real_rtk_wrapped_command_end_to_end() {
     );
     assert!(text(&second).ends_with(&text(&direct)));
 }
+
+// ---------------------------------------------------------------- M3
+
+fn post_in(cwd: &Path, cmd: &str, agent: &str, tool_use: &str, stdout: &str) -> String {
+    let mut v: serde_json::Value =
+        serde_json::from_str(&post(cmd, Some(agent), tool_use, stdout)).unwrap();
+    v["cwd"] = cwd.display().to_string().into();
+    v.to_string()
+}
+
+#[test]
+fn budgets_end_to_end_soft_notice_then_hard_deny() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let h = Harness::with_config(
+        "/nonexistent",
+        "[budgets]\nper_agent_soft = 10\nper_agent_hard = 30\n",
+    );
+    // 48 bytes = 12 tokens: crosses soft, notice once.
+    let out = h.hook(&post_in(&r, "cargo build", "sub", "t1", &"x".repeat(48)));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("soft limit ~10"));
+    let out = h.hook(&post_in(&r, "cargo build", "sub", "t2", "y"));
+    assert!(out.stdout.is_empty(), "soft notice is given once");
+    // Main agent is exempt from per-agent limits.
+    let mut main_pre: serde_json::Value =
+        serde_json::from_str(&pre("cargo build", None, "m1")).unwrap();
+    main_pre["cwd"] = r.display().to_string().into();
+    h.hook(&post_in(&r, "cargo build", "sub", "t3", &"z".repeat(200)));
+    let out = h.hook(&main_pre.to_string());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("deny"));
+    // The subagent is over hard: next Bash is denied.
+    let mut sub_pre: serde_json::Value =
+        serde_json::from_str(&pre("cargo build", Some("sub"), "t4")).unwrap();
+    sub_pre["cwd"] = r.display().to_string().into();
+    let out = h.hook(&sub_pre.to_string());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+}
+
+/// Correlation against rows written by the real rtk (format, cwd, timing).
+#[test]
+fn real_rtk_history_correlation() {
+    if Command::new("rtk").arg("--version").output().is_err() {
+        eprintln!("SKIP real_rtk_history_correlation: `rtk` not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let h = Harness::new("rtk");
+    let mut p: serde_json::Value =
+        serde_json::from_str(&pre("git status", Some("sub"), "t1")).unwrap();
+    p["cwd"] = r.display().to_string().into();
+    h.hook(&p.to_string());
+    let ran = h.sh("rtk git status", &r, None);
+    h.hook(&post_in(&r, "rtk git status", "sub", "t1", &text(&ran)));
+
+    let rtk_db = h.dir.path().join("rtk-history.db");
+    assert!(rtk_db.is_file(), "rtk wrote its history to RTK_DB_PATH");
+    let store = h.store();
+    let later = rma_core::protocol::now_ms() + 60_000;
+    assert_eq!(store.reconcile_rtk(&rtk_db, later).unwrap(), 1);
+    let g = store.gain(&Default::default()).unwrap();
+    let sub = g.iter().find(|a| a.agent == "sub").unwrap();
+    assert_eq!(sub.rtk_matched_calls, 1, "{g:?}");
+    assert!(sub.rtk_input_tokens > 0);
+}

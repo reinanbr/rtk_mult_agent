@@ -36,5 +36,12 @@ Versions follow [SemVer](https://semver.org/).
   session and subagent transcripts into `<project>/.rma/sessions/` (incremental, atomic,
   `.gitignore` = `*`), printing nothing, so it costs no tokens. `sessions` lists them;
   `restore` puts a lost transcript back for `claude --resume`.
+- M3: `gain` (totals) and `gain --by-agent`, table or `--format json`, with RTK savings
+  (from RTK's history.db, read-only, attributed only on a unique match) and rma savings
+  (pointer bytes, command time) kept separate. Read calls are now in the ledger.
+- M3: F3 budgets on tool output per agent and per session (soft notice once, adaptive
+  intensity past soft, PreToolUse deny past hard or warn-only), `budget` command.
+- M3: hooks replace an older-protocol `rmad` left running after an upgrade. Protocol v3,
+  DB schema v3.
 - CI: fmt, clippy `-D warnings`, tests on Linux and macOS (integration tests use `rtk-oss`
   when available).

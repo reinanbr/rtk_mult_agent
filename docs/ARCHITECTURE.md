@@ -126,6 +126,36 @@ on these events, so no tokens are spent. In particular, `UserPromptSubmit` stdou
 otherwise be injected into the context. A generated "work summary" would cost model
 tokens, so it is deliberately not offered. `restore` never overwrites a longer original.
 
+## 4c. F2 per-agent accounting and F3 budgets (M3)
+
+**Ledger.** One row per Bash and Read call: (session, agent, agent_type, cwd, commands,
+Pre/Post time, output bytes the agent received, cache status). Read output size is
+`tool_response.file.content` length (else the serialized response), an estimate.
+
+**RTK correlation** (`rma-daemon/src/rtk_history.rs`, run by `gain` before reporting):
+RTK's `history.db` has no session/agent column, so a row is attributed to a call only if
+exactly one call matches: same cwd, RTK timestamp in [Pre − 1 s, Post + 2 s], and the
+program+subcommand words of RTK's `original_cmd` appear in the agent's command. Calls
+served by the rma cache are excluded (rtk didn't run) and marked `cached`. A row matching
+several calls makes them `ambiguous`, and they're excluded from per-agent RTK numbers.
+`gain` reports RTK figures (RTK's own chars/4 estimates) and rma figures (pointer bytes
+not re-sent, command time saved by hits) in separate columns/JSON objects.
+
+**Budgets** are on tool *output received*, in estimated tokens (we can't see model
+input/output tokens from hooks; see C5). Per agent and per session, soft and hard; 0 = off
+(default). The main agent is exempt from per-agent limits unless `apply_to_main`.
+- Crossing a level: one-time `additionalContext` notice at PostToolUse (~60 tokens).
+- Past soft (adaptive intensity): same-agent repeats become pointers even with
+  `repeat = "full"`, and Read dedup turns on for that agent.
+- Past hard with `hard_action = "deny"`: PreToolUse deny for Bash and Read with a
+  "summarize what you found and finish" reason (rtk is not run). `"warn"` only notifies.
+- Limits travel with each request (the hook just loaded the config), so changing them
+  needs no daemon restart.
+
+**Upgrades.** If a hook finds an older-protocol `rmad` still running, it asks it to shut
+down (using that version's `shutdown`) and starts the new one; otherwise every hook would
+fail open until the old daemon's idle timeout.
+
 ## 5. Failure model
 
 Fail-open everywhere: daemon down, socket timeout (50 ms), SQLite error, rtk missing →

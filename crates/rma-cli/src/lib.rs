@@ -74,7 +74,7 @@ enum Cmd {
     Status,
     /// Per-agent ledger (byte-based estimates).
     Gain {
-        /// One row per agent (the only grouping so far; accepted for forward compatibility).
+        /// One row per agent (default: totals only).
         #[arg(long)]
         by_agent: bool,
         /// Only this session.
@@ -83,7 +83,6 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
     },
-    /// Control the daemon (rmad).
     /// List session checkpoints saved in this project (F7, `checkpoint.enabled`).
     Sessions {
         /// Project dir (default: current dir's repo root).
@@ -98,6 +97,14 @@ enum Cmd {
         #[arg(long)]
         project: Option<PathBuf>,
     },
+    /// Per-agent tool-output spend against the [budgets] limits (F3).
+    Budget {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
+    /// Control the daemon (rmad).
     Daemon {
         #[arg(value_enum)]
         action: DaemonAction,
@@ -194,10 +201,11 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Doctor => doctor(),
         Cmd::Status => status(),
         Cmd::Gain {
-            by_agent: _,
+            by_agent,
             session,
             format,
-        } => gain(session, format),
+        } => gain(session, by_agent, format),
+        Cmd::Budget { session, format } => budget(session, format),
         Cmd::Sessions { project } => sessions(project),
         Cmd::Restore { session, project } => restore(session, project),
         Cmd::Daemon { action } => daemon(action),
@@ -333,35 +341,99 @@ fn load_gain(session: Option<String>) -> Result<Vec<AgentGain>> {
         return Ok(vec![]);
     }
     let store = rma_daemon::store::Store::open(&db)?;
+    // Best effort: settle finished calls against RTK's history.db (read-only).
+    if let Some(rtk_db) = rma_daemon::rtk_history::default_path() {
+        if let Err(e) = store.reconcile_rtk(&rtk_db, rma_core::protocol::now_ms()) {
+            eprintln!("note: RTK history correlation skipped: {e}");
+        }
+    }
     store.gain(&GainQuery {
         session_id: session,
         since_ms: None,
     })
 }
 
-fn gain(session: Option<String>, format: Format) -> Result<i32> {
+fn short(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+fn pct(part: u64, whole: u64) -> String {
+    if whole == 0 {
+        "-".into()
+    } else {
+        format!("{:.0}%", part as f64 * 100.0 / whole as f64)
+    }
+}
+
+fn gain_json(r: &AgentGain) -> serde_json::Value {
+    serde_json::json!({
+        "session_id": r.session_id,
+        "agent": r.agent,
+        "agent_type": r.agent_type,
+        "calls": r.calls,
+        "read_calls": r.read_calls,
+        "received": {
+            "output_bytes": r.output_bytes,
+            "tokens_est": estimate_tokens(r.output_bytes),
+        },
+        "rtk": {
+            "rewritten_calls": r.rtk_rewritten_calls,
+            "matched_calls": r.rtk_matched_calls,
+            "ambiguous_calls": r.rtk_ambiguous_calls,
+            "cache_served_calls": r.rtk_cached_calls,
+            "input_tokens_est": r.rtk_input_tokens,
+            "output_tokens_est": r.rtk_output_tokens,
+            "saved_tokens_est": r.rtk_saved_tokens,
+        },
+        "rma": {
+            "cache_served_calls": r.cache_hits,
+            "pointer_saved_bytes": r.pointer_saved_bytes,
+            "pointer_saved_tokens_est": estimate_tokens(r.pointer_saved_bytes),
+            "command_time_saved_ms": r.saved_ms,
+        },
+        "first_ts_ms": r.first_ts_ms,
+        "last_ts_ms": r.last_ts_ms,
+    })
+}
+
+fn total(rows: &[AgentGain]) -> AgentGain {
+    let mut t = AgentGain {
+        agent: "TOTAL".into(),
+        ..Default::default()
+    };
+    for r in rows {
+        t.calls += r.calls;
+        t.read_calls += r.read_calls;
+        t.rtk_rewritten_calls += r.rtk_rewritten_calls;
+        t.output_bytes += r.output_bytes;
+        t.cache_hits += r.cache_hits;
+        t.pointer_saved_bytes += r.pointer_saved_bytes;
+        t.saved_ms += r.saved_ms;
+        t.rtk_matched_calls += r.rtk_matched_calls;
+        t.rtk_ambiguous_calls += r.rtk_ambiguous_calls;
+        t.rtk_cached_calls += r.rtk_cached_calls;
+        t.rtk_input_tokens += r.rtk_input_tokens;
+        t.rtk_output_tokens += r.rtk_output_tokens;
+        t.rtk_saved_tokens += r.rtk_saved_tokens;
+    }
+    t.first_ts_ms = rows.iter().map(|r| r.first_ts_ms).min().unwrap_or(0);
+    t.last_ts_ms = rows.iter().map(|r| r.last_ts_ms).max().unwrap_or(0);
+    t
+}
+
+fn gain(session: Option<String>, by_agent: bool, format: Format) -> Result<i32> {
     let rows = load_gain(session)?;
+    let t = total(&rows);
     if format == Format::Json {
-        let out = serde_json::json!({
-            "estimate": "tokens = bytes / 4 (no tokenizer); output_bytes = what agents received after RTK",
-            "raw_bytes_note": "raw (pre-RTK) bytes are filled from RTK's history.db from M3 on; null = unknown",
-            "agents": rows.iter().map(|r| serde_json::json!({
-                "session_id": r.session_id,
-                "agent": r.agent,
-                "agent_type": r.agent_type,
-                "calls": r.calls,
-                "rtk_rewritten_calls": r.rtk_rewritten_calls,
-                "output_bytes": r.output_bytes,
-                "output_tokens_est": estimate_tokens(r.output_bytes),
-                "raw_bytes": r.raw_bytes,
-                "cache_served_calls": r.cache_hits,
-                "pointer_saved_bytes": r.pointer_saved_bytes,
-                "pointer_saved_tokens_est": estimate_tokens(r.pointer_saved_bytes),
-                "saved_ms": r.saved_ms,
-                "first_ts_ms": r.first_ts_ms,
-                "last_ts_ms": r.last_ts_ms,
-            })).collect::<Vec<_>>(),
+        let mut out = serde_json::json!({
+            "estimates": "all token figures are byte/char counts divided by 4 (no tokenizer)",
+            "rtk_note": "RTK figures come from RTK's history.db, attributed to an agent only when exactly one call matches (same cwd, time window, command); ambiguous calls are excluded",
+            "rma_note": "pointer savings are tokens not re-sent to the same agent; cache hits for other agents save command time, not tokens",
+            "total": gain_json(&t),
         });
+        if by_agent {
+            out["agents"] = rows.iter().map(gain_json).collect();
+        }
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(0);
     }
@@ -369,45 +441,118 @@ fn gain(session: Option<String>, format: Format) -> Result<i32> {
         println!("no ledger data yet (is the hook installed? `rtk_mult_agent doctor`)");
         return Ok(0);
     }
+    let shown: Vec<&AgentGain> = if by_agent {
+        rows.iter().chain(std::iter::once(&t)).collect()
+    } else {
+        vec![&t]
+    };
     println!(
-        "{:<10} {:<18} {:<16} {:>6} {:>6} {:>10} {:>9} {:>5} {:>10}",
-        "SESSION", "AGENT", "TYPE", "CALLS", "RTK", "OUT BYTES", "~TOKENS", "HITS", "PTR SAVED"
+        "{:<9} {:<18} {:<14} {:>6} {:>9} | {:>9} {:>9} {:>5} | {:>5} {:>9} {:>8}",
+        "SESSION",
+        "AGENT",
+        "TYPE",
+        "CALLS",
+        "~RECV TK",
+        "RTK RAW",
+        "RTK SAVE",
+        "RTK%",
+        "HITS",
+        "PTR SAVE",
+        "TIME"
     );
-    let (mut calls, mut bytes, mut ptr, mut ms) = (0, 0, 0, 0);
-    for r in &rows {
-        calls += r.calls;
-        bytes += r.output_bytes;
-        ptr += r.pointer_saved_bytes;
-        ms += r.saved_ms;
+    for r in shown {
         println!(
-            "{:<10} {:<18} {:<16} {:>6} {:>6} {:>10} {:>9} {:>5} {:>10}",
-            r.session_id.chars().take(8).collect::<String>(),
-            r.agent.chars().take(18).collect::<String>(),
-            r.agent_type
-                .as_deref()
-                .unwrap_or("-")
-                .chars()
-                .take(16)
-                .collect::<String>(),
+            "{:<9} {:<18} {:<14} {:>6} {:>9} | {:>9} {:>9} {:>5} | {:>5} {:>9} {:>7.1}s",
+            short(&r.session_id, 8),
+            short(&r.agent, 18),
+            short(r.agent_type.as_deref().unwrap_or("-"), 14),
             r.calls,
-            r.rtk_rewritten_calls,
-            r.output_bytes,
             estimate_tokens(r.output_bytes),
+            r.rtk_input_tokens,
+            r.rtk_saved_tokens,
+            pct(r.rtk_saved_tokens, r.rtk_input_tokens),
             r.cache_hits,
-            r.pointer_saved_bytes
+            estimate_tokens(r.pointer_saved_bytes),
+            r.saved_ms as f64 / 1000.0
         );
     }
     println!(
-        "total: {calls} Bash calls, {bytes} bytes received (~{} tokens, estimated as bytes/4)",
-        estimate_tokens(bytes)
+        "All figures are estimates (bytes/4). RTK columns: of {} rewritten calls, {} matched in RTK's \
+         history, {} were served by the rma cache (rtk did not run), {} ambiguous (excluded). \
+         HITS/PTR SAVE/TIME: rma cache (pointers save tokens; hits for other agents save time).",
+        t.rtk_rewritten_calls, t.rtk_matched_calls, t.rtk_cached_calls, t.rtk_ambiguous_calls
     );
+    Ok(0)
+}
+
+fn budget(session: Option<String>, format: Format) -> Result<i32> {
+    let cfg = Config::load_or_default();
+    let b = &cfg.budgets;
+    let rows = load_gain(session)?;
+    let mut session_tokens: std::collections::HashMap<&str, u64> = Default::default();
+    for r in &rows {
+        *session_tokens.entry(&r.session_id).or_default() += estimate_tokens(r.output_bytes);
+    }
+    let view: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            let at = estimate_tokens(r.output_bytes);
+            let st = session_tokens[r.session_id.as_str()];
+            let is_main = r.agent == rma_core::agent::MAIN_AGENT;
+            let (level, scope) = rma_core::budget::level(b, at, st, is_main);
+            (r, at, st, level, scope)
+        })
+        .collect();
+    if format == Format::Json {
+        let out = serde_json::json!({
+            "limits": b,
+            "estimate": "tokens of tool output received = bytes / 4",
+            "agents": view.iter().map(|(r, at, st, level, scope)| serde_json::json!({
+                "session_id": r.session_id, "agent": r.agent, "agent_type": r.agent_type,
+                "agent_tokens_est": at, "session_tokens_est": st,
+                "level": level, "decided_by": scope,
+            })).collect::<Vec<_>>(),
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(0);
+    }
+    if !b.any() {
+        println!("budgets are off (set [budgets] per_agent_soft / per_agent_hard / per_session_* in the config)");
+    } else {
+        let lim = |v: u64| {
+            if v == 0 {
+                "-".to_string()
+            } else {
+                v.to_string()
+            }
+        };
+        println!(
+            "limits (est. tokens): agent soft {} hard {} | session soft {} hard {} | main agent {} | hard action {:?}",
+            lim(b.per_agent_soft), lim(b.per_agent_hard), lim(b.per_session_soft), lim(b.per_session_hard),
+            if b.apply_to_main { "included" } else { "exempt from per-agent limits" },
+            b.hard_action
+        );
+    }
     println!(
-        "rma cache: {ptr} bytes not re-sent via same-agent pointers (~{} tokens, estimated), \
-         {:.1}s of command time saved by hits",
-        estimate_tokens(ptr),
-        ms as f64 / 1000.0
+        "{:<9} {:<18} {:<14} {:>10} {:>10}  LEVEL",
+        "SESSION", "AGENT", "TYPE", "AGENT ~TK", "SESS ~TK"
     );
-    println!("RTK = calls RTK rewrote. HITS = calls served by the rma cache. RTK raw-vs-filtered savings arrive in M3.");
+    for (r, at, st, level, scope) in &view {
+        println!(
+            "{:<9} {:<18} {:<14} {:>10} {:>10}  {:?}{}",
+            short(&r.session_id, 8),
+            short(&r.agent, 18),
+            short(r.agent_type.as_deref().unwrap_or("-"), 14),
+            at,
+            st,
+            level,
+            if *level == rma_core::budget::Level::Ok {
+                String::new()
+            } else {
+                format!(" ({scope:?} limit)")
+            }
+        );
+    }
     Ok(0)
 }
 
