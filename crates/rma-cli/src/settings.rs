@@ -10,8 +10,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 /// Events and matcher our hook is installed on (M1).
-pub const OUR_EVENTS: &[&str] = &["PreToolUse", "PostToolUse", "PostToolUseFailure"];
-pub const OUR_MATCHER: &str = "Bash";
+/// Tools whose calls we see: Bash (RTK chaining, cache, writers), edits (write windows),
+/// Read (F1b read dedup; a no-op unless `cache.read_dedup` is on).
+pub const TOOL_MATCHER: &str = "Bash|Edit|Write|NotebookEdit|Read";
+
+/// (event, matcher) pairs we install. `None` = no matcher (event has no tool).
+pub const OUR_ENTRIES: &[(&str, Option<&str>)] = &[
+    ("PreToolUse", Some(TOOL_MATCHER)),
+    ("PostToolUse", Some(TOOL_MATCHER)),
+    ("PostToolUseFailure", Some(TOOL_MATCHER)),
+    ("PreCompact", None),
+    ("SessionStart", None),
+];
 
 fn tokens(cmd: &str) -> Vec<&str> {
     cmd.split_whitespace().collect()
@@ -98,8 +108,8 @@ fn entries<'a>(hooks: &'a mut Map<String, Value>, event: &str) -> Result<&'a mut
     }
 }
 
-fn has_our_hook(list: &[Value]) -> bool {
-    list.iter().any(|e| {
+fn our_entry(list: &[Value]) -> Option<usize> {
+    list.iter().position(|e| {
         e["hooks"]
             .as_array()
             .is_some_and(|hs| hs.iter().any(|h| is_our_hook(hook_cmd(h))))
@@ -112,18 +122,39 @@ pub fn install(settings: &mut Value, our_cmd: &str, narrow_rtk: bool) -> Result<
     let mut report = InstallReport::default();
     let hooks = hooks_obj(settings)?;
 
-    for event in OUR_EVENTS {
+    for (event, matcher) in OUR_ENTRIES {
         let list = entries(hooks, event)?;
-        if has_our_hook(list) {
+        if let Some(i) = our_entry(list) {
+            // Upgrade an entry written by an older version (e.g. M1's plain "Bash").
+            let current = list[i]
+                .get("matcher")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let only_ours = list[i]["hooks"].as_array().is_some_and(|h| h.len() == 1);
+            if current.as_deref() != *matcher && only_ours {
+                match matcher {
+                    Some(m) => list[i]["matcher"] = json!(m),
+                    None => {
+                        if let Some(o) = list[i].as_object_mut() {
+                            o.remove("matcher");
+                        }
+                    }
+                }
+                report
+                    .changes
+                    .push(format!("update {event} matcher {current:?} → {matcher:?}"));
+            }
             continue;
         }
-        list.push(json!({
-            "matcher": OUR_MATCHER,
-            "hooks": [{ "type": "command", "command": our_cmd }]
-        }));
-        report
-            .changes
-            .push(format!("add {event} [{OUR_MATCHER}] → {our_cmd}"));
+        let mut entry = json!({ "hooks": [{ "type": "command", "command": our_cmd }] });
+        if let Some(m) = matcher {
+            entry["matcher"] = json!(m);
+        }
+        list.push(entry);
+        report.changes.push(format!(
+            "add {event} [{}] → {our_cmd}",
+            matcher.unwrap_or("*")
+        ));
     }
 
     if narrow_rtk {
@@ -323,12 +354,26 @@ mod tests {
         let pre = s["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(pre[0]["matcher"], "Read");
         assert_eq!(pre[0]["hooks"][0]["command"], "rtk hook claude");
-        assert_eq!(pre[1]["matcher"], "Bash");
+        assert_eq!(pre[1]["matcher"], TOOL_MATCHER);
         assert_eq!(pre[1]["hooks"][0]["command"], RMA);
+        assert_eq!(s["hooks"]["PreCompact"][0]["hooks"][0]["command"], RMA);
+        assert!(s["hooks"]["SessionStart"][0].get("matcher").is_none());
         assert!(s["hooks"]["PostToolUse"].is_array());
         assert!(s["hooks"]["PostToolUseFailure"].is_array());
         assert_eq!(r.narrowed.len(), 1);
         assert_eq!(bash_pre_hooks(&s), vec![RMA.to_string()]);
+    }
+
+    #[test]
+    fn install_upgrades_m1_bash_only_entry() {
+        let mut s = json!({"hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": RMA}]}
+        ]}});
+        let r = install(&mut s, RMA, false).unwrap();
+        let pre = s["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 1);
+        assert_eq!(pre[0]["matcher"], TOOL_MATCHER);
+        assert!(r.changes.iter().any(|c| c.starts_with("update PreToolUse")));
     }
 
     #[test]

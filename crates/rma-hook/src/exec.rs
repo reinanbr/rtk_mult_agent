@@ -1,0 +1,337 @@
+//! `rma exec -- <command>`: runs inside the agent's Bash shell in place of a cacheable
+//! read-only command (the hook substituted it). Serves a cached result, waits for an
+//! identical run in flight, or runs the command and offers the result to the cache.
+//!
+//! Every failure path runs the real command: a stale cached result is worse than none.
+
+use rma_core::cachekey::{self, KeyInput};
+use rma_core::cmdline::{self, Segment};
+use rma_core::config::{CacheScope, RepeatMode};
+use rma_core::protocol::{b64, unb64, CacheBegin, CacheEnd, CacheReply, CachedOutput, Op};
+use rma_core::Config;
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Default)]
+pub struct ExecArgs {
+    pub session: String,
+    pub agent: String,
+    pub agent_type: Option<String>,
+    pub tool_use: String,
+    pub argv: Vec<String>,
+}
+
+/// Longest we wait for an identical run in flight (the Bash tool's own timeout is the
+/// real limit; this only bounds a stuck daemon).
+const WAIT_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+pub fn human_age(ms: i64) -> String {
+    let s = (ms.max(0) / 1000) as u64;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m", s / 60),
+        _ => format!("{}h{}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
+fn who(e: &CachedOutput, same_agent: bool) -> String {
+    if same_agent {
+        return "your own identical run".into();
+    }
+    let ty = e
+        .producer_agent_type
+        .as_deref()
+        .map(|t| format!(" ({t})"))
+        .unwrap_or_default();
+    if e.producer_agent == rma_core::agent::MAIN_AGENT {
+        format!("the main agent's identical run{ty}")
+    } else {
+        let short: String = e.producer_agent.chars().take(8).collect();
+        format!("agent {short}{ty}'s identical run")
+    }
+}
+
+/// Text printed for a cache reply. Separate from I/O for testing.
+pub fn render_hit(
+    e: &CachedOutput,
+    pointer: bool,
+    waited: bool,
+    same_agent: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    let age = human_age(e.age_ms);
+    if pointer {
+        let msg = format!(
+            "[rma: output unchanged since your identical run {age} ago and still in your context, \
+             so it is not repeated. Run the same command again to get the full output.]\n"
+        );
+        return (msg.into_bytes(), vec![]);
+    }
+    let header = if waited {
+        format!(
+            "[rma cache hit: reused {} that was in progress]\n",
+            who(e, same_agent)
+        )
+    } else {
+        format!(
+            "[rma cache hit: same output as {} {age} ago]\n",
+            who(e, same_agent)
+        )
+    };
+    let mut out = header.into_bytes();
+    out.extend(unb64(&e.stdout_b64));
+    (out, unb64(&e.stderr_b64))
+}
+
+fn storable_exit(argv: &[String], code: i32) -> bool {
+    let seg = Segment {
+        words: argv.to_vec(),
+        ..Default::default()
+    };
+    let logical = cmdline::logical_argv(&seg);
+    code == 0
+        || (code == 1
+            && logical
+                .first()
+                .is_some_and(|c| matches!(cmdline::basename(c), "grep" | "egrep" | "fgrep" | "rg")))
+}
+
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(1))
+}
+
+fn spawn_error(cmd: &str, e: &std::io::Error) -> i32 {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            eprintln!("{cmd}: command not found");
+            127
+        }
+        _ => {
+            eprintln!("{cmd}: {e}");
+            126
+        }
+    }
+}
+
+/// Run with inherited stdio, as the shell would have.
+pub fn run_direct(argv: &[String]) -> i32 {
+    match Command::new(&argv[0]).args(&argv[1..]).status() {
+        Ok(s) => exit_code(s),
+        Err(e) => spawn_error(&argv[0], &e),
+    }
+}
+
+struct Captured {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    code: i32,
+    duration_ms: u64,
+}
+
+fn run_capture(argv: &[String]) -> Result<Captured, i32> {
+    let start = Instant::now();
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| spawn_error(&argv[0], &e))?;
+    let mut so = child.stdout.take().expect("piped");
+    let mut se = child.stderr.take().expect("piped");
+    let t_out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = so.read_to_end(&mut b);
+        b
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = se.read_to_end(&mut b);
+        b
+    });
+    let status = child.wait().map_err(|e| spawn_error(&argv[0], &e))?;
+    Ok(Captured {
+        stdout: t_out.join().unwrap_or_default(),
+        stderr: t_err.join().unwrap_or_default(),
+        code: exit_code(status),
+        duration_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
+fn emit(stdout: &[u8], stderr: &[u8]) {
+    let _ = std::io::stdout().write_all(stdout);
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().write_all(stderr);
+}
+
+pub fn scope_id(cfg: &Config, a: &ExecArgs) -> String {
+    match cfg.cache.scope {
+        CacheScope::Agent => format!("a:{}:{}", a.session, a.agent),
+        CacheScope::Session => format!("s:{}", a.session),
+        CacheScope::Repo => "r".into(),
+    }
+}
+
+pub fn run(a: &ExecArgs, cfg: &Config) -> i32 {
+    if a.argv.is_empty() {
+        eprintln!("rma exec: missing command");
+        return 2;
+    }
+    if !cfg.cache.enabled {
+        return run_direct(&a.argv);
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return run_direct(&a.argv);
+    };
+    let seg = Segment {
+        words: a.argv.clone(),
+        ..Default::default()
+    };
+    let logical = cmdline::logical_argv(&seg).to_vec();
+    // Re-check after shell expansion: `$VAR` or a glob may have produced something else.
+    let Some(class) = cmdline::cacheable(&logical, &cfg.cache.allow) else {
+        return run_direct(&a.argv);
+    };
+    let input = KeyInput {
+        argv: &a.argv,
+        cwd: &cwd,
+        class,
+        max_dirty_paths: cfg.cache.max_dirty_paths,
+    };
+    let key = cachekey::compute(&input);
+    let Some(mut conn) = crate::daemon::connect(cfg) else {
+        return run_direct(&a.argv);
+    };
+    let mut begin = CacheBegin {
+        scope_id: scope_id(cfg, a),
+        key: String::new(),
+        repo: String::new(),
+        session_id: a.session.clone(),
+        agent: a.agent.clone(),
+        agent_type: a.agent_type.clone(),
+        tool_use_id: a.tool_use.clone(),
+        cmd: a.argv.join(" "),
+        ttl_ms: cfg.cache.ttl_secs * 1000,
+        repeat_pointer: cfg.cache.repeat == RepeatMode::Pointer,
+        bypass_reason: None,
+    };
+    let key = match key {
+        Ok(k) => k,
+        Err(e) => {
+            begin.bypass_reason = Some(e.to_string());
+            let _ = conn.request(Op::CacheBegin(begin));
+            return run_direct(&a.argv);
+        }
+    };
+    begin.key = key.digest.clone();
+    begin.repo = key.repo_root.display().to_string();
+
+    let _ = conn.set_read_timeout(Some(WAIT_LIMIT));
+    let reply = conn
+        .request(Op::CacheBegin(begin))
+        .ok()
+        .filter(|r| r.ok)
+        .and_then(|r| serde_json::from_value::<CacheReply>(r.data).ok());
+    let _ = conn.set_read_timeout(Some(Duration::from_millis(
+        cfg.daemon.request_timeout_ms.max(1000),
+    )));
+
+    match reply {
+        Some(CacheReply::Hit {
+            entry,
+            pointer,
+            waited,
+            same_agent,
+        }) => {
+            let (out, err) = render_hit(&entry, pointer, waited, same_agent);
+            emit(&out, &err);
+            entry.exit_code
+        }
+        Some(CacheReply::Lead) => {
+            let c = match run_capture(&a.argv) {
+                Ok(c) => c,
+                Err(code) => return code, // CacheEnd not sent: daemon releases waiters.
+            };
+            emit(&c.stdout, &c.stderr);
+            let key_after = cachekey::compute(&input).ok().map(|k| k.digest);
+            let storable = storable_exit(&a.argv, c.code)
+                && (c.stdout.len() + c.stderr.len()) as u64 <= cfg.cache.max_output_bytes;
+            let _ = conn.request(Op::CacheEnd(CacheEnd {
+                key_after,
+                stdout_b64: b64(&c.stdout),
+                stderr_b64: b64(&c.stderr),
+                exit_code: c.code,
+                duration_ms: c.duration_ms,
+                storable,
+            }));
+            c.code
+        }
+        Some(CacheReply::Bypass { .. }) | None => run_direct(&a.argv),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(agent: &str, ty: Option<&str>, out: &str) -> CachedOutput {
+        CachedOutput {
+            entry_id: 1,
+            stdout_b64: b64(out.as_bytes()),
+            stderr_b64: b64(b"warn\n"),
+            exit_code: 0,
+            producer_session: "s".into(),
+            producer_agent: agent.into(),
+            producer_agent_type: ty.map(String::from),
+            age_ms: 42_000,
+            duration_ms: 10,
+        }
+    }
+
+    #[test]
+    fn hit_is_never_silent() {
+        let (out, err) = render_hit(
+            &entry("aed1bdbd8276", Some("Explore"), "clean\n"),
+            false,
+            false,
+            false,
+        );
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with(
+            "[rma cache hit: same output as agent aed1bdbd (Explore)'s identical run 42s ago]\n"
+        ));
+        assert!(out.ends_with("clean\n"));
+        assert_eq!(err, b"warn\n");
+        let (out, _) = render_hit(&entry("main", None, "x"), false, true, false);
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("the main agent's identical run that was in progress"));
+    }
+
+    #[test]
+    fn pointer_replaces_output() {
+        let (out, err) = render_hit(&entry("a", None, "big output"), true, false, true);
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("unchanged since your identical run 42s ago"));
+        assert!(!out.contains("big output"));
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn storable_exit_codes() {
+        let v = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        assert!(storable_exit(&v("rtk git status"), 0));
+        assert!(!storable_exit(&v("rtk git status"), 1));
+        assert!(storable_exit(&v("rtk grep foo a"), 1), "grep: no match");
+        assert!(!storable_exit(&v("rtk grep foo a"), 2));
+    }
+
+    #[test]
+    fn ages() {
+        assert_eq!(human_age(0), "0s");
+        assert_eq!(human_age(61_000), "1m");
+        assert_eq!(human_age(3_720_000), "1h2m");
+    }
+}

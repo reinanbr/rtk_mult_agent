@@ -1,7 +1,9 @@
-//! Finding (and, if allowed, starting) the daemon from a short-lived hook process.
+//! Finding (and, if allowed, starting) the daemon from a short-lived process.
 
-use rma_core::client::Client;
+use rma_core::client::{Client, Conn};
+use rma_core::protocol::{Op, Response};
 use rma_core::Config;
+use std::cell::RefCell;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -37,15 +39,23 @@ pub fn spawn_detached() -> std::io::Result<()> {
         .map(|_| ())
 }
 
-/// A client for a daemon that answers ping, starting one if `autostart` is on.
-/// `None` means "no daemon": callers continue without it.
-pub fn connect(cfg: &Config) -> Option<Client> {
-    let client = Client::new(
+pub fn client(cfg: &Config) -> Client {
+    Client::new(
         rma_core::paths::socket_file(),
         Duration::from_millis(cfg.daemon.request_timeout_ms),
-    );
-    if client.ping() {
-        return Some(client);
+    )
+}
+
+/// An open connection to a daemon that answers ping, starting one if `autostart` is on.
+/// `None` means "no daemon": callers continue without it.
+pub fn connect(cfg: &Config) -> Option<Conn> {
+    let client = client(cfg);
+    let ping = |c: &Client| -> Option<Conn> {
+        let mut conn = c.connect().ok()?;
+        conn.request(Op::Ping).ok().filter(|r| r.ok).map(|_| conn)
+    };
+    if let Some(conn) = ping(&client) {
+        return Some(conn);
     }
     if !cfg.daemon.autostart || spawn_detached().is_err() {
         return None;
@@ -53,31 +63,41 @@ pub fn connect(cfg: &Config) -> Option<Client> {
     let deadline = Instant::now() + STARTUP_WAIT;
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(15));
-        if client.ping() {
-            return Some(client);
+        if let Some(conn) = ping(&client) {
+            return Some(conn);
         }
     }
     None
 }
 
-/// A [`crate::Sink`] that connects (and autostarts) only when the first event is sent,
-/// so hook invocations that record nothing never touch the socket.
+/// A [`crate::Sink`] that connects (and autostarts) on the first event, then reuses the
+/// connection, so hook invocations that send nothing never touch the socket.
 pub struct LazyDaemon<'a> {
     cfg: &'a Config,
-    client: std::cell::OnceCell<Option<Client>>,
+    conn: RefCell<Option<Option<Conn>>>,
 }
 
 impl<'a> LazyDaemon<'a> {
     pub fn new(cfg: &'a Config) -> Self {
         Self {
             cfg,
-            client: std::cell::OnceCell::new(),
+            conn: RefCell::new(None),
         }
     }
 }
 
 impl crate::Sink for LazyDaemon<'_> {
-    fn send(&self, op: rma_core::protocol::Op) {
-        self.client.get_or_init(|| connect(self.cfg)).send(op);
+    fn send(&self, op: Op) -> Option<Response> {
+        let mut slot = self.conn.borrow_mut();
+        let conn = slot.get_or_insert_with(|| connect(self.cfg));
+        let resp = conn.as_mut()?.request(op);
+        match resp {
+            Ok(r) => Some(r),
+            Err(_) => {
+                // Broken connection: don't retry within this hook invocation.
+                *slot = Some(None);
+                None
+            }
+        }
     }
 }

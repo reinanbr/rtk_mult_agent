@@ -30,6 +30,20 @@ enum Cmd {
         #[arg(value_enum)]
         agent: HookAgent,
     },
+    /// Run a command through the shared cache (inserted by the hook; not for direct use).
+    #[command(hide = true)]
+    Exec {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        agent: String,
+        #[arg(long, default_value = "")]
+        tool_use: String,
+        #[arg(long)]
+        agent_type: Option<String>,
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
     /// Install the hook. Default: this project's .claude/settings.local.json.
     Init {
         /// Install in ~/.claude/settings.json instead, replacing RTK's own Bash hook entry.
@@ -144,6 +158,25 @@ fn run(cli: Cli) -> Result<i32> {
             print_plan("uninstall", &plan, dry_run);
             Ok(0)
         }
+        Cmd::Exec {
+            session,
+            agent,
+            tool_use,
+            agent_type,
+            argv,
+        } => {
+            let cfg = Config::load_or_default();
+            Ok(rma_hook::exec::run(
+                &rma_hook::exec::ExecArgs {
+                    session,
+                    agent,
+                    agent_type,
+                    tool_use,
+                    argv,
+                },
+                &cfg,
+            ))
+        }
         Cmd::Doctor => doctor(),
         Cmd::Status => status(),
         Cmd::Gain {
@@ -194,7 +227,12 @@ fn hook_claude() -> Result<i32> {
     std::io::stdin().read_to_end(&mut input)?;
     let cfg = Config::load_or_default();
     let sink = rma_hook::daemon::LazyDaemon::new(&cfg);
-    let out = rma_hook::handle(&input, &cfg, &sink);
+    let ctx = rma_hook::Ctx {
+        cfg: &cfg,
+        sink: &sink,
+        rma_bin: std::env::current_exe()?,
+    };
+    let out = rma_hook::handle(&input, &ctx);
     std::io::stdout().write_all(&out.stdout)?;
     std::io::stderr().write_all(&out.stderr)?;
     Ok(out.code)
@@ -300,7 +338,10 @@ fn gain(session: Option<String>, format: Format) -> Result<i32> {
                 "output_bytes": r.output_bytes,
                 "output_tokens_est": estimate_tokens(r.output_bytes),
                 "raw_bytes": r.raw_bytes,
-                "cache_hits": r.cache_hits,
+                "cache_served_calls": r.cache_hits,
+                "pointer_saved_bytes": r.pointer_saved_bytes,
+                "pointer_saved_tokens_est": estimate_tokens(r.pointer_saved_bytes),
+                "saved_ms": r.saved_ms,
                 "first_ts_ms": r.first_ts_ms,
                 "last_ts_ms": r.last_ts_ms,
             })).collect::<Vec<_>>(),
@@ -313,15 +354,17 @@ fn gain(session: Option<String>, format: Format) -> Result<i32> {
         return Ok(0);
     }
     println!(
-        "{:<10} {:<18} {:<16} {:>6} {:>6} {:>10} {:>9} {:>5}",
-        "SESSION", "AGENT", "TYPE", "CALLS", "RTK", "OUT BYTES", "~TOKENS", "HITS"
+        "{:<10} {:<18} {:<16} {:>6} {:>6} {:>10} {:>9} {:>5} {:>10}",
+        "SESSION", "AGENT", "TYPE", "CALLS", "RTK", "OUT BYTES", "~TOKENS", "HITS", "PTR SAVED"
     );
-    let (mut calls, mut bytes) = (0, 0);
+    let (mut calls, mut bytes, mut ptr, mut ms) = (0, 0, 0, 0);
     for r in &rows {
         calls += r.calls;
         bytes += r.output_bytes;
+        ptr += r.pointer_saved_bytes;
+        ms += r.saved_ms;
         println!(
-            "{:<10} {:<18} {:<16} {:>6} {:>6} {:>10} {:>9} {:>5}",
+            "{:<10} {:<18} {:<16} {:>6} {:>6} {:>10} {:>9} {:>5} {:>10}",
             r.session_id.chars().take(8).collect::<String>(),
             r.agent.chars().take(18).collect::<String>(),
             r.agent_type
@@ -334,14 +377,21 @@ fn gain(session: Option<String>, format: Format) -> Result<i32> {
             r.rtk_rewritten_calls,
             r.output_bytes,
             estimate_tokens(r.output_bytes),
-            r.cache_hits
+            r.cache_hits,
+            r.pointer_saved_bytes
         );
     }
     println!(
         "total: {calls} Bash calls, {bytes} bytes received (~{} tokens, estimated as bytes/4)",
         estimate_tokens(bytes)
     );
-    println!("RTK = calls RTK rewrote. Raw-vs-filtered savings and cache savings arrive in M2/M3.");
+    println!(
+        "rma cache: {ptr} bytes not re-sent via same-agent pointers (~{} tokens, estimated), \
+         {:.1}s of command time saved by hits",
+        estimate_tokens(ptr),
+        ms as f64 / 1000.0
+    );
+    println!("RTK = calls RTK rewrote. HITS = calls served by the rma cache. RTK raw-vs-filtered savings arrive in M3.");
     Ok(0)
 }
 

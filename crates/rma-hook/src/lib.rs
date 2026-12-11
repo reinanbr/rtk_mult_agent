@@ -1,19 +1,32 @@
 //! Hook entry point (`rma hook claude`).
 //!
-//! M1 behaviour is a pure passthrough plus ledger:
-//! - `PreToolUse` (Bash): run `rtk hook claude` on the same stdin and forward its stdout,
-//!   stderr and exit code unchanged; record (original command, RTK's rewrite).
-//! - `PostToolUse` / `PostToolUseFailure` (Bash): record the bytes the agent received.
-//!   Emits nothing, so it never conflicts with RTK's own PostToolUse hook.
+//! - `PreToolUse` Bash: run `rtk hook claude` on the same stdin. If RTK rewrote the command,
+//!   allowed it (or left the decision to the host) and the result is a simple cacheable
+//!   read-only command, wrap it as `rma exec … -- <rtk command>` (the cache lives in
+//!   `rma exec`, see docs/ARCHITECTURE.md §1). Otherwise forward RTK's output byte for byte.
+//!   Commands that may write register as writers for their repo.
+//! - `PostToolUse` / `PostToolUseFailure` Bash: ledger + end of the write window.
+//! - `Edit` / `Write` / `NotebookEdit`: open and close a write window (no epoch bump: the
+//!   cache key already sees their effect on files).
+//! - `PreCompact`, `SessionStart` (compact/clear/resume/fork): agents may have lost what
+//!   they saw, so same-agent pointers are reset.
+//! - `Read` (only with `cache.read_dedup`): F1b, same-agent unchanged re-read → deny with a
+//!   short notice, once.
 //!
 //! Everything fails open: no daemon, a broken payload, a missing or slow rtk — the agent's
-//! command still runs, at worst without RTK's rewrite.
+//! command still runs, at worst without RTK's rewrite or without caching.
 
 pub mod daemon;
+pub mod exec;
 pub mod rtk;
 
-use rma_core::protocol::{now_ms, LedgerPost, LedgerPre, Op};
+use rma_core::cmdline;
+use rma_core::protocol::{
+    now_ms, LedgerPost, LedgerPre, Op, ReadEvent, ReadReply, Response, WriterEvent,
+};
 use rma_core::{Config, HookPayload};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// What the hook process writes and its exit code.
@@ -24,39 +37,72 @@ pub struct HookOutput {
     pub code: i32,
 }
 
-/// Where ledger events go. The real one is the daemon; tests record them.
+/// Where hook events go. The real one is the daemon; tests record them.
 pub trait Sink {
-    fn send(&self, op: Op);
+    /// Send and return the response (None = no daemon / error: fail open).
+    fn send(&self, op: Op) -> Option<Response>;
 }
 
-impl Sink for Option<rma_core::client::Client> {
-    fn send(&self, op: Op) {
-        if let Some(c) = self {
-            // Fail open: a lost ledger row is acceptable, a broken agent call is not.
-            let _ = c.call(op);
-        }
-    }
+/// Everything about the environment the hook needs, so tests can control it.
+pub struct Ctx<'a> {
+    pub cfg: &'a Config,
+    pub sink: &'a dyn Sink,
+    /// The `rma` binary to put in wrapped commands.
+    pub rma_bin: PathBuf,
 }
 
-pub fn handle(stdin: &[u8], cfg: &Config, sink: &dyn Sink) -> HookOutput {
-    let payload = HookPayload::parse(stdin).ok();
-    match payload.as_ref().map(|p| (p.event(), p.tool())) {
-        Some(("PreToolUse", "Bash")) => pre_bash(stdin, payload.as_ref(), cfg, sink),
+pub fn handle(stdin: &[u8], ctx: &Ctx) -> HookOutput {
+    let Ok(p) = HookPayload::parse(stdin) else {
         // Unparseable payload: let RTK decide, exactly as if we weren't installed.
-        None => passthrough(stdin, cfg).0,
-        Some((ev @ ("PostToolUse" | "PostToolUseFailure"), "Bash")) => {
-            if cfg.ledger.enabled {
-                if let Some(p) = &payload {
-                    sink.send(Op::LedgerPost(post_entry(
-                        p,
-                        ev == "PostToolUseFailure",
-                        cfg,
-                    )));
-                }
+        return passthrough(stdin, ctx.cfg).0;
+    };
+    match (p.event(), p.tool()) {
+        ("PreToolUse", "Bash") => pre_bash(stdin, &p, ctx),
+        ("PostToolUse" | "PostToolUseFailure", "Bash") => {
+            post_bash(&p, ctx);
+            HookOutput::default()
+        }
+        ("PreToolUse", "Edit" | "Write" | "NotebookEdit") => {
+            if let Some(w) = edit_writer(&p) {
+                ctx.sink.send(Op::WriterBegin(w));
             }
             HookOutput::default()
         }
-        Some(_) => HookOutput::default(),
+        ("PostToolUse" | "PostToolUseFailure", "Edit" | "Write" | "NotebookEdit") => {
+            if let Some(w) = edit_writer(&p) {
+                ctx.sink.send(Op::WriterEnd(w));
+            }
+            HookOutput::default()
+        }
+        ("PreToolUse", "Read") if ctx.cfg.cache.read_dedup => pre_read(&p, ctx),
+        ("PostToolUse", "Read") if ctx.cfg.cache.read_dedup => {
+            if let Some(r) = read_event(&p) {
+                ctx.sink.send(Op::ReadDelivered(r));
+            }
+            HookOutput::default()
+        }
+        ("PreCompact", _) => {
+            compacted(&p, ctx);
+            HookOutput::default()
+        }
+        ("SessionStart", _)
+            if matches!(
+                p.source.as_deref(),
+                Some("compact" | "clear" | "resume" | "fork")
+            ) =>
+        {
+            compacted(&p, ctx);
+            HookOutput::default()
+        }
+        _ => HookOutput::default(),
+    }
+}
+
+fn compacted(p: &HookPayload, ctx: &Ctx) {
+    if let Some(s) = &p.session_id {
+        ctx.sink.send(Op::Compacted {
+            session_id: s.clone(),
+        });
     }
 }
 
@@ -78,20 +124,140 @@ fn passthrough(stdin: &[u8], cfg: &Config) -> (HookOutput, bool) {
     }
 }
 
-fn pre_bash(stdin: &[u8], p: Option<&HookPayload>, cfg: &Config, sink: &dyn Sink) -> HookOutput {
-    let (out, _ran) = passthrough(stdin, cfg);
-    if let (Some(p), true) = (p, cfg.ledger.enabled) {
-        let decision = if out.code == 0 {
-            rtk::parse_decision(&out.stdout)
-        } else {
-            rtk::RtkDecision::default()
-        };
-        let original = p.command().map(str::to_owned);
-        let rewritten = decision.updated_command.is_some() && decision.updated_command != original;
-        let final_cmd = decision.updated_command.or_else(|| original.clone());
+/// Canonical repo root containing `dir` (no git spawn: hot path).
+pub fn repo_of(dir: &Path) -> Option<String> {
+    let root = rma_core::cachekey::find_repo_root_fast(dir)?;
+    Some(root.canonicalize().unwrap_or(root).display().to_string())
+}
+
+fn edit_writer(p: &HookPayload) -> Option<WriterEvent> {
+    let file = p.tool_input.get("file_path").and_then(Value::as_str)?;
+    let dir = Path::new(file).parent()?;
+    // The file's directory may not exist yet (Write creates it): walk up to one that does.
+    let existing = dir.ancestors().find(|d| d.exists())?;
+    let agent = p.agent();
+    Some(WriterEvent {
+        repo: repo_of(existing)?,
+        session_id: agent.session_id,
+        agent: agent.agent,
+        tool_use_id: p.tool_use_id.clone().unwrap_or_default(),
+        kind: "edit".into(),
+        background: false,
+    })
+}
+
+/// Our own wrapper (`<path>/rma exec …`), which only runs read-only commands.
+pub fn is_our_exec(cmd: &str) -> bool {
+    let parsed = cmdline::parse(cmd);
+    parsed.single_simple().is_some_and(|s| {
+        s.words.len() >= 2
+            && matches!(cmdline::basename(&s.words[0]), "rma" | "rtk_mult_agent")
+            && s.words[1] == "exec"
+    })
+}
+
+fn bash_writer(p: &HookPayload, cmd: &str) -> Option<WriterEvent> {
+    let cwd = p.cwd.as_deref()?;
+    let agent = p.agent();
+    let read_only = is_our_exec(cmd) || cmdline::is_read_only(&cmdline::parse(cmd));
+    Some(WriterEvent {
+        repo: repo_of(Path::new(cwd))?,
+        session_id: agent.session_id,
+        agent: agent.agent,
+        tool_use_id: p.tool_use_id.clone().unwrap_or_default(),
+        // A read-only command still closes any window, but doesn't bump the epoch.
+        kind: if read_only { "read" } else { "bash" }.into(),
+        background: p.run_in_background(),
+    })
+}
+
+/// POSIX single-quote a word if needed.
+fn shq(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=@+,%".contains(c))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
+/// `rma exec` invocation for a cacheable command. The command text is appended verbatim
+/// so the shell expands it exactly as it would have (globs, `$VAR`, quotes).
+pub fn wrap(rma_bin: &Path, p: &HookPayload, final_cmd: &str) -> String {
+    let agent = p.agent();
+    let mut w = format!(
+        "{} exec --session {} --agent {} --tool-use {}",
+        shq(&rma_bin.display().to_string()),
+        shq(&agent.session_id),
+        shq(&agent.agent),
+        shq(p.tool_use_id.as_deref().unwrap_or("")),
+    );
+    if let Some(t) = &p.agent_type {
+        w.push_str(&format!(" --agent-type {}", shq(t)));
+    }
+    w.push_str(" -- ");
+    w.push_str(final_cmd);
+    w
+}
+
+/// Decide whether RTK's rewrite can be wrapped; returns the new hook stdout if so.
+fn try_wrap(p: &HookPayload, rtk_out: &HookOutput, ctx: &Ctx) -> Option<Vec<u8>> {
+    let cache = &ctx.cfg.cache;
+    if !cache.enabled || rtk_out.code != 0 || p.run_in_background() {
+        return None;
+    }
+    let mut v: Value = serde_json::from_slice(&rtk_out.stdout).ok()?;
+    let hso = v.get_mut("hookSpecificOutput")?;
+    // RTK checks the user's deny/ask rules: wrap only what it allowed or left to the host.
+    match hso.get("permissionDecision").and_then(Value::as_str) {
+        None | Some("allow") => {}
+        Some(_) => return None,
+    }
+    let final_cmd = hso
+        .get("updatedInput")?
+        .get("command")?
+        .as_str()?
+        .to_string();
+    let parsed = cmdline::parse(&final_cmd);
+    let seg = parsed.single_simple()?;
+    cmdline::cacheable(cmdline::logical_argv(seg), &cache.allow)?;
+    repo_of(Path::new(p.cwd.as_deref()?))?;
+    hso["updatedInput"]["command"] = Value::String(wrap(&ctx.rma_bin, p, &final_cmd));
+    serde_json::to_vec(&v).ok()
+}
+
+fn pre_bash(stdin: &[u8], p: &HookPayload, ctx: &Ctx) -> HookOutput {
+    let (mut out, _ran) = passthrough(stdin, ctx.cfg);
+    let original = p.command().unwrap_or_default().to_string();
+    let decision = if out.code == 0 {
+        rtk::parse_decision(&out.stdout)
+    } else {
+        rtk::RtkDecision::default()
+    };
+    let rewritten = decision
+        .updated_command
+        .as_deref()
+        .is_some_and(|c| c != original);
+    let final_cmd = decision
+        .updated_command
+        .clone()
+        .unwrap_or_else(|| original.clone());
+
+    let wrapped = try_wrap(p, &out, ctx);
+    if wrapped.is_none() {
+        if let Some(w) = bash_writer(p, &final_cmd) {
+            if w.kind == "bash" {
+                ctx.sink.send(Op::WriterBegin(w));
+            }
+        }
+    }
+
+    if ctx.cfg.ledger.enabled {
         let agent = p.agent();
-        let keep = |s: Option<String>| s.filter(|_| cfg.ledger.record_commands);
-        sink.send(Op::LedgerPre(LedgerPre {
+        let keep = |s: String| ctx.cfg.ledger.record_commands.then_some(s);
+        ctx.sink.send(Op::LedgerPre(LedgerPre {
             ts_ms: now_ms(),
             session_id: agent.session_id,
             agent: agent.agent,
@@ -102,149 +268,94 @@ fn pre_bash(stdin: &[u8], p: Option<&HookPayload>, cfg: &Config, sink: &dyn Sink
             original_cmd: keep(original),
             final_cmd: keep(final_cmd),
             rtk_rewritten: rewritten,
-            cache_status: "bypass".into(),
+            cache_status: if wrapped.is_some() {
+                "wrapped"
+            } else {
+                "bypass"
+            }
+            .into(),
         }));
+    }
+    if let Some(new_stdout) = wrapped {
+        out.stdout = new_stdout;
     }
     out
 }
 
-fn post_entry(p: &HookPayload, failed: bool, cfg: &Config) -> LedgerPost {
+fn post_bash(p: &HookPayload, ctx: &Ctx) {
+    let cmd = p.command().unwrap_or_default();
+    // Always close the window for this tool_use_id; bump the epoch only for writers.
+    if let Some(w) = bash_writer(p, cmd) {
+        ctx.sink.send(Op::WriterEnd(w));
+    }
+    if ctx.cfg.ledger.enabled {
+        let agent = p.agent();
+        ctx.sink.send(Op::LedgerPost(LedgerPost {
+            ts_ms: now_ms(),
+            session_id: agent.session_id,
+            agent: agent.agent,
+            agent_type: p.agent_type.clone(),
+            tool_use_id: p.tool_use_id.clone().unwrap_or_default(),
+            tool_name: p.tool().to_owned(),
+            final_cmd: ctx.cfg.ledger.record_commands.then(|| cmd.to_string()),
+            output_bytes: p.bash_output_bytes(),
+            duration_ms: p.duration_ms,
+            failed: p.event() == "PostToolUseFailure",
+        }));
+    }
+}
+
+fn read_event(p: &HookPayload) -> Option<ReadEvent> {
+    let path = p.tool_input.get("file_path").and_then(Value::as_str)?;
+    let num = |k: &str| {
+        p.tool_input
+            .get(k)
+            .and_then(Value::as_u64)
+            .map(|n| n.to_string())
+            .unwrap_or_default()
+    };
     let agent = p.agent();
-    LedgerPost {
-        ts_ms: now_ms(),
+    Some(ReadEvent {
         session_id: agent.session_id,
         agent: agent.agent,
-        agent_type: p.agent_type.clone(),
-        tool_use_id: p.tool_use_id.clone().unwrap_or_default(),
-        tool_name: p.tool().to_owned(),
-        final_cmd: p
-            .command()
-            .map(str::to_owned)
-            .filter(|_| cfg.ledger.record_commands),
-        output_bytes: p.bash_output_bytes(),
-        duration_ms: p.duration_ms,
-        failed,
+        path: path.to_string(),
+        range: format!("{}:{}", num("offset"), num("limit")),
+        sig: rma_core::cachekey::stat_sig(Path::new(path)),
+    })
+}
+
+fn pre_read(p: &HookPayload, ctx: &Ctx) -> HookOutput {
+    let Some(ev) = read_event(p) else {
+        return HookOutput::default();
+    };
+    let path = ev.path.clone();
+    let reply = ctx
+        .sink
+        .send(Op::ReadCheck(ev))
+        .filter(|r| r.ok)
+        .and_then(|r| serde_json::from_value::<ReadReply>(r.data).ok())
+        .unwrap_or_default();
+    if !reply.dedup {
+        return HookOutput::default();
+    }
+    let age = exec::human_age(now_ms() - reply.since_ms);
+    let reason = format!(
+        "rma: {path} (same range) is unchanged since you read it {age} ago, so its content is \
+         already in your context. Reading it again now returns the full content."
+    );
+    let out = serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    });
+    HookOutput {
+        stdout: serde_json::to_vec(&out).unwrap_or_default(),
+        stderr: vec![],
+        code: 0,
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[derive(Default)]
-    struct Recorder(RefCell<Vec<Op>>);
-    impl Sink for Recorder {
-        fn send(&self, op: Op) {
-            self.0.borrow_mut().push(op);
-        }
-    }
-
-    /// A fake `rtk` that prints a fixed response, so unit tests don't depend on RTK.
-    fn fake_rtk(dir: &std::path::Path, stdout: &str, code: i32) -> String {
-        let path = dir.join("rtk");
-        std::fs::write(
-            &path,
-            format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{stdout}'\nexit {code}\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path.display().to_string()
-    }
-
-    fn cfg_with(binary: String) -> Config {
-        let mut c = Config::default();
-        c.rtk.binary = binary;
-        c
-    }
-
-    const PRE: &str = r#"{"session_id":"s1","hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"t1","agent_id":"sub9","agent_type":"Explore","cwd":"/r","tool_input":{"command":"git status","description":"d"}}"#;
-    const RTK_OUT: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":{"command":"rtk git status","description":"d"}}}"#;
-
-    #[test]
-    fn pre_bash_forwards_rtk_output_byte_for_byte_and_records_ledger() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = cfg_with(fake_rtk(dir.path(), RTK_OUT, 0));
-        let rec = Recorder::default();
-        let out = handle(PRE.as_bytes(), &cfg, &rec);
-        assert_eq!(out.stdout, RTK_OUT.as_bytes());
-        assert_eq!(out.code, 0);
-        let ops = rec.0.borrow();
-        let Op::LedgerPre(e) = &ops[0] else {
-            panic!("expected LedgerPre, got {ops:?}")
-        };
-        assert_eq!(e.agent, "sub9");
-        assert_eq!(e.agent_type.as_deref(), Some("Explore"));
-        assert_eq!(e.original_cmd.as_deref(), Some("git status"));
-        assert_eq!(e.final_cmd.as_deref(), Some("rtk git status"));
-        assert!(e.rtk_rewritten);
-    }
-
-    #[test]
-    fn rtk_block_exit_code_and_stderr_are_preserved() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("rtk");
-        std::fs::write(
-            &path,
-            "#!/bin/sh\ncat >/dev/null\necho denied >&2\nexit 2\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let cfg = cfg_with(path.display().to_string());
-        let rec = Recorder::default();
-        let out = handle(PRE.as_bytes(), &cfg, &rec);
-        assert_eq!(out.code, 2);
-        assert_eq!(out.stderr, b"denied\n");
-        let ops = rec.0.borrow();
-        let Op::LedgerPre(e) = &ops[0] else { panic!() };
-        assert!(!e.rtk_rewritten);
-    }
-
-    #[test]
-    fn missing_rtk_fails_open_with_no_output() {
-        let cfg = cfg_with("/nonexistent/rtk".into());
-        let out = handle(PRE.as_bytes(), &cfg, &Recorder::default());
-        assert_eq!(out, HookOutput::default());
-    }
-
-    #[test]
-    fn post_records_output_bytes_and_prints_nothing() {
-        let cfg = cfg_with("/nonexistent/rtk".into());
-        let rec = Recorder::default();
-        let post = r#"{"session_id":"s1","hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"t1","tool_input":{"command":"rtk git status"},"tool_response":{"stdout":"abc","stderr":"de","interrupted":false,"isImage":false}}"#;
-        let out = handle(post.as_bytes(), &cfg, &rec);
-        assert_eq!(out, HookOutput::default());
-        let ops = rec.0.borrow();
-        let Op::LedgerPost(e) = &ops[0] else { panic!() };
-        assert_eq!(e.agent, "main");
-        assert_eq!(e.output_bytes, Some(5));
-        assert!(!e.failed);
-    }
-
-    #[test]
-    fn record_commands_false_drops_command_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = cfg_with(fake_rtk(dir.path(), RTK_OUT, 0));
-        cfg.ledger.record_commands = false;
-        let rec = Recorder::default();
-        handle(PRE.as_bytes(), &cfg, &rec);
-        let ops = rec.0.borrow();
-        let Op::LedgerPre(e) = &ops[0] else { panic!() };
-        assert!(e.original_cmd.is_none() && e.final_cmd.is_none());
-        assert!(e.rtk_rewritten);
-    }
-
-    #[test]
-    fn other_events_are_ignored() {
-        let cfg = cfg_with("/nonexistent/rtk".into());
-        let rec = Recorder::default();
-        let out = handle(
-            br#"{"hook_event_name":"SessionStart","source":"startup"}"#,
-            &cfg,
-            &rec,
-        );
-        assert_eq!(out, HookOutput::default());
-        assert!(rec.0.borrow().is_empty());
-    }
-}
+mod tests;

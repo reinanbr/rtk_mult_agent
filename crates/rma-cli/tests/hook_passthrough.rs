@@ -15,13 +15,18 @@ struct Harness {
 }
 
 impl Harness {
+    /// Passthrough tests: cache off, so RTK's output must come back byte for byte.
     fn new(rtk_binary: &str) -> Self {
+        Self::with_config(rtk_binary, "[cache]\nenabled = false\n")
+    }
+
+    fn with_config(rtk_binary: &str, extra: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("rma");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(
             home.join("config.toml"),
-            format!("[daemon]\nautostart = false\n[rtk]\nbinary = \"{rtk_binary}\"\n"),
+            format!("[daemon]\nautostart = false\n[rtk]\nbinary = \"{rtk_binary}\"\n{extra}"),
         )
         .unwrap();
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -35,6 +40,7 @@ impl Harness {
             db: home.join("rma.db"),
             idle_timeout: None,
             retention_days: 0,
+            limits: Default::default(),
         };
         let daemon = Some(rt.spawn(serve(opts)));
         let h = Self { dir, rt, daemon };
@@ -76,6 +82,23 @@ impl Harness {
             .write_all(payload.as_bytes())
             .unwrap();
         child.wait_with_output().unwrap()
+    }
+
+    /// Run a shell command line (as the agent's Bash tool would) in `cwd`.
+    fn sh(&self, cmd: &str, cwd: &Path, path_prefix: Option<&Path>) -> std::process::Output {
+        let mut path = std::env::var("PATH").unwrap_or_default();
+        if let Some(p) = path_prefix {
+            path = format!("{}:{path}", p.display());
+        }
+        Command::new("sh")
+            .args(["-c", cmd])
+            .current_dir(cwd)
+            .env("PATH", path)
+            .env("RMA_HOME", self.home())
+            .env("RMA_CONFIG", self.home().join("config.toml"))
+            .env("RTK_DB_PATH", self.dir.path().join("rtk-history.db"))
+            .output()
+            .unwrap()
     }
 
     fn store(&self) -> Store {
@@ -172,7 +195,7 @@ fn no_daemon_still_passes_through() {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "[daemon]\nautostart = false\n[rtk]\nbinary = \"{}\"\n",
+            "[daemon]\nautostart = false\n[rtk]\nbinary = \"{}\"\n[cache]\nenabled = false\n",
             fake_rtk(tmp.path(), rtk_out)
         ),
     )
@@ -234,4 +257,182 @@ fn real_rtk_output_is_forwarded_unchanged() {
         assert_eq!(row.final_cmd.as_deref(), Some("rtk git status"));
         assert!(row.rtk_rewritten);
     }
+}
+
+// ---------------------------------------------------------------- M2: shared cache
+
+const RMA: &str = env!("CARGO_BIN_EXE_rma");
+
+fn git(dir: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+/// A git repo with enough files that `ls` output is above the pointer threshold.
+fn repo(parent: &Path) -> PathBuf {
+    let r = parent.join("repo");
+    std::fs::create_dir(&r).unwrap();
+    git(&r, &["init", "-q"]);
+    for i in 0..40 {
+        std::fs::write(r.join(format!("file_with_a_longish_name_{i:02}.txt")), "x").unwrap();
+    }
+    r
+}
+
+fn exec_line(agent: &str, tool_use: &str, cmd: &str) -> String {
+    format!("{RMA} exec --session sess-1 --agent {agent} --tool-use {tool_use} -- {cmd}")
+}
+
+fn text(o: &std::process::Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+#[test]
+fn exec_miss_then_cross_agent_hit_then_pointer_then_invalidation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let h = Harness::with_config("/nonexistent", "");
+
+    let first = h.sh(&exec_line("a", "t1", "ls"), &r, None);
+    assert!(first.status.success());
+    let body = text(&first);
+    assert!(body.contains("file_with_a_longish_name_00.txt"));
+    assert!(!body.contains("[rma"), "a miss prints the plain output");
+
+    let second = h.sh(&exec_line("b", "t2", "ls"), &r, None);
+    let out = text(&second);
+    assert!(
+        out.starts_with("[rma cache hit: same output as agent a's identical run"),
+        "{out}"
+    );
+    assert!(out.ends_with(&body), "hit = header + identical output");
+
+    let third = h.sh(&exec_line("a", "t3", "ls"), &r, None);
+    assert!(text(&third).contains("output unchanged since your identical run"));
+    assert!(!text(&third).contains("file_with"));
+    let fourth = h.sh(&exec_line("a", "t4", "ls"), &r, None);
+    assert!(
+        text(&fourth).ends_with(&body),
+        "asking again returns the full output"
+    );
+
+    // A new file changes the listing: never served stale.
+    std::fs::write(r.join("new.txt"), "y").unwrap();
+    let fifth = h.sh(&exec_line("b", "t5", "ls"), &r, None);
+    assert!(!text(&fifth).contains("[rma"));
+    assert!(text(&fifth).contains("new.txt"));
+}
+
+#[test]
+fn exec_failing_command_is_not_cached_and_exit_code_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let h = Harness::with_config("/nonexistent", "");
+    for (agent, t) in [("a", "t1"), ("b", "t2")] {
+        let o = h.sh(&exec_line(agent, t, "cat missing.txt"), &r, None);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("missing.txt"));
+        assert!(!text(&o).contains("[rma"));
+    }
+    let o = h.sh(&exec_line("a", "t3", "no-such-cmd-xyz"), &r, None);
+    assert_eq!(o.status.code(), Some(127));
+}
+
+#[test]
+fn exec_without_daemon_runs_the_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let home = tmp.path().join("rma");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.toml"), "[daemon]\nautostart = false\n").unwrap();
+    let o = Command::new("sh")
+        .args(["-c", &exec_line("a", "t", "ls")])
+        .current_dir(&r)
+        .env("RMA_HOME", &home)
+        .env("RMA_CONFIG", home.join("config.toml"))
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    assert!(text(&o).contains("file_with_a_longish_name_00.txt"));
+}
+
+/// Two agents start the same slow command at once: it runs once, the other waits and
+/// gets the result with a header.
+#[test]
+fn exec_in_flight_dedup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let counter = tmp.path().join("runs");
+    // Fake `rtk`: count runs (outside the repo), sleep, then run the real command.
+    std::fs::write(
+        bin.join("rtk"),
+        format!(
+            "#!/bin/sh\necho run >> '{}'\nsleep 1\nexec \"$@\"\n",
+            counter.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("rtk"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let h = Harness::with_config("/nonexistent", "");
+
+    let outs = std::thread::scope(|s| {
+        let a = s.spawn(|| h.sh(&exec_line("a", "t1", "rtk ls"), &r, Some(&bin)));
+        std::thread::sleep(Duration::from_millis(300));
+        let b = s.spawn(|| h.sh(&exec_line("b", "t2", "rtk ls"), &r, Some(&bin)));
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    let runs = std::fs::read_to_string(&counter).unwrap();
+    assert_eq!(runs.lines().count(), 1, "command ran once");
+    let b = text(&outs[1]);
+    assert!(b.starts_with("[rma cache hit: reused agent a"), "{b}");
+    assert!(b.ends_with(&text(&outs[0])));
+}
+
+/// Full path with the real rtk: hook wraps, the wrapped line runs in a shell, a second
+/// agent gets the same bytes plus a header.
+#[test]
+fn real_rtk_wrapped_command_end_to_end() {
+    if Command::new("rtk").arg("--version").output().is_err() {
+        eprintln!("SKIP real_rtk_wrapped_command_end_to_end: `rtk` not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    git(&r, &["add", "."]);
+    let h = Harness::with_config("rtk", "");
+    let mut payload: serde_json::Value =
+        serde_json::from_str(&pre("git status", None, "t1")).unwrap();
+    payload["cwd"] = r.display().to_string().into();
+    let hook = h.hook(&payload.to_string());
+    let v: serde_json::Value = serde_json::from_slice(&hook.stdout).unwrap();
+    let cmd = v["hookSpecificOutput"]["updatedInput"]["command"]
+        .as_str()
+        .unwrap();
+    assert!(
+        cmd.contains(" exec --session sess-1 --agent main --tool-use t1 -- rtk git status"),
+        "{cmd}"
+    );
+
+    let direct = h.sh("rtk git status", &r, None);
+    let first = h.sh(cmd, &r, None);
+    assert_eq!(
+        text(&first),
+        text(&direct),
+        "a miss is exactly rtk's output"
+    );
+    let second = h.sh(&cmd.replace("--agent main", "--agent sub2"), &r, None);
+    assert!(
+        text(&second).starts_with("[rma cache hit: same output as the main agent's identical run")
+    );
+    assert!(text(&second).ends_with(&text(&direct)));
 }

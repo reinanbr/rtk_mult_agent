@@ -1,0 +1,322 @@
+use super::*;
+use rma_core::protocol::Response;
+use std::cell::RefCell;
+use std::os::unix::fs::PermissionsExt;
+
+#[derive(Default)]
+struct Recorder {
+    ops: RefCell<Vec<Op>>,
+    /// Canned response for ReadCheck.
+    read_dedup: bool,
+}
+
+impl Sink for Recorder {
+    fn send(&self, op: Op) -> Option<Response> {
+        let reply = match &op {
+            Op::ReadCheck(_) => Response::ok(
+                serde_json::to_value(ReadReply {
+                    dedup: self.read_dedup,
+                    since_ms: now_ms() - 5_000,
+                })
+                .unwrap(),
+            ),
+            _ => Response::ok(Value::Null),
+        };
+        self.ops.borrow_mut().push(op);
+        Some(reply)
+    }
+}
+
+/// A fake `rtk` that prints a fixed response, so unit tests don't depend on RTK.
+fn fake_rtk(dir: &Path, stdout: &str, code: i32) -> String {
+    let path = dir.join("rtk");
+    std::fs::write(
+        &path,
+        format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{stdout}'\nexit {code}\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.display().to_string()
+}
+
+fn cfg_with(binary: String) -> Config {
+    let mut c = Config::default();
+    c.rtk.binary = binary;
+    c
+}
+
+fn run(stdin: &str, cfg: &Config, rec: &Recorder) -> HookOutput {
+    handle(
+        stdin.as_bytes(),
+        &Ctx {
+            cfg,
+            sink: rec,
+            rma_bin: PathBuf::from("/opt/bin/rma"),
+        },
+    )
+}
+
+/// A git repo dir to use as payload cwd (wrapping requires one).
+fn repo() -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join(".git")).unwrap();
+    d
+}
+
+fn pre(cwd: &Path, cmd: &str) -> String {
+    serde_json::json!({
+        "session_id": "s1", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+        "tool_use_id": "t1", "agent_id": "sub9", "agent_type": "Explore",
+        "cwd": cwd, "tool_input": {"command": cmd, "description": "d"}
+    })
+    .to_string()
+}
+
+fn rtk_rewrite(cmd: &str, decision: Option<&str>) -> String {
+    let mut hso = serde_json::json!({
+        "hookEventName": "PreToolUse",
+        "permissionDecisionReason": "RTK auto-rewrite",
+        "updatedInput": {"command": cmd, "description": "d"}
+    });
+    if let Some(d) = decision {
+        hso["permissionDecision"] = d.into();
+    }
+    serde_json::json!({ "hookSpecificOutput": hso }).to_string()
+}
+
+fn updated_command(out: &HookOutput) -> String {
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    v["hookSpecificOutput"]["updatedInput"]["command"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn cacheable_rtk_rewrite_is_wrapped_and_rest_of_output_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo();
+    let cfg = cfg_with(fake_rtk(
+        dir.path(),
+        &rtk_rewrite("rtk git status", Some("allow")),
+        0,
+    ));
+    let rec = Recorder::default();
+    let out = run(&pre(r.path(), "git status"), &cfg, &rec);
+    let cmd = updated_command(&out);
+    assert_eq!(
+        cmd,
+        "/opt/bin/rma exec --session s1 --agent sub9 --tool-use t1 --agent-type Explore -- rtk git status"
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow");
+    assert_eq!(v["hookSpecificOutput"]["updatedInput"]["description"], "d");
+    let ops = rec.ops.borrow();
+    assert!(!ops.iter().any(|o| matches!(o, Op::WriterBegin(_))));
+    let Some(Op::LedgerPre(e)) = ops.last() else {
+        panic!("{ops:?}")
+    };
+    assert_eq!(e.cache_status, "wrapped");
+    assert_eq!(e.final_cmd.as_deref(), Some("rtk git status"));
+}
+
+#[test]
+fn not_wrapped_when_rtk_did_not_rewrite_or_asked_or_not_cacheable() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo();
+    for (rtk_out, cmd) in [
+        (String::new(), "git status"), // no rewrite (e.g. deny rule)
+        (rtk_rewrite("rtk git status", Some("ask")), "git status"), // ask
+        (
+            rtk_rewrite("rtk git status | head", None),
+            "git status | head",
+        ),
+        (rtk_rewrite("rtk cargo test", None), "cargo test"),
+    ] {
+        let cfg = cfg_with(fake_rtk(dir.path(), &rtk_out, 0));
+        let out = run(&pre(r.path(), cmd), &cfg, &Recorder::default());
+        assert_eq!(out.stdout, rtk_out.as_bytes(), "{cmd}: forwarded unchanged");
+    }
+}
+
+#[test]
+fn not_wrapped_outside_a_repo_or_in_background_or_when_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let rtk_out = rtk_rewrite("rtk git status", None);
+    let cfg = cfg_with(fake_rtk(dir.path(), &rtk_out, 0));
+    let no_repo = tempfile::tempdir().unwrap();
+    let out = run(
+        &pre(no_repo.path(), "git status"),
+        &cfg,
+        &Recorder::default(),
+    );
+    assert_eq!(out.stdout, rtk_out.as_bytes());
+
+    let r = repo();
+    let mut p: Value = serde_json::from_str(&pre(r.path(), "git status")).unwrap();
+    p["tool_input"]["run_in_background"] = true.into();
+    let out = run(&p.to_string(), &cfg, &Recorder::default());
+    assert_eq!(out.stdout, rtk_out.as_bytes());
+
+    let mut off = cfg.clone();
+    off.cache.enabled = false;
+    let out = run(&pre(r.path(), "git status"), &off, &Recorder::default());
+    assert_eq!(out.stdout, rtk_out.as_bytes());
+}
+
+#[test]
+fn writer_commands_register_and_close_their_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo();
+    let cfg = cfg_with(fake_rtk(
+        dir.path(),
+        &rtk_rewrite("rtk cargo build", None),
+        0,
+    ));
+    let rec = Recorder::default();
+    run(&pre(r.path(), "cargo build"), &cfg, &rec);
+    let post = serde_json::json!({
+        "session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "Bash",
+        "tool_use_id": "t1", "cwd": r.path(),
+        "tool_input": {"command": "rtk cargo build"},
+        "tool_response": {"stdout": "ok", "stderr": "", "interrupted": false, "isImage": false}
+    });
+    run(&post.to_string(), &cfg, &rec);
+    let ops = rec.ops.borrow();
+    let begin = ops.iter().find_map(|o| match o {
+        Op::WriterBegin(w) => Some(w),
+        _ => None,
+    });
+    let end = ops.iter().find_map(|o| match o {
+        Op::WriterEnd(w) => Some(w),
+        _ => None,
+    });
+    assert_eq!(begin.unwrap().kind, "bash");
+    assert_eq!(end.unwrap().kind, "bash");
+    assert_eq!(
+        begin.unwrap().repo,
+        r.path().canonicalize().unwrap().display().to_string()
+    );
+}
+
+#[test]
+fn post_of_wrapped_command_is_not_a_writer() {
+    let r = repo();
+    let rec = Recorder::default();
+    let post = serde_json::json!({
+        "session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "Bash",
+        "tool_use_id": "t1", "cwd": r.path(),
+        "tool_input": {"command": "/opt/bin/rma exec --session s1 --agent main --tool-use t1 -- rtk git status"},
+        "tool_response": {"stdout": "abc", "stderr": "", "interrupted": false, "isImage": false}
+    });
+    run(&post.to_string(), &cfg_with("/nonexistent".into()), &rec);
+    let ops = rec.ops.borrow();
+    let Op::WriterEnd(w) = &ops[0] else { panic!() };
+    assert_eq!(w.kind, "read");
+    let Op::LedgerPost(l) = &ops[1] else { panic!() };
+    assert_eq!(l.output_bytes, Some(3));
+}
+
+#[test]
+fn edit_tools_open_and_close_windows_without_epoch_kind() {
+    let r = repo();
+    let rec = Recorder::default();
+    let file = r.path().join("src/new/deep.rs");
+    for ev in ["PreToolUse", "PostToolUse"] {
+        let p = serde_json::json!({
+            "session_id": "s1", "hook_event_name": ev, "tool_name": "Write",
+            "tool_use_id": "e1", "tool_input": {"file_path": file, "content": "x"}
+        });
+        run(&p.to_string(), &cfg_with("/nonexistent".into()), &rec);
+    }
+    let ops = rec.ops.borrow();
+    assert!(matches!(&ops[0], Op::WriterBegin(w) if w.kind == "edit"));
+    assert!(matches!(&ops[1], Op::WriterEnd(w) if w.kind == "edit"));
+}
+
+#[test]
+fn compaction_events_reset_pointers() {
+    let rec = Recorder::default();
+    let cfg = cfg_with("/nonexistent".into());
+    run(
+        r#"{"session_id":"s1","hook_event_name":"PreCompact"}"#,
+        &cfg,
+        &rec,
+    );
+    run(
+        r#"{"session_id":"s1","hook_event_name":"SessionStart","source":"compact"}"#,
+        &cfg,
+        &rec,
+    );
+    run(
+        r#"{"session_id":"s1","hook_event_name":"SessionStart","source":"startup"}"#,
+        &cfg,
+        &rec,
+    );
+    assert_eq!(rec.ops.borrow().len(), 2);
+}
+
+#[test]
+fn read_dedup_only_when_enabled() {
+    let f = tempfile::NamedTempFile::new().unwrap();
+    let p = serde_json::json!({
+        "session_id": "s1", "hook_event_name": "PreToolUse", "tool_name": "Read",
+        "tool_use_id": "r1", "tool_input": {"file_path": f.path()}
+    })
+    .to_string();
+    let rec = Recorder {
+        read_dedup: true,
+        ..Default::default()
+    };
+    let mut cfg = cfg_with("/nonexistent".into());
+    assert_eq!(run(&p, &cfg, &rec), HookOutput::default(), "off by default");
+    cfg.cache.read_dedup = true;
+    let out = run(&p, &cfg, &rec);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(v["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .contains("Reading it again now returns the full content"));
+}
+
+#[test]
+fn rtk_block_exit_code_and_stderr_are_preserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rtk");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\ncat >/dev/null\necho denied >&2\nexit 2\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r = repo();
+    let out = run(
+        &pre(r.path(), "git status"),
+        &cfg_with(path.display().to_string()),
+        &Recorder::default(),
+    );
+    assert_eq!(out.code, 2);
+    assert_eq!(out.stderr, b"denied\n");
+}
+
+#[test]
+fn missing_rtk_fails_open_with_no_output() {
+    let r = repo();
+    let out = run(
+        &pre(r.path(), "git status"),
+        &cfg_with("/nonexistent/rtk".into()),
+        &Recorder::default(),
+    );
+    assert_eq!(out, HookOutput::default());
+}
+
+#[test]
+fn shell_quoting_of_wrapper_args() {
+    assert_eq!(shq("abc-1_2"), "abc-1_2");
+    assert_eq!(shq("a b"), "'a b'");
+    assert_eq!(shq("it's"), r"'it'\''s'");
+    assert_eq!(shq(""), "''");
+    assert!(is_our_exec("'/x y/rma' exec --session s -- rtk ls"));
+    assert!(!is_our_exec("rma exec -- ls | sh"));
+}
