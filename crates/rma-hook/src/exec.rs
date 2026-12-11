@@ -63,7 +63,9 @@ pub fn render_hit(
     if pointer {
         let msg = format!(
             "[rma: output unchanged since your identical run {age} ago and still in your context, \
-             so it is not repeated. Run the same command again to get the full output.]\n"
+             so it is not repeated. Run the same command again to get the full output \
+             (or MCP rma_recall entry_id={}).]\n",
+            e.entry_id
         );
         return (msg.into_bytes(), vec![]);
     }

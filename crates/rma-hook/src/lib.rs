@@ -23,7 +23,7 @@ pub mod rtk;
 
 use rma_core::budget::Level;
 use rma_core::cmdline;
-use rma_core::config::HardAction;
+use rma_core::config::{HardAction, MapInject};
 use rma_core::protocol::{
     now_ms, BudgetQuery, BudgetStatus, LedgerPost, LedgerPre, Op, ReadEvent, ReadReply, Response,
     WriterEvent,
@@ -118,17 +118,96 @@ pub fn handle(stdin: &[u8], ctx: &Ctx) -> HookOutput {
             compacted(&p, ctx);
             HookOutput::default()
         }
-        ("SessionStart", _)
+        ("SessionStart", _) => {
             if matches!(
                 p.source.as_deref(),
                 Some("compact" | "clear" | "resume" | "fork")
-            ) =>
-        {
-            compacted(&p, ctx);
-            HookOutput::default()
+            ) {
+                compacted(&p, ctx);
+            }
+            if ctx.cfg.map.inject == MapInject::All {
+                inject_map(&p, ctx, "SessionStart")
+            } else {
+                HookOutput::default()
+            }
         }
+        ("SubagentStart", _) if ctx.cfg.map.inject != MapInject::Off => {
+            inject_map(&p, ctx, "SubagentStart")
+        }
+        ("SubagentStop", _) => subagent_stop(&p, ctx),
+        ("PreToolUse", "SubagentHandback") => handback(&p, ctx),
         _ => HookOutput::default(),
     }
+}
+
+fn json_out(v: Value) -> HookOutput {
+    HookOutput {
+        stdout: serde_json::to_vec(&v).unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+/// F5: put the shared repo map into the agent's context (capped below Claude Code's
+/// 10,000-char limit for injected context).
+fn inject_map(p: &HookPayload, ctx: &Ctx, event: &str) -> HookOutput {
+    let Some(root) = p
+        .cwd
+        .as_deref()
+        .and_then(|c| rma_core::cachekey::find_repo_root_fast(Path::new(c)))
+    else {
+        return HookOutput::default();
+    };
+    match rma_map::build(&root, ctx.cfg.map.max_chars.min(9_500)) {
+        Ok(m) => json_out(serde_json::json!({
+            "hookSpecificOutput": { "hookEventName": event, "additionalContext": m.text }
+        })),
+        Err(_) => HookOutput::default(),
+    }
+}
+
+/// F4: a long final report is sent back once with a request to compress it.
+fn subagent_stop(p: &HookPayload, ctx: &Ctx) -> HookOutput {
+    let report = p.last_assistant_message.as_deref().unwrap_or("");
+    match rma_handoff::check(
+        &ctx.cfg.handoff,
+        report,
+        p.stop_hook_active.unwrap_or(false),
+    ) {
+        Some(reason) => json_out(serde_json::json!({ "decision": "block", "reason": reason })),
+        None => HookOutput::default(),
+    }
+}
+
+/// F4 for `SubagentHandback` (auto mode): deny an over-long handback once per agent.
+/// Without the daemon we can't remember the first denial, so we let it through.
+fn handback(p: &HookPayload, ctx: &Ctx) -> HookOutput {
+    let msg = p
+        .tool_input
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(reason) = rma_handoff::check(&ctx.cfg.handoff, msg, false) else {
+        return HookOutput::default();
+    };
+    let agent = p.agent();
+    let first = ctx
+        .sink
+        .send(Op::Once {
+            key: format!("handback\0{}\0{}", agent.session_id, agent.agent),
+        })
+        .filter(|r| r.ok)
+        .and_then(|r| r.data.as_bool())
+        .unwrap_or(false);
+    if !first {
+        return HookOutput::default();
+    }
+    json_out(serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    }))
 }
 
 fn compacted(p: &HookPayload, ctx: &Ctx) {

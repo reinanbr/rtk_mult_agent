@@ -506,3 +506,117 @@ fn soft_budget_turns_on_read_dedup_and_reads_are_ledgered() {
         "dedup and budgets off"
     );
 }
+
+#[test]
+fn map_injected_into_subagents_only_when_configured() {
+    let r = repo();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(r.path())
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(r.path().join("main.rs"), "").unwrap();
+    let start = serde_json::json!({
+        "session_id": "s1", "hook_event_name": "SubagentStart", "agent_id": "sub9",
+        "agent_type": "Explore", "cwd": r.path()
+    })
+    .to_string();
+    let mut cfg = cfg_with("/nonexistent".into());
+    assert_eq!(
+        run(&start, &cfg, &Recorder::default()),
+        HookOutput::default(),
+        "off by default"
+    );
+    cfg.map.inject = rma_core::config::MapInject::Subagents;
+    let out = run(&start, &cfg, &Recorder::default());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SubagentStart");
+    let map = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(map.starts_with("[rma repo map:") && map.contains("main.rs"));
+    let session = serde_json::json!({"session_id": "s1", "hook_event_name": "SessionStart", "source": "startup", "cwd": r.path()}).to_string();
+    assert!(
+        run(&session, &cfg, &Recorder::default()).stdout.is_empty(),
+        "main only with inject=all"
+    );
+    cfg.map.inject = rma_core::config::MapInject::All;
+    assert!(!run(&session, &cfg, &Recorder::default()).stdout.is_empty());
+}
+
+#[test]
+fn long_subagent_report_is_blocked_once() {
+    let mut cfg = cfg_with("/nonexistent".into());
+    cfg.handoff.enabled = true;
+    cfg.handoff.max_tokens = 50;
+    let stop = |active: bool, msg: &str| {
+        serde_json::json!({
+            "session_id": "s1", "hook_event_name": "SubagentStop", "agent_id": "sub9",
+            "stop_hook_active": active, "last_assistant_message": msg
+        })
+        .to_string()
+    };
+    let long = "detail ".repeat(200);
+    let out = run(&stop(false, &long), &cfg, &Recorder::default());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["decision"], "block");
+    assert!(v["reason"]
+        .as_str()
+        .unwrap()
+        .contains("rewrite it in at most ~50 tokens"));
+    assert!(run(&stop(true, &long), &cfg, &Recorder::default())
+        .stdout
+        .is_empty());
+    assert!(run(&stop(false, "short"), &cfg, &Recorder::default())
+        .stdout
+        .is_empty());
+}
+
+#[test]
+fn long_handback_denied_only_on_first_attempt() {
+    let mut cfg = cfg_with("/nonexistent".into());
+    cfg.handoff.enabled = true;
+    cfg.handoff.max_tokens = 50;
+    let p = serde_json::json!({
+        "session_id": "s1", "hook_event_name": "PreToolUse", "tool_name": "SubagentHandback",
+        "tool_use_id": "h1", "agent_id": "sub9", "tool_input": {"message": "x".repeat(2000)}
+    })
+    .to_string();
+    struct OnceSink(RefCell<bool>);
+    impl Sink for OnceSink {
+        fn send(&self, op: Op) -> Option<Response> {
+            match op {
+                Op::Once { .. } => {
+                    let first = !*self.0.borrow();
+                    *self.0.borrow_mut() = true;
+                    Some(Response::ok(Value::Bool(first)))
+                }
+                _ => Some(Response::ok(Value::Null)),
+            }
+        }
+    }
+    let sink = OnceSink(RefCell::new(false));
+    let ctx = Ctx {
+        cfg: &cfg,
+        sink: &sink,
+        rma_bin: PathBuf::from("/opt/bin/rma"),
+    };
+    let out = handle(p.as_bytes(), &ctx);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(handle(p.as_bytes(), &ctx).stdout.is_empty(), "retry passes");
+    // No daemon: never deny (can't remember the first denial).
+    struct NoDaemon;
+    impl Sink for NoDaemon {
+        fn send(&self, _: Op) -> Option<Response> {
+            None
+        }
+    }
+    let ctx = Ctx {
+        cfg: &cfg,
+        sink: &NoDaemon,
+        rma_bin: PathBuf::from("/x"),
+    };
+    assert!(handle(p.as_bytes(), &ctx).stdout.is_empty());
+}
