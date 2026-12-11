@@ -111,6 +111,10 @@ sections = ["Summary", "Files touched", "Decisions", "Open issues", "Next steps"
 [map]
 inject = "off"
 max_chars = 9000
+# M7: other local repos this one depends on that detection misses (detected: Cargo path
+# and git deps, go.mod local replace, package.json file:/link:). Absolute, ~/ or relative
+# to the repo root. Their API maps: MCP rma_deps_map, `rma map --deps` / `--api NAME`.
+related = []
 
 # M7: reads of dependency sources (rg/grep/cat/head/sed -n/... on files inside these
 # stores) are keyed by the CONTENT of what is read, not by the repo, so sessions working in

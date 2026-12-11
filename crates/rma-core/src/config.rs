@@ -95,6 +95,10 @@ pub struct MapConfig {
     pub inject: MapInject,
     /// Hard cap (Claude Code caps injected context at 10,000 chars).
     pub max_chars: usize,
+    /// M7: directories (other repos) this repo depends on that detection misses
+    /// (absolute, `~/` or relative to the repo root). Their API maps are served by the
+    /// `rma_deps_map` MCP tool and `rma map --api`.
+    pub related: Vec<String>,
 }
 
 impl Default for MapConfig {
@@ -102,6 +106,7 @@ impl Default for MapConfig {
         Self {
             inject: MapInject::Off,
             max_chars: 9_000,
+            related: vec![],
         }
     }
 }

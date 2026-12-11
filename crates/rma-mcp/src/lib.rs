@@ -26,7 +26,8 @@ const MAX_TEXT: usize = 80_000;
 const MCP_AGENT: &str = "mcp";
 
 const INSTRUCTIONS: &str = "rtk_mult_agent: shared state for agents working in this repo. \
-rma_map = compact file map (use before listing directories). rma_board_post/query = share \
+rma_map = compact file map (use before listing directories). rma_deps_map = repos this \
+one depends on and their public API (use before reading a dependency's sources). rma_board_post/query = share \
 and look up findings with other agents (secrets are redacted). rma_handoff = format a short \
 final report. rma_bulk_read = `rtk bulk-read` with a shared cache. rma_recall = full output \
 of a cached command. rma_budget = tool-output spend per agent.";
@@ -57,6 +58,8 @@ fn tools() -> Value {
     json!([
         { "name": "rma_map", "description": "Compact map of the repo's files (ignored files excluded). Use it to choose files instead of running ls/find/tree.",
           "inputSchema": s(json!({ "max_chars": { "type": "integer", "description": "default from config (9000)" } }), &[]) },
+        { "name": "rma_deps_map", "description": "Without name: the other local repos this repo depends on (Cargo path/git deps, go.mod replace, package.json file:/link:, configured). With name: that repo's public API (items and file:line), shared with every session.",
+          "inputSchema": s(json!({ "name": { "type": "string", "description": "a related repo's name or directory name" }, "max_chars": { "type": "integer", "description": "default from config (9000)" } }), &[]) },
         { "name": "rma_board_post", "description": "Share a finding with the other agents working in this repo (secret-like values are redacted).",
           "inputSchema": s(json!({ "topic": { "type": "string" }, "text": { "type": "string" } }), &["topic", "text"]) },
         { "name": "rma_board_query", "description": "Findings other agents posted in this repo, newest first.",
@@ -165,6 +168,7 @@ impl Server {
     pub fn call(&self, name: &str, a: &Value) -> Value {
         let r = match name {
             "rma_map" => self.map(a),
+            "rma_deps_map" => self.deps_map(a),
             "rma_board_post" => self.board_post(a),
             "rma_board_query" => self.board_query(a),
             "rma_handoff" => Ok(self.handoff(a)),
@@ -191,6 +195,25 @@ impl Server {
         rma_map::build_shared(&root, max, &rma_core::paths::maps_dir())
             .map(|(m, _)| m.text)
             .map_err(|e| e.to_string())
+    }
+
+    fn deps_map(&self, a: &Value) -> Result<String, String> {
+        let max = a
+            .get("max_chars")
+            .and_then(Value::as_u64)
+            .map(|m| m as usize)
+            .unwrap_or(self.cfg.map.max_chars)
+            .clamp(500, MAX_TEXT);
+        let root = rma_core::cachekey::find_repo_root_fast(&self.project)
+            .ok_or("not inside a git repository")?;
+        rma_map::deps_map(
+            &root,
+            &self.cfg.map.related,
+            arg_str(a, "name"),
+            max,
+            &rma_core::paths::maps_dir(),
+        )
+        .map_err(|e| e.to_string())
     }
 
     fn board_post(&self, a: &Value) -> Result<String, String> {
@@ -544,7 +567,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), 8);
         assert!(names.iter().all(|n| n.starts_with("rma_")));
         assert_eq!(rpc(&s, "nope", json!({}))["error"]["code"], -32601);
     }

@@ -6,6 +6,9 @@
 //! detail is reduced in steps (full file lists → per-directory counts → shallow counts)
 //! rather than cut mid-way.
 
+pub mod api;
+pub mod related;
+
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -43,7 +46,7 @@ pub struct RepoMap {
     pub level: u8,
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub(crate) fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = Command::new("git")
         .args(args)
         .current_dir(root)
@@ -100,22 +103,27 @@ const MAX_CACHED_MAPS: usize = 64;
 /// determines; that output (plus root and size limit) is the key. Returns the map and
 /// whether it came from the cache. Any cache problem falls back to building.
 pub fn build_shared(root: &Path, max_chars: usize, cache_dir: &Path) -> Result<(RepoMap, bool)> {
-    let status = git(
-        root,
-        &[
-            "status",
-            "--porcelain=v2",
-            "-z",
-            "--branch",
-            "--untracked-files=all",
-        ],
-    )?;
-    let mut h = blake3::Hasher::new();
-    h.update(b"rma-map-v1\0");
-    h.update(root.as_os_str().as_encoded_bytes());
-    h.update(&(max_chars as u64).to_le_bytes());
-    h.update(&status);
-    let file = cache_dir.join(format!("{}.map", &h.finalize().to_hex()[..32]));
+    shared(root, "map", max_chars, cache_dir, || build(root, max_chars))
+}
+
+/// [`api::build`], shared the same way (keyed by the dependency repo's own state).
+pub fn api_shared(root: &Path, max_chars: usize, cache_dir: &Path) -> Result<(RepoMap, bool)> {
+    shared(root, "api", max_chars, cache_dir, || {
+        api::build(root, max_chars)
+    })
+}
+
+fn shared(
+    root: &Path,
+    kind: &str,
+    max_chars: usize,
+    cache_dir: &Path,
+    make: impl FnOnce() -> Result<RepoMap>,
+) -> Result<(RepoMap, bool)> {
+    let Some(digest) = state_key(root, kind, max_chars) else {
+        return Ok((make()?, false));
+    };
+    let file = cache_dir.join(format!("{}.map", &digest[..32]));
     if let Ok(text) = std::fs::read_to_string(&file) {
         if let Some((meta, text)) = text.split_once('\n') {
             if let Some((files, level)) = meta.split_once(' ') {
@@ -130,9 +138,119 @@ pub fn build_shared(root: &Path, max_chars: usize, cache_dir: &Path) -> Result<(
             }
         }
     }
-    let m = build(root, max_chars)?;
+    let m = make()?;
     let _ = store_map(cache_dir, &file, &m);
     Ok((m, false))
+}
+
+/// M7: the repos `root` depends on (no `name`), or the API map of one of them, matched by
+/// name or by directory name. Only detected or configured directories are served.
+pub fn deps_map(
+    root: &Path,
+    manual: &[String],
+    name: Option<&str>,
+    max_chars: usize,
+    cache_dir: &Path,
+) -> Result<String> {
+    let related = related::detect(root, manual);
+    let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
+        if related.is_empty() {
+            return Ok(
+                "No related repos: no Cargo path/git dependency, go.mod local replace or \
+                       package.json file:/link: dependency outside this repo, and no [map] \
+                       related entry in the config.\n"
+                    .into(),
+            );
+        }
+        return Ok(related::summary(&related));
+    };
+    let found = related.iter().find(|r| r.name == name).or_else(|| {
+        related
+            .iter()
+            .find(|r| r.path.file_name().is_some_and(|f| f == name) || r.path == Path::new(name))
+    });
+    let Some(r) = found else {
+        let names: Vec<&str> = related.iter().map(|r| r.name.as_str()).collect();
+        bail!(
+            "no related repo named {name:?} (known: {})",
+            names.join(", ")
+        );
+    };
+    let (m, _) = api_shared(&r.path, max_chars, cache_dir)?;
+    Ok(format!("[{}: {}]\n{}", r.name, r.via, m.text))
+}
+
+/// Key of `root`'s current state for a cached map: git status (scoped to `root`) plus, for
+/// API maps, the contents of changed files; outside git, the contents of every source
+/// file. `None` (don't cache) when the state can't be read within the limits.
+fn state_key(root: &Path, kind: &str, max_chars: usize) -> Option<String> {
+    let mut h = blake3::Hasher::new();
+    h.update(b"rma-map-v2\0");
+    h.update(kind.as_bytes());
+    h.update(b"\0");
+    h.update(root.as_os_str().as_encoded_bytes());
+    h.update(&(max_chars as u64).to_le_bytes());
+    let top = git(root, &["rev-parse", "--show-toplevel"]).ok();
+    if let Some(top) = top {
+        let top = std::path::PathBuf::from(String::from_utf8_lossy(&top).trim());
+        let status = git(
+            root,
+            &[
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--branch",
+                "--untracked-files=all",
+                "--",
+                ".",
+            ],
+        )
+        .ok()?;
+        h.update(&status);
+        // The API map reads file contents: modified files must change the key, and the
+        // status line of an already-modified file doesn't change when it is edited again.
+        if kind == "api" {
+            for p in dirty_paths(&status) {
+                h.update(p.as_bytes());
+                match std::fs::read(top.join(&p)) {
+                    Ok(b) => h.update(blake3::hash(&b).as_bytes()),
+                    Err(_) => h.update(b"-"),
+                };
+            }
+        }
+    } else if kind == "api" {
+        let mut budget: u64 = 64 << 20;
+        for f in api::source_files(root).ok()? {
+            let b = std::fs::read(root.join(&f)).ok()?;
+            budget = budget.checked_sub(b.len() as u64)?;
+            h.update(f.as_bytes());
+            h.update(blake3::hash(&b).as_bytes());
+        }
+    } else {
+        return None;
+    }
+    Some(h.finalize().to_hex().to_string())
+}
+
+/// Paths named in a `git status --porcelain=v2 -z` output (changed and untracked).
+fn dirty_paths(status: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut items = status.split(|b| *b == 0).filter(|i| !i.is_empty());
+    while let Some(item) = items.next() {
+        let line = String::from_utf8_lossy(item);
+        let take = |n: usize| line.splitn(n, ' ').nth(n - 1).map(str::to_owned);
+        match item[0] {
+            b'1' => out.extend(take(9)),
+            b'2' => {
+                out.extend(take(10));
+                items.next();
+            }
+            b'u' => out.extend(take(11)),
+            b'?' => out.extend(take(2)),
+            _ => {}
+        }
+    }
+    out
 }
 
 fn store_map(dir: &Path, file: &Path, m: &RepoMap) -> std::io::Result<()> {
@@ -362,5 +480,83 @@ mod tests {
         assert!(!cached);
         assert!(m3.text.contains("b.rs"));
         assert_eq!(m3, build(d.path(), 9_000).unwrap());
+    }
+
+    #[test]
+    fn api_maps_are_cached_until_the_sources_change() {
+        let t = tempfile::tempdir().unwrap();
+        let cache = t.path().join("maps");
+        let lib = t.path().join("dep");
+        std::fs::create_dir_all(lib.join("src")).unwrap();
+        let f = lib.join("src/lib.rs");
+        std::fs::write(&f, "pub fn one() {}\n").unwrap();
+        // Outside git: keyed by the sources' contents.
+        assert!(!api_shared(&lib, 9_000, &cache).unwrap().1);
+        let (m, hit) = api_shared(&lib, 9_000, &cache).unwrap();
+        assert!(hit && m.text.contains("pub fn one()"));
+        std::fs::write(&f, "pub fn two() {}\n").unwrap();
+        let (m, hit) = api_shared(&lib, 9_000, &cache).unwrap();
+        assert!(!hit && m.text.contains("pub fn two()"));
+        // In git: a second edit of an already-modified file still changes the key.
+        let ok = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&lib)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        assert!(!api_shared(&lib, 9_000, &cache).unwrap().1);
+        assert!(api_shared(&lib, 9_000, &cache).unwrap().1);
+        std::fs::write(&f, "pub fn three() {}\n").unwrap();
+        let (m, hit) = api_shared(&lib, 9_000, &cache).unwrap();
+        assert!(!hit && m.text.contains("pub fn three()"));
+    }
+
+    #[test]
+    fn a_dependent_repo_gets_its_dependencys_api_map() {
+        let t = tempfile::tempdir().unwrap();
+        let cache = t.path().join("maps");
+        let (a, b) = (t.path().join("liba"), t.path().join("app"));
+        for d in [&a, &b] {
+            std::fs::create_dir_all(d.join("src")).unwrap();
+            assert!(Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(d)
+                .status()
+                .unwrap()
+                .success());
+        }
+        std::fs::write(a.join("src/lib.rs"), "pub fn parse(s: &str) -> Ast {\n}\n").unwrap();
+        std::fs::write(
+            b.join("Cargo.toml"),
+            "[package]\nname = \"app\"\n[dependencies]\nliba = { path = \"../liba\" }\n",
+        )
+        .unwrap();
+        let list = deps_map(&b, &[], None, 9_000, &cache).unwrap();
+        assert!(
+            list.contains("liba") && list.contains("Cargo path dep (Cargo.toml)"),
+            "{list}"
+        );
+        let api = deps_map(&b, &[], Some("liba"), 9_000, &cache).unwrap();
+        assert!(
+            api.contains("src/lib.rs\n  1: pub fn parse(s: &str) -> Ast"),
+            "{api}"
+        );
+        // Another session, in another dependent repo, gets the same cached map.
+        let c = t.path().join("tool");
+        std::fs::create_dir_all(&c).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&c)
+            .status()
+            .unwrap()
+            .success());
+        let (_, hit) = api_shared(&a.canonicalize().unwrap(), 9_000, &cache).unwrap();
+        assert!(hit);
+        assert!(
+            deps_map(&c, &[], Some("liba"), 9_000, &cache).is_err(),
+            "not related to tool"
+        );
+        assert!(deps_map(&c, &["../liba".into()], Some("liba"), 9_000, &cache).is_ok());
     }
 }

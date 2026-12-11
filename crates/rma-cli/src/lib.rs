@@ -107,6 +107,12 @@ enum Cmd {
     Map {
         #[arg(long)]
         max_chars: Option<usize>,
+        /// List the other local repos this repo depends on (M7).
+        #[arg(long, conflicts_with = "api")]
+        deps: bool,
+        /// API map (public items) of a related repo by name, or of any directory.
+        #[arg(long, value_name = "NAME|DIR")]
+        api: Option<String>,
     },
     /// Stdio MCP server (register with: claude mcp add rma -- rtk_mult_agent mcp).
     Mcp,
@@ -222,12 +228,35 @@ fn run(cli: Cli) -> Result<i32> {
             format,
         } => gain(session, by_agent, by_repo, format),
         Cmd::Budget { session, format } => budget(session, format),
-        Cmd::Map { max_chars } => {
+        Cmd::Map {
+            max_chars,
+            deps,
+            api,
+        } => {
             let cfg = Config::load_or_default();
             let cwd = std::env::current_dir()?;
+            let max = max_chars.unwrap_or(cfg.map.max_chars);
+            if let Some(dir) = api.as_deref().map(Path::new).filter(|p| p.is_dir()) {
+                let (m, _) =
+                    rma_map::api_shared(&dir.canonicalize()?, max, &rma_core::paths::maps_dir())?;
+                print!("{}", m.text);
+                return Ok(0);
+            }
+            if deps || api.is_some() {
+                let root = rma_core::cachekey::find_repo_root_fast(&cwd)
+                    .ok_or_else(|| anyhow::anyhow!("not inside a git repository"))?;
+                let text = rma_map::deps_map(
+                    &root,
+                    &cfg.map.related,
+                    api.as_deref(),
+                    max,
+                    &rma_core::paths::maps_dir(),
+                )?;
+                print!("{text}");
+                return Ok(0);
+            }
             let root = rma_core::cachekey::find_repo_root_fast(&cwd)
                 .ok_or_else(|| anyhow::anyhow!("not inside a git repository"))?;
-            let max = max_chars.unwrap_or(cfg.map.max_chars);
             let (m, _) = rma_map::build_shared(&root, max, &rma_core::paths::maps_dir())?;
             print!("{}", m.text);
             Ok(0)

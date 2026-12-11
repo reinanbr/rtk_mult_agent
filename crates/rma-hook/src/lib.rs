@@ -158,10 +158,19 @@ fn inject_map(p: &HookPayload, ctx: &Ctx, event: &str) -> HookOutput {
         return HookOutput::default();
     };
     let maps = rma_core::paths::maps_dir();
-    match rma_map::build_shared(&root, ctx.cfg.map.max_chars.min(9_500), &maps) {
-        Ok((m, _)) => json_out(serde_json::json!({
-            "hookSpecificOutput": { "hookEventName": event, "additionalContext": m.text }
-        })),
+    let max = ctx.cfg.map.max_chars.min(9_500);
+    // M7: name the repos this one depends on, so their API maps can be asked for.
+    let related = rma_map::related::summary(&rma_map::related::detect(&root, &ctx.cfg.map.related));
+    match rma_map::build_shared(&root, max.saturating_sub(related.len()).max(500), &maps) {
+        Ok((m, _)) => {
+            let mut text = m.text;
+            if text.len() + related.len() <= max {
+                text.push_str(&related);
+            }
+            json_out(serde_json::json!({
+                "hookSpecificOutput": { "hookEventName": event, "additionalContext": text }
+            }))
+        }
         Err(_) => HookOutput::default(),
     }
 }
