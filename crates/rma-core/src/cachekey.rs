@@ -23,6 +23,7 @@
 //! docs/ARCHITECTURE.md §4 (e.g. `git update-index --assume-unchanged` files).
 
 use crate::cmdline::InputClass;
+use crate::config::KeyMode;
 use std::fmt::Write as _;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -71,6 +72,40 @@ pub struct KeyInput<'a> {
     pub cwd: &'a Path,
     pub class: InputClass,
     pub max_dirty_paths: usize,
+    pub mode: KeyMode,
+}
+
+/// Programs whose output depends only on file contents and their arguments (no mtimes,
+/// inodes, sizes on disk or absolute paths): the only ones keyed by content.
+const CONTENT_PROGRAMS: &[&str] = &[
+    "git", "rg", "grep", "egrep", "fgrep", "cat", "head", "tail", "wc", "sed", "read", "diff",
+    "cmp", "jq", "nl", "cut", "sort", "uniq",
+];
+const CONTENT_KEY_VERSION: &str = "rma-key-content-v1";
+/// Content mode hashes modified files; past this many bytes it gives up (no caching).
+const MAX_CONTENT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Whether `compute` can key this command by content (see [`KeyMode::Content`]).
+fn content_eligible(input: &KeyInput) -> bool {
+    let seg = crate::cmdline::Segment {
+        words: input.argv.to_vec(),
+        ..Default::default()
+    };
+    let logical = crate::cmdline::logical_argv(&seg);
+    let Some(prog) = logical.first().map(|c| crate::cmdline::basename(c)) else {
+        return false;
+    };
+    let relative = |a: &String| {
+        !a.starts_with('/')
+            && !a.starts_with('~')
+            && !Path::new(a)
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+    };
+    input.mode == KeyMode::Content
+        && CONTENT_PROGRAMS.contains(&prog)
+        && matches!(input.class, InputClass::GitState | InputClass::Files)
+        && logical.iter().skip(1).all(relative)
 }
 
 const ENV_EXACT: &[&str] = &[
@@ -245,20 +280,138 @@ fn path_args(argv: &[String], cwd: &Path) -> Vec<(String, PathBuf)> {
 }
 
 pub fn compute(input: &KeyInput) -> Result<CacheKey, KeyError> {
+    if content_eligible(input) {
+        return compute_content(input);
+    }
+    compute_path(input)
+}
+
+/// Content of a path for content keys: type, permission bits and a BLAKE3 of the bytes
+/// (or the link target). `budget` limits the total bytes hashed.
+fn content_sig(p: &Path, budget: &mut u64) -> Result<String, KeyError> {
+    let m = match std::fs::symlink_metadata(p) {
+        Ok(m) => m,
+        Err(_) => return Ok("missing".into()),
+    };
+    let ft = m.file_type();
+    if ft.is_symlink() {
+        let t = std::fs::read_link(p).map_err(|e| KeyError::Io(e.to_string()))?;
+        return Ok(format!("l {}", t.display()));
+    }
+    if ft.is_dir() {
+        return Ok(format!("d {:o}", m.mode() & 0o7777));
+    }
+    if !ft.is_file() {
+        return Err(KeyError::Io(format!(
+            "{} is not a regular file",
+            p.display()
+        )));
+    }
+    *budget = budget
+        .checked_sub(m.len())
+        .ok_or(KeyError::TooLarge("bytes in modified files"))?;
+    let bytes = std::fs::read(p).map_err(|e| KeyError::Io(e.to_string()))?;
+    Ok(format!(
+        "f {:o} {}",
+        m.mode() & 0o7777,
+        blake3::hash(&bytes).to_hex()
+    ))
+}
+
+/// Content key (see [`KeyMode::Content`]): no absolute path, no stat data from the repo.
+fn compute_content(input: &KeyInput) -> Result<CacheKey, KeyError> {
     let cwd = input
         .cwd
         .canonicalize()
         .map_err(|e| KeyError::Io(e.to_string()))?;
     let root = repo_root(&cwd)?;
     let root = root.canonicalize().unwrap_or(root);
+    let rel_cwd = cwd.strip_prefix(&root).unwrap_or(Path::new("?outside"));
+    let seg = crate::cmdline::Segment {
+        words: input.argv.to_vec(),
+        ..Default::default()
+    };
+    let is_git = crate::cmdline::logical_argv(&seg)
+        .first()
+        .is_some_and(|c| crate::cmdline::basename(c) == "git");
     let mut s = String::with_capacity(4096);
-
-    let _ = writeln!(s, "{KEY_VERSION}");
+    let _ = writeln!(s, "{CONTENT_KEY_VERSION}");
     for a in input.argv {
         let _ = writeln!(s, "A {a}");
     }
-    let _ = writeln!(s, "C {}", cwd.display());
-    let _ = writeln!(s, "R {}", root.display());
+    let _ = writeln!(s, "c {}", rel_cwd.display());
+    common_env_and_tools(input, &mut s)?;
+
+    let status = git(
+        &root,
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--untracked-files=all",
+        ],
+    )?;
+    let (dirty, _) = parse_porcelain_v2(&status);
+    if dirty.len() > input.max_dirty_paths {
+        return Err(KeyError::TooManyDirtyPaths(dirty.len()));
+    }
+    // HEAD and every changed entry (index object names, modes, paths). The branch name
+    // and upstream only matter to git's own output.
+    for item in status.split(|b| *b == 0).filter(|i| !i.is_empty()) {
+        let line = String::from_utf8_lossy(item);
+        let keep = !line.starts_with("# branch.") || line.starts_with("# branch.oid") || is_git;
+        if keep {
+            let _ = writeln!(s, "S {line}");
+        }
+    }
+    let mut budget = MAX_CONTENT_BYTES;
+    for p in &dirty {
+        let _ = writeln!(s, "P {p} {}", content_sig(&root.join(p), &mut budget)?);
+    }
+
+    match input.class {
+        InputClass::GitState => {
+            if is_git {
+                let refs = git(
+                    &root,
+                    &["for-each-ref", "--format=%(objectname) %(refname)"],
+                )?;
+                let _ = writeln!(s, "F {}", blake3::hash(&refs).to_hex());
+                let common = git(&root, &["rev-parse", "--git-common-dir"])?;
+                let common = root.join(String::from_utf8_lossy(&common).trim());
+                let home = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_default();
+                for (name, cfg) in [
+                    ("repo", common.join("config")),
+                    ("global", home.join(".gitconfig")),
+                    ("xdg", home.join(".config/git/config")),
+                    ("ignore", home.join(".config/git/ignore")),
+                ] {
+                    let _ = writeln!(s, "G {name} {}", content_sig(&cfg, &mut budget)?);
+                }
+            }
+            check_not_ignored(&root, input.argv, &cwd)?;
+        }
+        InputClass::Files => {
+            for (arg, p) in path_args(input.argv, &cwd) {
+                if p.is_dir() {
+                    return Err(KeyError::Io(format!("{arg} is a directory")));
+                }
+                let _ = writeln!(s, "f {arg} {}", content_sig(&p, &mut budget)?);
+            }
+        }
+        _ => unreachable!("content_eligible admits GitState and Files only"),
+    }
+    Ok(CacheKey {
+        digest: blake3::hash(s.as_bytes()).to_hex().to_string(),
+        repo_root: root,
+    })
+}
+
+/// Environment, executable and RTK config lines shared by both key modes.
+fn common_env_and_tools(input: &KeyInput, s: &mut String) -> Result<(), KeyError> {
     let mut env: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| {
             ENV_EXACT.contains(&k.as_str()) || k.starts_with("GIT_") || k.starts_with("RTK_")
@@ -273,9 +426,28 @@ pub fn compute(input: &KeyInput) -> Result<CacheKey, KeyError> {
     }
     for dir in rtk_config_dirs() {
         if dir.is_dir() {
-            listing_sig(&dir, &mut s)?;
+            listing_sig(&dir, s)?;
         }
     }
+    Ok(())
+}
+
+fn compute_path(input: &KeyInput) -> Result<CacheKey, KeyError> {
+    let cwd = input
+        .cwd
+        .canonicalize()
+        .map_err(|e| KeyError::Io(e.to_string()))?;
+    let root = repo_root(&cwd)?;
+    let root = root.canonicalize().unwrap_or(root);
+    let mut s = String::with_capacity(4096);
+
+    let _ = writeln!(s, "{KEY_VERSION}");
+    for a in input.argv {
+        let _ = writeln!(s, "A {a}");
+    }
+    let _ = writeln!(s, "C {}", cwd.display());
+    let _ = writeln!(s, "R {}", root.display());
+    common_env_and_tools(input, &mut s)?;
 
     let status = git(
         &root,
@@ -484,6 +656,7 @@ mod tests {
                 cwd: &self.path().join(cwd_rel),
                 class,
                 max_dirty_paths: 100,
+                mode: KeyMode::Path,
             })
             .map(|k| k.digest)
         }
@@ -651,6 +824,7 @@ mod tests {
             cwd: d.path(),
             class: InputClass::Listing,
             max_dirty_paths: 10,
+            mode: KeyMode::Path,
         })
         .unwrap_err();
         assert_eq!(err, KeyError::NotARepo);
@@ -671,5 +845,129 @@ mod tests {
             ]
         );
         assert!(ignored);
+    }
+
+    fn key_at(dir: &Path, line: &str, mode: KeyMode) -> Result<String, KeyError> {
+        let argv: Vec<String> = crate::cmdline::parse(line).segments[0].words.clone();
+        let seg = crate::cmdline::Segment {
+            words: argv.clone(),
+            ..Default::default()
+        };
+        let class = crate::cmdline::cacheable(
+            crate::cmdline::logical_argv(&seg),
+            &crate::config::CacheConfig::default().allow,
+        )
+        .expect("cacheable");
+        compute(&KeyInput {
+            argv: &argv,
+            cwd: dir,
+            class,
+            max_dirty_paths: 100,
+            mode,
+        })
+        .map(|k| k.digest)
+    }
+
+    /// Repo `r` plus a detached worktree of the same commit.
+    fn worktrees() -> (Repo, PathBuf, tempfile::TempDir) {
+        let r = Repo::new();
+        let parent = tempfile::tempdir().unwrap();
+        let wt = parent.path().join("wt");
+        r.git(&["worktree", "add", "-q", "--detach", wt.to_str().unwrap()]);
+        r.git(&["checkout", "-q", "--detach"]);
+        (r, wt.canonicalize().unwrap(), parent)
+    }
+
+    #[test]
+    fn content_mode_shares_between_identical_worktrees() {
+        let (r, wt, _keep) = worktrees();
+        let c = KeyMode::Content;
+        for line in [
+            "rtk rg -n fn",
+            "cat a.txt",
+            "rtk git status",
+            "git log --oneline",
+        ] {
+            assert_eq!(
+                key_at(&r.path(), line, c).unwrap(),
+                key_at(&wt, line, c).unwrap(),
+                "{line}"
+            );
+            assert_ne!(
+                key_at(&r.path(), line, KeyMode::Path).unwrap(),
+                key_at(&wt, line, KeyMode::Path).unwrap(),
+                "path mode never shares: {line}"
+            );
+        }
+        // Same subdirectory, same key; different subdirectory, different key.
+        assert_eq!(
+            key_at(&r.path().join("src"), "rg fn", c).unwrap(),
+            key_at(&wt.join("src"), "rg fn", c).unwrap()
+        );
+        assert_ne!(
+            key_at(&r.path(), "rg fn", c).unwrap(),
+            key_at(&r.path().join("src"), "rg fn", c).unwrap()
+        );
+    }
+
+    #[test]
+    fn content_mode_follows_contents_not_mtimes() {
+        let (r, wt, _keep) = worktrees();
+        let c = KeyMode::Content;
+        let same =
+            |line: &str| key_at(&r.path(), line, c).unwrap() == key_at(&wt, line, c).unwrap();
+        std::fs::write(wt.join("a.txt"), "changed\n").unwrap();
+        assert!(!same("cat a.txt"));
+        assert!(
+            !same("rg changed"),
+            "a modified tracked file changes rg's key"
+        );
+        tick();
+        r.write("a.txt", "changed\n");
+        assert!(
+            same("cat a.txt"),
+            "same bytes, different mtime and inode: shared"
+        );
+        assert!(same("rg changed"));
+        std::fs::write(wt.join("new.rs"), "x").unwrap();
+        assert!(!same("rg x"), "untracked file contents count");
+        r.write("new.rs", "x");
+        assert!(same("rg x"));
+    }
+
+    #[test]
+    fn content_mode_keeps_metadata_and_absolute_commands_path_keyed() {
+        let (r, wt, _keep) = worktrees();
+        let c = KeyMode::Content;
+        let differ =
+            |line: &str| key_at(&r.path(), line, c).unwrap() != key_at(&wt, line, c).unwrap();
+        assert!(
+            differ("ls"),
+            "ls prints metadata (with -l) and is path-keyed"
+        );
+        assert!(differ("wc -l ../x"), "parent-relative argument");
+        let abs = format!("cat {}", r.path().join("a.txt").display());
+        assert_ne!(
+            key_at(&r.path(), &abs, c).unwrap(),
+            key_at(&wt, &abs, c).unwrap(),
+            "absolute argument: path mode"
+        );
+    }
+
+    #[test]
+    fn content_mode_git_output_depends_on_branch() {
+        let (r, wt, _keep) = worktrees();
+        r.git(&["checkout", "-q", "-b", "feature"]);
+        let c = KeyMode::Content;
+        assert_ne!(
+            key_at(&r.path(), "git status", c).unwrap(),
+            key_at(&wt, "git status", c).unwrap(),
+            "git status prints the branch"
+        );
+        assert_eq!(
+            key_at(&r.path(), "rg fn", c).unwrap(),
+            key_at(&wt, "rg fn", c).unwrap(),
+            "rg doesn't"
+        );
     }
 }

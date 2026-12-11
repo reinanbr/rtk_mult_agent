@@ -226,6 +226,7 @@ pub fn run(a: &ExecArgs, cfg: &Config) -> i32 {
         cwd: &cwd,
         class,
         max_dirty_paths: cfg.cache.max_dirty_paths,
+        mode: cfg.cache.key_mode,
     };
     let key = cachekey::compute(&input);
     let Some(mut conn) = crate::daemon::connect(cfg) else {

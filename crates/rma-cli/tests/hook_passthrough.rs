@@ -769,3 +769,47 @@ fn a_write_in_any_session_invalidates_every_session() {
         "a fresh entry after the write is shared again"
     );
 }
+
+#[test]
+fn content_mode_shares_between_worktrees_and_a_write_invalidates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = repo(tmp.path());
+    git(&a, &["add", "."]);
+    git(
+        &a,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    );
+    let b = tmp.path().join("wt");
+    git(
+        &a,
+        &["worktree", "add", "-q", "--detach", b.to_str().unwrap()],
+    );
+    git(&a, &["checkout", "-q", "--detach"]);
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let h = Harness::with_config(&fake_rtk(&bin, ""), "[cache]\nkey_mode = \"content\"\n");
+    let hit = |o: &std::process::Output| text(o).starts_with("[rma cache hit");
+    let cat = "cat file_with_a_longish_name_01.txt";
+
+    let first = h.sh(&exec_in("s1", "main", "t1", cat), &a, None);
+    assert!(!hit(&first));
+    let other = h.sh(&exec_in("s2", "main", "t2", cat), &b, None);
+    assert!(hit(&other), "identical worktree, other session: shared");
+    assert!(text(&other).ends_with(&text(&first)));
+    // `ls` stays path-keyed even in content mode.
+    h.sh(&exec_in("s1", "main", "t3", "ls"), &a, None);
+    assert!(!hit(&h.sh(&exec_in("s2", "main", "t4", "ls"), &b, None)));
+
+    // A write in worktree a (invisible to the key) invalidates a's entries for b too.
+    h.hook(&bash_event("PreToolUse", "s1", &a, "make", "w1"));
+    h.hook(&bash_event("PostToolUse", "s1", &a, "make", "w1"));
+    assert!(!hit(&h.sh(&exec_in("s2", "main", "t5", cat), &b, None)));
+}

@@ -209,6 +209,20 @@ pub enum CacheScope {
     Repo,
 }
 
+/// How cache keys identify the repository state (docs/STRATEGY.md §7).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyMode {
+    /// Absolute cwd and repo root are part of the key: two worktrees never share.
+    #[default]
+    Path,
+    /// For commands whose output depends only on file contents (git, rg, grep, cat,
+    /// head, tail, wc, sed -n, …) with relative arguments: HEAD plus a content hash of
+    /// every modified/untracked file, relative cwd. Identical worktrees share results.
+    /// Everything else stays path-keyed.
+    Content,
+}
+
 /// What a same agent gets when it re-runs a command whose output it already received.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -225,6 +239,8 @@ pub struct CacheConfig {
     pub enabled: bool,
     pub scope: CacheScope,
     pub repeat: RepeatMode,
+    /// `path` (default) or `content` (share between identical git worktrees).
+    pub key_mode: KeyMode,
     /// Entries older than this are never served.
     pub ttl_secs: u64,
     /// Outputs larger than this (stdout + stderr) are not stored.
@@ -250,6 +266,7 @@ impl Default for CacheConfig {
             enabled: true,
             scope: CacheScope::Repo,
             repeat: RepeatMode::Pointer,
+            key_mode: KeyMode::Path,
             ttl_secs: 300,
             max_output_bytes: 1_000_000,
             max_dirty_paths: 2_000,

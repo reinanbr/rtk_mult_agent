@@ -30,6 +30,13 @@ enabled = true
 # Who shares entries: "agent" (single-channel), "session" (orchestrator + subagents),
 # "repo" (every session on the same repo state, e.g. several terminals).
 scope = "repo"
+# How keys identify the repo state. "path" (default): absolute cwd and root are part of the
+# key; two worktrees never share. "content": for commands whose output depends only on file
+# contents (git, rg, grep, cat, head, tail, wc, sed -n, ...) with relative arguments, the key
+# is HEAD + a content hash of every modified/untracked file + the relative cwd, so identical
+# git worktrees share results. ls/find/stat/du and absolute paths stay path-keyed.
+# Risk: hashing modified files costs time (capped at 64 MiB); see docs/STRATEGY.md section 7.
+key_mode = "path"
 # Same agent re-runs an unchanged command: "pointer" (one short line, once; running it again
 # returns the full output) or "full".
 repeat = "pointer"

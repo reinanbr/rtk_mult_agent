@@ -195,9 +195,13 @@ impl CacheState {
         if let Some(why) = self.repo(&b.repo, now).busy(now) {
             return Ok(Begin::Reply(CacheReply::Bypass { reason: why.into() }));
         }
-        let epoch = self.repo(&b.repo, now).epoch;
         if let Some(e) = store.cache_get(&b.scope_id, &b.key)? {
-            let fresh = e.epoch == epoch && now - e.created_ms <= b.ttl_ms as i64;
+            // The epoch of the repo that produced the entry: the same repo in path mode;
+            // in content mode another worktree, whose writes must still invalidate it.
+            let producer = self.repo(&e.repo, now);
+            let fresh = e.epoch == producer.epoch
+                && producer.busy(now).is_none()
+                && now - e.created_ms <= b.ttl_ms as i64;
             let producer = e.producer_session == b.session_id && e.producer_agent == b.agent;
             if fresh && (!e.private || producer) {
                 return Ok(Begin::Reply(self.hit(b, &e, now, false)));
@@ -213,6 +217,7 @@ impl CacheState {
             f.waiters.push(tx);
             return Ok(Begin::Wait(rx));
         }
+        let epoch = self.repo(&b.repo, now).epoch;
         self.inflight.insert(
             ik,
             InFlight {
