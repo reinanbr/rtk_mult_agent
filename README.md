@@ -57,8 +57,12 @@ rma init --dry-run          # show what would change in .claude/settings.local.j
 rma init                    # install for this project
 rma doctor                  # check rtk, the daemon and the hook setup
 # ... run Claude Code with subagents ...
-rma gain --by-agent         # per-agent ledger (table), or --format json
+rma gain --by-agent         # per-agent savings: RTK and rma kept separate (or --format json)
+rma budget                  # tool-output spend per agent vs [budgets]
+rma map                     # shared repo map
+rma sessions / rma restore  # session checkpoints, if [checkpoint] is enabled
 rma uninstall               # restore the settings file
+claude mcp add rma -- rma mcp   # optional MCP tools: map, findings board, handoff, recall, cached bulk-read
 ```
 
 `rma init --global` installs in `~/.claude/settings.json` instead. If RTK's own hook is
@@ -74,7 +78,10 @@ The daemon starts on demand and exits after 30 idle minutes. See
 
 - **Numbers are estimates.** Token counts are bytes / 4, the same heuristic RTK uses, with no
   tokenizer. Real `usage` figures need the planned API proxy (phase 2).
-- **We only see tool output.** The ledger counts what Bash calls return to each agent, not
+- **The cache only wraps calls RTK allowed** (your allow rules cover them) or sessions that
+  bypass permissions: Claude Code checks permissions against the rewritten command, and rma
+  never grants `allow` itself.
+- **We only see tool output.** The ledger counts what Bash and Read calls return to each agent, not
   the model's own input and output tokens.
 - **A shared cache saves time across agents, not tokens.** When agent B gets agent A's
   cached output, B still reads it. Token savings come from same-agent repeats, the shared
@@ -90,10 +97,10 @@ The daemon starts on demand and exits after 30 idle minutes. See
 |---|---|---|
 | M0 | Verification of hooks and RTK, architecture | done |
 | M1 | Workspace, daemon + SQLite ledger, passthrough hook, `init`/`uninstall`/`doctor` | done |
-| M2 | Shared command cache, in-flight dedup, invalidation, same-agent repeat pointers | next |
-| M3 | `gain --by-agent` (RTK vs rma savings), per-agent budgets | planned |
-| M4 | Subagent handoff, shared repo map, `rma-mcp` server (map, board, handoff, recall) | planned |
-| M5 | Reproducible benchmark (no tools / RTK / RTK + rma), docs, proxy design | planned |
+| M2 | Shared command cache, in-flight dedup, invalidation, same-agent repeat pointers; session checkpoints | done |
+| M3 | `gain --by-agent` (RTK vs rma savings), per-agent budgets | done |
+| M4 | Subagent handoff, shared repo map, MCP server (map, board, handoff, recall, cached bulk-read), secret handling | done |
+| M5 | Reproducible benchmark (no tools / RTK / RTK + rma), docs, proxy design | next |
 
 ## Licence
 

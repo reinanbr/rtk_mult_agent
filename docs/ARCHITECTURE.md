@@ -41,10 +41,10 @@ hook time.
 | `rma-core` | lib | `AgentId`, `CacheKey`, `LedgerEntry`, `Budget`, config (`config.toml`), allowlist matcher, wire protocol types |
 | `rma-daemon` | lib + bin `rmad` | tokio Unix-socket server, SQLite store, in-flight dedup, invalidation, TTL sweeper |
 | `rma-hook` | lib | hook event handling: parse payload, call `rtk hook claude`, decide wrap/invalidate/ledger, emit JSON |
-| `rma-handoff` | lib | report schema, size check, `SubagentStop` block reason, agent templates |
-| `rma-map` | lib | repo map builder, cached by HEAD + dirty hash, ≤ 9,000-char injected form |
+| `rma-handoff` | lib | report size check, `SubagentStop` / `SubagentHandback` rewrite request, compact report renderer |
+| `rma-map` | lib | deterministic repo map from `git ls-files`, detail degraded to fit `max_chars` |
 | `rma-cli` | bin `rtk_mult_agent` **and** short alias bin `rma` | `init/uninstall/doctor/status/gain/map/budget`, plus the hot-path subcommands `hook claude` and `exec` |
-| `rma-mcp` | bin (M4, planned) | thin stdio MCP server, a client of `rmad`: map, findings board, handoff, recall, budget (see [STRATEGY.md §5](STRATEGY.md)) |
+| `rma-mcp` | lib, served by `rtk_mult_agent mcp` | stdio MCP server written from scratch (JSON-RPC 2.0), a client of `rmad`: map, findings board, handoff, recall, budget, cached `rtk bulk-read` |
 | `rma-proxy` | — | phase 2, design only |
 
 **Change from the brief:** `rma-hook` becomes a library used by the CLI binary instead of a
@@ -155,6 +155,32 @@ input/output tokens from hooks; see C5). Per agent and per session, soft and har
 **Upgrades.** If a hook finds an older-protocol `rmad` still running, it asks it to shut
 down (using that version's `shutdown`) and starts the new one; otherwise every hook would
 fail open until the old daemon's idle timeout.
+
+## 4d. F4 handoff, F5 map, MCP, secrets (M4)
+
+- **F4.** `SubagentStop` can't rewrite the report but `decision: block` makes the subagent
+  continue, and its next final message becomes the report (M0 probe). If the report is over
+  `max_tokens` + `slack_pct`, block **once** with a rewrite request in fixed sections;
+  `stop_hook_active` guarantees the second stop passes. `SubagentHandback` (auto mode) gets a
+  PreToolUse deny once per agent, remembered by the daemon (`Once`); without the daemon it
+  is never denied.
+- **F5.** `git ls-files --cached --others --exclude-standard`, grouped by directory, with
+  type counts and key files. Detail drops in steps (file lists → per-directory counts →
+  shallow counts → line-boundary cut) to fit `max_chars`. Injected at `SubagentStart`
+  (and `SessionStart` with `inject = "all"`), off by default because it costs tokens up front.
+- **MCP** (`rtk_mult_agent mcp`). Claude Code shares one MCP connection between the main
+  agent and subagents, so the server has no caller identity: tools are repo-scoped, and
+  `rma_recall` never returns entries flagged as holding secrets. `rma_bulk_read` puts the
+  shared cache in front of `rtk bulk-read` (key: question, each file's canonical path and
+  stat, the rtk binary's stat; directories are not cached). It lives in MCP, not in the Bash
+  hook, because RTK emits no decision for commands that already start with `rtk`, and rma
+  never grants `allow` itself. Verified with Claude Code (tool search → `mcp__rma__rma_map`).
+- **Secrets.** Cache entries whose output matches a secret pattern are `private`: served
+  only to the producing agent, never handed to waiters, never recalled over MCP. Board
+  posts are redacted before storage.
+- **Wrap policy (fix).** Claude Code checks permission rules against the rewritten
+  command, so the hook wraps only when RTK emitted `allow` or the session bypasses
+  permissions; otherwise RTK's output is forwarded unchanged (no cache for that call).
 
 ## 5. Failure model
 

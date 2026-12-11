@@ -69,12 +69,23 @@ per_session_hard = 0
 apply_to_main = false
 hard_action = "deny"
 
-# (planned, M4) Subagent handoff.
-# [handoff]
-# max_tokens = 800
-# sections = ["Summary", "Files touched", "Decisions", "Open issues", "Next steps"]
+# F4: subagent handoff. A subagent's final report stays in the parent's context. When it
+# is longer than max_tokens (+ slack_pct), SubagentStop sends it back ONCE asking for a
+# rewrite in these sections (the second stop always passes). Costs the subagent one short
+# extra turn; saves the parent the difference for the rest of its session. Also applies to
+# SubagentHandback (auto mode): denied once if too long.
+[handoff]
+enabled = false
+max_tokens = 800
+slack_pct = 50
+sections = ["Summary", "Files touched", "Decisions", "Open issues", "Next steps"]
 
-# (planned, M4) Repo map.
-# [map]
-# inject_on = ["SessionStart", "SubagentStart"]
-# max_inject_chars = 9000
+# F5: shared repo map (from `git ls-files`, ignored files excluded, deterministic).
+# inject = "off"       only on demand: `rtk_mult_agent map`, MCP tool rma_map
+#        = "subagents" into every subagent at start (~max_chars / 4 tokens each)
+#        = "all"       subagents and the main session
+# Injecting costs tokens up front; worth it when subagents would otherwise explore with
+# ls/find/tree. Claude Code caps injected context at 10,000 chars.
+[map]
+inject = "off"
+max_chars = 9000

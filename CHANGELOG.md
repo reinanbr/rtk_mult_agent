@@ -43,5 +43,12 @@ Versions follow [SemVer](https://semver.org/).
   intensity past soft, PreToolUse deny past hard or warn-only), `budget` command.
 - M3: hooks replace an older-protocol `rmad` left running after an upgrade. Protocol v3,
   DB schema v3.
+- M4: F4 handoff compression (SubagentStop block once, SubagentHandback deny once),
+  F5 shared repo map (`map` command, optional injection at SubagentStart/SessionStart),
+  `mcp` stdio server (rma_map, rma_board_post/query, rma_handoff, rma_recall, rma_budget,
+  rma_bulk_read with a shared cache), secret detection (private cache entries, redacted
+  board). DB schema v4.
+- Fix: wrap only when RTK allowed the call or permissions are bypassed (permission rules
+  are checked against the rewritten command).
 - CI: fmt, clippy `-D warnings`, tests on Linux and macOS (integration tests use `rtk-oss`
   when available).

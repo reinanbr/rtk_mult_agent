@@ -159,6 +159,18 @@ Prints the rewrite, exit codes: `0` rewritten + allow rules cover it, `1` no rew
 - Verified end to end with the real binary (`real_rtk_history_correlation` test, using
   `RTK_DB_PATH` to keep the user's history untouched). We only ever open it read-only.
 
+### M4 checks [PROBE]
+- `rtk hook claude` prints nothing for commands that already start with `rtk`
+  (`rtk git status`, `rtk bulk-read …`): no rewrite and no permission decision.
+- With the decision unset, our wrapped command would be checked against the user's rules
+  as `rma exec … -- rtk …`. In `dontAsk` (the probe's mode) and auto mode that is a
+  denial; in default mode, a prompt. Hence the wrap policy in ARCHITECTURE §4d.
+- `rtk_mult_agent mcp` works with Claude Code (`claude -p --strict-mcp-config`, haiku):
+  the tool is discovered through tool search, called, and its text result used.
+- Not yet verified live: `SubagentStart` `additionalContext` reaching the subagent
+  (documented [DOC]); the parent receiving the *rewritten* report after a `SubagentStop`
+  block (the M0 probe shows the subagent's new final message, not the parent's view).
+
 ## 6. How we chain with RTK (the plan)
 
 ```
