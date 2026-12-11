@@ -1,0 +1,173 @@
+# Verified assumptions (M0)
+
+Everything `rtk_mult_agent` builds on, with the source of each claim. Re-check this file
+whenever Claude Code or RTK changes a major/minor version; `scripts/probe-hooks.sh`
+re-runs the empirical part.
+
+## Sources and versions
+
+| Tag | Source |
+|---|---|
+| **[DOC]** | Claude Code hooks reference, `https://code.claude.com/docs/en/hooks.md`, fetched 2026-12-11 |
+| **[PROBE]** | Observed with Claude Code **2.1.345** (`claude -p`, haiku), isolated settings (`--setting-sources project --settings …`), recorded payloads in `tests/fixtures/claude-code-2.1.345/` |
+| **[SRC]** | RTK source, `github.com/rtk-ai/rtk` commit `771733e` (2026-12-10). `Cargo.toml` says `0.49.0` but tags are `dev-1.4.0-rc.*`; the version field is stale |
+| **[BIN]** | Locally installed `rtk 1.3.0` (full edition) |
+
+Anything not tagged is our inference and is labelled **UNVERIFIED**.
+
+---
+
+## 1. Hook events that matter to us
+
+All exist [DOC]. The ones we use:
+
+| Event | Fires | Can block? | Can rewrite? | Can inject context? | Our use |
+|---|---|---|---|---|---|
+| `SessionStart` (matchers `startup/resume/clear/compact/fork`) | session start/resume/compaction | no | no | `additionalContext` | F5 map, reset "seen" state on `compact` |
+| `SubagentStart` | subagent spawned/resumed | no | no | `additionalContext` (into the subagent) | F5 map, register agent |
+| `PreToolUse` | before every tool call | `permissionDecision: deny` / exit 2 | `updatedInput` (replaces **entire** `tool_input`) | `additionalContext` (next to tool result) | F1 wrap, invalidation, F3 hard limit |
+| `PostToolUse` | after a tool call succeeds | `decision: block` only *annotates*; tool already ran | `updatedToolOutput` (must match tool's output shape) | `additionalContext` | F2 ledger, invalidation, F3 soft warning |
+| `PostToolUseFailure` | after a tool call fails | — | — | `additionalContext` | ledger + invalidation for failed writers |
+| `SubagentStop` | subagent finishes | `decision: block` + `reason` → **subagent keeps running** | **no** | `additionalContext` (to the subagent) | F4 enforcement |
+| `PreCompact` / `PostCompact` | context compaction | — | — | — | F1 "seen" reset |
+| `SessionEnd` | session ends | — | — | — | cleanup |
+| `PreSkillShellCommand` | shell cmd injected by a loading skill | block only | **no** (`updatedInput` is treated as deny) | — | not used; those commands bypass us |
+
+Also exist but unused: `Setup`, `UserPromptSubmit`, `UserPromptExpansion`, `PermissionRequest`,
+`PermissionDenied`, `PostToolBatch`, `Notification`, `MessageDisplay`, `TaskCreated`,
+`TaskCompleted`, `Stop`, `StopFailure`, `Interrupt`, `TeammateIdle`, `InstructionsLoaded`,
+`ConfigChange`, `CwdChanged`, `DirectoryAdded`, `FileChanged`, `WorktreeCreate`,
+`WorktreeRemove`, `PreModelSwitch`, `PostModelSwitch`, `Elicitation`, `ElicitationResult` [DOC].
+
+Hook handler types: `command`, `http`, `mcp_tool`, `prompt`, `agent` [DOC]. We use `command`
+(we control fail-open behaviour; an `http` hook straight to the daemon is a possible later
+optimisation).
+
+## 2. Payloads
+
+### Common fields [DOC] [PROBE]
+
+`session_id`, `prompt_id` (absent before first input), `transcript_path`, `cwd`,
+`scratchpad_dir`, `permission_mode` (not on every event), `effort.level`, `hook_event_name`.
+Observed extra fields not in the docs' common table: `model`, `context_window.context_window_size`
+(on PreToolUse/SubagentStop) [PROBE].
+
+### Agent identification — the key question
+
+| Situation | `session_id` | `agent_id` | `agent_type` | Source |
+|---|---|---|---|---|
+| Tool call by the **main/orchestrator** agent | session | **absent** | absent (present only with `--agent`) | [PROBE] |
+| Tool call **inside a subagent** | **same as parent** | `"aed1bdbd8276c42ec"` | `"general-purpose"` | [PROBE] |
+| `SubagentStart` / `SubagentStop` | same as parent | same id as the subagent's tool calls | agent type | [PROBE] |
+| `PostToolUse` on `Agent` | parent | absent | — | `tool_response.agentId` = subagent's id [PROBE] |
+
+**Conclusion:** `AgentId = (session_id, agent_id.unwrap_or("main"))`. Subagents share the
+parent's `session_id`, so per-session budgets naturally include subagents. Agent ids are
+stable across the subagent's whole run (same in SubagentStart, its tool calls, SubagentStop).
+Internal agents (prompt suggestions, `/btw`) also fire `SubagentStop`, with `agent_type` empty
+[DOC]; we ignore empty `agent_type` in F4.
+
+### Event-specific shapes (abridged; full recorded payloads in fixtures)
+
+- `PreToolUse` Bash: `tool_name`, `tool_use_id`, `tool_input = {command, description, timeout?, run_in_background?}` [DOC][PROBE].
+- `PreToolUse` Write/Edit/Read: `tool_input.file_path` is **always absolute** (`~` and relative paths expanded before hooks run) [DOC].
+- `PostToolUse` Bash: `tool_input` is the **input that actually ran** (i.e. after any `updatedInput` rewrite); `tool_response = {stdout, stderr, interrupted, isImage, noOutputExpected}`; `duration_ms` [PROBE].
+- `PostToolUse` Agent, **background** subagent: `tool_response = {isAsync:true, status:"async_launched", agentId, description, prompt, outputFile, resolvedModel, …}` — **no report, no usage** [PROBE]. Foreground: `status:"completed"`, `content` (report), `usage`/`totalTokens` of the **final request only** [DOC].
+- `SubagentStop`: `stop_hook_active`, `agent_id`, `agent_type`, `agent_transcript_path`, `last_assistant_message`, `background_tasks`, `session_crons` [DOC][PROBE].
+- `SessionStart`: `source`, optional `model`, `agent_type`, `session_title` [DOC][PROBE].
+
+In this Claude Code version the `Agent` tool launched the subagent **in the background by
+default** even in `-p` mode [PROBE]; the parent received the report later as a task
+notification, which no hook rewrites.
+
+## 3. What a hook can do
+
+| Capability | Mechanism | Status |
+|---|---|---|
+| Block a tool call | `PreToolUse` → `hookSpecificOutput.permissionDecision:"deny"` + reason (reason shown to Claude), or exit 2 | [DOC] |
+| Rewrite tool input | `PreToolUse` → `updatedInput` (whole object) | [DOC], [PROBE] |
+| Rewrite tool output | `PostToolUse` → `updatedToolOutput` matching the tool's shape | [PROBE] on Bash |
+| Inject context | `additionalContext` on SessionStart, SubagentStart, Pre/PostToolUse, SubagentStop | [DOC] |
+| Force a subagent to redo its report | `SubagentStop` → `{"decision":"block","reason":…}`; the subagent continues; next stop has `stop_hook_active:true` | [PROBE] |
+| **Return a result without running the tool** | — | **Does not exist.** Only deny (Claude sees a *denial*) |
+| **Rewrite a subagent's final report at SubagentStop** | — | **Does not exist** |
+| Rewrite a subagent report seen by the parent | `PostToolUse` on `Agent` (foreground only) or `PreToolUse` on `SubagentHandback` (`tool_input.message`, auto mode, CC ≥ 2.1.271) | [DOC] only; foreground-only path is moot when agents run in background |
+
+Limits and caveats [DOC]:
+
+- `additionalContext`, `systemMessage` and plain stdout are each **capped at 10,000 characters**; over the cap Claude gets a file path + 2,000-char preview and is not asked to read the file.
+- Stdout must contain only the JSON object; anything else voids the JSON.
+- **Permission rules (allow/deny/ask) are evaluated against the rewritten input**, not what Claude sent. A rewrite can therefore change which rule matches.
+- Auto mode: `updatedInput` without `permissionDecision` can be denied with "a hook changed this call's input after auto mode reviewed it". Docs say `command` hooks from settings may change Bash calls without this, "but the denial can still appear". The RTK research agent saw exactly this denial for RTK-rewritten `rg`/`grep` calls in our own session [observed, not reproduced].
+- Hooks don't fire for `@file` mentions, for skill-injected shell commands (only `PreSkillShellCommand`, block-only), and a Bash-matcher's `allow`/`updatedInput` have no effect on `Monitor` commands.
+- `PostToolUse` matching `Edit|Write` does not fire when a Bash command or an external process writes a file.
+
+## 4. Concurrency of hooks — chaining with RTK
+
+- "When an event fires, its matching hooks **run in parallel**." [DOC]
+- When several PreToolUse hooks return different `permissionDecision`s: `deny > defer > ask > allow` [DOC]. All `additionalContext` values are delivered [DOC].
+- **Two hooks returning `updatedInput`: the one that finishes last wins, the other's rewrite is silently dropped.** [PROBE] Hook A (instant) vs B (sleep 1s) → `FROM_B` ran; swapped delays → `FROM_A` ran. Resolution is by timing, not by declaration order. Undocumented.
+
+**Consequence:** we cannot install a second Bash rewriter next to `rtk hook claude`. Our hook
+must be the **only** `updatedInput` producer for Bash and call RTK itself (§6).
+
+## 5. RTK facts
+
+### Licensing [SRC]
+- `src/` (the `rtk` CLI, hook core, filters): Apache-2.0.
+- `engine/`: BUSL-1.1. **The default `rtk` binary (incl. the user's local 1.3.0) statically links it.** The `rtk-oss` edition is built without it (`--no-default-features`) and is Apache-2.0 only.
+- `proxy/`: BUSL-1.1 (separate binary, `proxy/LICENSE`).
+- `plugin/`: `Cargo.toml` says BUSL-1.1 (no LICENSE file in the dir) — **not mentioned in the brief; also excluded.**
+- Running either binary as a subprocess is not linking or vendoring, so it is compatible with our Apache-2.0 licence. We support both editions and test against whichever is installed.
+
+### `rtk hook claude` [SRC][BIN]
+- Reads the hook JSON on stdin. With the engine build, dispatches on `hook_event_name`:
+  - **PreToolUse (Bash)**: rewrites `tool_input.command` (e.g. `git status` → `rtk git status`), emits `updatedInput` (full `tool_input`) + `permissionDecisionReason:"RTK auto-rewrite"`. `permissionDecision` is **`allow` only if the user's own allow rules cover every sub-command**, `ask` for fish wraps, otherwise **unset** (normal permission flow). Deny/defer → no output.
+  - **PreToolUse (Read)**: only acts when a user pipeline has a read rule (e.g. `delegate-reads` → deny large whole-file reads with a message pointing at `rtk bulk-read`). This is why the user's matcher is `Bash|Read`.
+  - **PostToolUse**: engine pipeline filtering via `updatedToolOutput` (fail-open; disabled by `RTK_POSTHOOK=0` / `RTK_DISABLED=1`).
+  - **SessionStart**: only starts `rtk-proxy` when `ANTHROPIC_BASE_URL` is loopback.
+- Reads `session_id`/`tool_use_id` only for its own decision log. **Never reads `agent_id`/`agent_type`.** No subagent, cross-agent cache or dedup logic exists in `src/` (an engine-side `dedup` strategy is per-output, BUSL, irrelevant to us).
+- Skips commands that already start with `rtk`.
+
+### `rtk rewrite <cmd>` — documented, read-only [SRC][BIN]
+Prints the rewrite, exit codes: `0` rewritten + allow rules cover it, `1` no rewrite,
+`2` deny rule matched, `3` rewritten, host decides. Verified: `rtk rewrite "git status"` →
+`rtk git status`, exit 3. Compound commands are rewritten per segment
+(`FOO=1 git status && ls | head` → `FOO=1 rtk git status && rtk ls | head`); heredocs,
+`$(…)` and redirects are **not** rewritten (exit 1).
+
+### Installation [SRC]
+- `rtk init -g` edits `~/.claude/settings.json`, **appends** `{matcher, hooks:[{type:"command",command:"rtk hook claude"}]}` to each needed event, keeps other hooks, is idempotent, and `refresh_hook_matcher` rewrites the matcher of **its own** entries on re-run. `rtk init -g --uninstall` removes them. `--dry-run` exists.
+- Default matcher `Bash`; `Bash|Read` when a pipeline has read rules.
+- No integrity check complains about foreign hooks. `hook_check` warns (once per day) if RTK's hook is missing/outdated — **UNVERIFIED** whether a moved/narrowed RTK entry triggers that warning (test in M1).
+
+### Tracking [SRC]
+- `~/.local/share/rtk/history.db` (override `RTK_DB_PATH`). Table `commands(timestamp, original_cmd, rtk_cmd, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, project_path)` — **no session or agent column**. `hook_decisions` has `session_id` but no output sizes.
+- Tokens ≈ chars/4. `rtk gain --format json|csv|text` exists.
+- `rtk bypass <cmd>` runs unfiltered; `RTK_DISABLED=1` disables; tee recovery files in `~/.local/share/rtk/tee/` (written on failure ≥ 500 bytes by default).
+
+## 6. How we chain with RTK (the plan)
+
+```
+Claude Code PreToolUse(Bash) ──▶ rma hook (only Bash rewriter)
+                                   ├─ pipes the same stdin to `rtk hook claude` (subprocess)
+                                   │     → RTK's updatedInput / permissionDecision / reason
+                                   ├─ if the (RTK-rewritten) command is cacheable:
+                                   │     updatedInput.command = `rma exec … -- <rtk command>`
+                                   └─ emits ONE JSON object, preserving RTK's permissionDecision
+```
+
+- `rtk_mult_agent init` **replaces** the Bash part of RTK's PreToolUse entry with ours and leaves RTK's other entries untouched (`Read` matcher, `PostToolUse`, `SessionStart`). E.g. the user's current `Bash|Read → rtk hook claude` becomes `Read → rtk hook claude` + `Bash → rma hook claude`. Uninstall restores the original entry byte-for-byte (we store a backup).
+- If our daemon or binary misbehaves, `rma hook` falls back to emitting RTK's output unchanged (fail-open to "RTK only").
+- `rtk hook claude` is used rather than `rtk rewrite` because it carries RTK's full behaviour (pipelines, swaps, fish handling, permission logic). `rtk rewrite` is the fallback for `rtk-oss`/older versions if needed.
+- Risk: re-running `rtk init -g` re-adds a `Bash` entry → two rewriters race again. `rtk_mult_agent doctor` detects this; `init` is idempotent and repairs it.
+
+## 7. Open items to verify during M1–M4
+
+1. Does `rtk hook check` warn when RTK's entry is narrowed to `Read`? (M1)
+2. Does Claude see the rewritten command anywhere (transcript / tool_use block)? Affects how short the wrapper must be. (M1)
+3. Which `cwd` does the payload carry after a `cd` inside the persistent Bash shell? We avoid depending on it by computing the cache key inside `rma exec` from `$PWD`. (M2)
+4. `PostToolUse` timing for `run_in_background: true` Bash calls (fires at launch?). Affects write-window tracking. (M2)
+5. Do subagent transcripts (`agent_transcript_path`) carry per-message `usage`? Would give real token counts before the proxy. Transcript format is not a documented API. (M3)
+6. `PostCompact` / `SessionStart(compact)` inside a subagent: does it carry `agent_id`? (M2, for the "seen" reset)
+7. `SubagentHandback` path under auto mode (documented, not probed). (M4)

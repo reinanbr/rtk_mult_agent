@@ -1,0 +1,34 @@
+{
+  "session_id": "f586cf63-f595-4984-a757-6d9ea7891504",
+  "transcript_path": "/home/user/.claude/projects/-tmp-probe-repo/f586cf63-f595-4984-a757-6d9ea7891504.jsonl",
+  "cwd": "/tmp/probe/repo",
+  "prompt_id": "f4cc94ae-03cd-4256-a963-aea2ae67510d",
+  "permission_mode": "dontAsk",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Agent",
+  "tool_input": {
+    "description": "List directory files",
+    "prompt": "Run the bash command ls and reply with the file names you saw.",
+    "subagent_type": "general-purpose"
+  },
+  "tool_response": {
+    "isAsync": true,
+    "status": "async_launched",
+    "agentId": "aed1bdbd8276c42ec",
+    "description": "List directory files",
+    "resolvedModel": "claude-haiku-5-5",
+    "prompt": "Run the bash command ls and reply with the file names you saw.",
+    "outputFile": "/tmp/claude-1000/-tmp-probe-repo/f586cf63-f595-4984-a757-6d9ea7891504/tasks/aed1bdbd8276c42ec.output",
+    "canReadOutputFile": true,
+    "canContinueAgent": true
+  },
+  "tool_use_id": "toolu_01UxBncN49RXYFUyUsvgi9cM",
+  "duration_ms": 4
+}

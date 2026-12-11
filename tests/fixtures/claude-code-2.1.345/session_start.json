@@ -1,0 +1,7 @@
+{
+  "session_id": "f586cf63-f595-4984-a757-6d9ea7891504",
+  "transcript_path": "/home/user/.claude/projects/-tmp-probe-repo/f586cf63-f595-4984-a757-6d9ea7891504.jsonl",
+  "cwd": "/tmp/probe/repo",
+  "hook_event_name": "SessionStart",
+  "source": "startup"
+}

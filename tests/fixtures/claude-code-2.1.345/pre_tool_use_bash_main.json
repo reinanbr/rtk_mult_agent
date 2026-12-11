@@ -1,0 +1,21 @@
+{
+  "session_id": "f586cf63-f595-4984-a757-6d9ea7891504",
+  "transcript_path": "/home/user/.claude/projects/-tmp-probe-repo/f586cf63-f595-4984-a757-6d9ea7891504.jsonl",
+  "cwd": "/tmp/probe/repo",
+  "prompt_id": "f4cc94ae-03cd-4256-a963-aea2ae67510d",
+  "permission_mode": "dontAsk",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "echo probe-replace",
+    "description": "Echo probe-replace"
+  },
+  "tool_use_id": "toolu_012WsaGDq8t692dCxXr1ZyAF"
+}
