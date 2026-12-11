@@ -217,6 +217,66 @@ fail open until the old daemon's idle timeout.
 - **Handoff (F4) does not apply to independent sessions**: they have no parent to
   report to.
 
+## 4f. Sessions on different repos (M7)
+
+The repo-state cache gives about nothing across different repos: its key contains the
+repo. M7 adds only what doesn't depend on the repo.
+
+- **Per-repo ledger (schema v6).** Each ledger row stores the canonical root of the call's
+  cwd (`repo`); old rows are filled by the migration. A cwd that no longer exists gets no
+  repo (walking up could reach an unrelated outer repo). `gain --by-repo` sums per repo;
+  with `--by-agent` it breaks down by repo, session and agent. The global daily budget
+  (M6) already spans repos.
+- **Dependency-store reads (`[deps]`, on by default).** If every path argument of a read
+  (`rg grep cat head tail wc sed -n read diff cmp jq nl cut sort uniq`, and `rtk read` /
+  `rtk rg`) resolves inside a dependency store, the key is `rma-key-dep-v1`: argv,
+  environment, tool stats and the BLAKE3 of what is read. No repo state and no cwd, so
+  sessions in different repos share it. Stores: `$CARGO_HOME/registry/src`,
+  `$CARGO_HOME/git/checkouts`, `$GOMODCACHE` (or `$GOPATH/pkg/mod`, `~/go/pkg/mod`), the
+  pnpm store, plus `[deps] stores`. Directories are walked in full (≤ 20,000 entries,
+  64 MiB) and only inside global stores that are not inside a git repo (rg would apply that
+  repo's ignore rules); ancestors' `.gitignore`/`.ignore`/`.rgignore` and
+  `RIPGREP_CONFIG_PATH` are in the key. Single files under `vendor`, `node_modules`,
+  `third_party` inside a repo are content-keyed too; recursive searches there stay
+  repo-keyed (the repo's ignores apply). A command mixing store and repo paths, or `ls`
+  (metadata), falls back to the repo key. Entries use the pseudo repo `rma:deps`: repo
+  writers don't invalidate them; the content check at every lookup and after every run
+  does.
+- **Repo-independent commands.** `<tool> --version` / `-V` / `--help` (fixed tool list;
+  `-h` excluded because `du -h` etc.) are cached under pseudo repo `rma:external` (key
+  `rma-key-ext-v1`): argv, binary, environment prefixes that select a toolchain, cluster,
+  daemon, account or registry (`KUBE*`, `DOCKER_*`, `GH_*`, `CARGO_*`, `NODE_*`, …; values
+  hashed, never stored as text), the tools' config files (`~/.kube/config`, `KUBECONFIG`,
+  docker config, gh hosts, `.npmrc`) and toolchain files in the cwd's ancestors
+  (`rust-toolchain*`, `.tool-versions`, `.nvmrc`, `.python-version`, `package.json`,
+  `go.mod`, …). Opt-in `[cache] external` prefixes allow external queries in their
+  read-only forms only (`docker ps/images/inspect`, `kubectl get/describe` without
+  `--watch`, `gh pr|issue|run|release|repo list/view` without `--web`, `gh api` without
+  `-X/-f/-F/--input`, `npm view`), for `external_ttl_secs` (30 s); `gh` keys include the
+  repo's git config (its remotes pick the GitHub repo). Every hit states its age.
+  RTK 1.3.0 rewrites `docker`, `kubectl`, `gh` but **not** `--version`, `--help`,
+  `go version` or `npm view`: those get no decision from RTK, so the hook cannot wrap them
+  unless the session bypasses permissions (`no-rewrite` in the ledger).
+- **Cross-repo API map.** `rma_map::related::detect` finds the local repos a repo depends
+  on: Cargo `path` deps (every Cargo.toml in the repo, all dependency tables), Cargo `git`
+  deps (Cargo.lock `source = "git+…#commit"` → `$CARGO_HOME/git/checkouts/<repo>-*/<7
+  chars>/`, then the package's directory), `go.mod` `replace` with a local path,
+  package.json `file:`/`link:`, `workspace:` dependencies resolved through the workspace
+  globs (pnpm-workspace.yaml `packages`, package.json `workspaces`; plain paths and
+  `dir/*` / `dir/**` as one level), and `[map] related`. Directories inside the repo
+  (workspace members in it) are not related repos. `rma_map::api` lists public
+  items with their first line and `file:line`: Rust `pub` (not `pub(crate)`), exported
+  `macro_rules!`, Go capitalized declarations, JS/TS `export`, Python top-level public
+  `def`/`class`; test and example files skipped; files over 512 KiB skipped. It is
+  line-based, not a parser: multi-line signatures show their first line, `pub` items in
+  private modules are listed, macro-generated items are missed. The map is cached in
+  `<data>/maps`, keyed by the dependency's git status (scoped to its directory) plus the
+  contents of its changed files, or by the contents of all its sources outside git. MCP
+  `rma_deps_map` (no name: the list; `name`: one API map), `rma map --deps`,
+  `rma map --api NAME|DIR`; the injected session map lists the related repos.
+- **Hit headers** say "another session's identical run" when the producer was another
+  session (its agent names mean nothing to the reader).
+
 ## 5. Failure model
 
 Fail-open everywhere: daemon down, socket timeout (50 ms), SQLite error, rtk missing →

@@ -58,11 +58,13 @@ rma init                    # install for this project
 rma doctor                  # check rtk, the daemon and the hook setup
 # ... run Claude Code with subagents ...
 rma gain --by-agent         # per-agent savings: RTK and rma kept separate (or --format json)
+rma gain --by-repo          # per repository (with --by-agent: repo, session, agent)
+rma map --deps              # local repos this one depends on; --api NAME for their public API
 rma budget                  # tool-output spend per agent vs [budgets]
 rma map                     # shared repo map
 rma sessions / rma restore  # session checkpoints, if [checkpoint] is enabled
 rma uninstall               # restore the settings file
-claude mcp add rma -- rma mcp   # optional MCP tools: map, findings board, handoff, recall, cached bulk-read
+claude mcp add rma -- rma mcp   # optional MCP tools: map, dependency API maps, findings board, handoff, recall, cached bulk-read
 ```
 
 `rma init --global` installs in `~/.claude/settings.json` instead. If RTK's own hook is
@@ -94,9 +96,18 @@ The daemon starts on demand and exits after 30 idle minutes. See
   `rma init --global` (opt-in, see Install).
 - **Handoff compression does not apply to independent sessions**: they don't report to a
   parent. Only Claude Code is supported; Codex and Cursor are not.
+- **Different repos share little.** Command results are keyed by repo state; across
+  repos only dependency-store reads, `--version`/`--help` and opt-in external queries
+  (`docker ps`, `gh pr list`, …) are shared. RTK doesn't rewrite `--version`, `--help`
+  or `npm view`, so those run uncached under normal permissions. After a `cd` out of the
+  project (e.g. into `~/.cargo/registry`), RTK finds no allow rules and those calls run
+  uncached too (measured: 3% hit rate, see Benchmark M7).
+- **API maps are line-based**, not parsed: first line of each public declaration; `pub`
+  items in private modules are listed, macro-generated ones missed.
 - **Gaps against the original brief:** the repo map lists files per directory and key
-  files, without sizes or exported symbols (symbols come with the M7 API map); test
-  runners, linters and `tsc --noEmit` are never cached (they write build artifacts).
+  files, without sizes or exported symbols (symbols exist only in the API maps of
+  dependency repos); test runners, linters and `tsc --noEmit` are never cached (they
+  write build artifacts).
 - Hooks don't see `@file` mentions or commands injected by skills.
 - A project-level install next to a global RTK hook races (see above). Use `--global` for
   deterministic behaviour.
@@ -169,6 +180,38 @@ Cache hit rate (segments served / segments looked up), reported per scenario:
 - Parallel subagents start the same commands at the same moment: those become in-flight
   waits (2) rather than hits.
 
+## Benchmark (M7): sessions on different repos
+
+`WORKLOADS=repos scripts/bench.sh` (haiku, 3 runs per config, $0.13 in total): three
+sessions started together, each in its own small Rust repo (different code, all using the
+`anyhow` crate from the local Cargo registry), one rma daemon. Each session explains its
+own `main.rs` and how anyhow's `Context` and `Error::chain` work. Full table:
+[bench/results/2026-12-11-haiku-m7/summary.md](bench/results/2026-12-11-haiku-m7/summary.md).
+This is a separate scenario; its numbers are never pooled with the same-repo ones.
+
+| config | cost USD (3 sessions) | input tokens | turns | answer keywords |
+|---|---|---|---|---|
+| none | 0.0135 (0.0123–0.0144) | 274,776 | 15.7 | 100% |
+| rtk | 0.0144 (0.0132–0.0151) | 323,497 | 17.0 | 100% |
+| rma | 0.0138 (0.0127–0.0153) | 307,288 | 17.3 | 100% |
+
+- **Hit rate: 3% of cache lookups overall (0.3 served of 9 per run); 1 hit in 9 runs'
+  worth of dependency reads.** Cost differences are within noise. No saving is shown.
+- Why so low, from the ledger (30 Bash calls on the anyhow sources across the 3 rma runs):
+  - 18 were **not wrapped** (`not-allowed`). The sessions `cd` into the registry, and
+    Claude Code's shell keeps that cwd. RTK 1.3.0 reads the allow rules from its
+    process's cwd, where there is no project settings file, so it returns no decision.
+    rma only wraps what RTK allows, and won't run RTK from the project dir to get an
+    `allow`: that would skip Claude Code's prompt for reads outside the project.
+  - 3 were plain `sed -n` (RTK doesn't rewrite it: `no-rewrite`).
+  - 9 were wrapped: 8 misses, 1 hit. Each session phrases its own `rg` patterns and
+    `sed` ranges, so identical commands across sessions are rare, even on the same files.
+- What works, by test rather than by this benchmark: identical dependency reads from
+  different repos share one entry (integration test
+  `dependency_reads_are_shared_between_sessions_in_different_repos`, and a dry run through
+  the real hook). The cross-repo API map wasn't exercised: these repos depend on a
+  registry crate, not on another local repo.
+
 ## Roadmap
 
 | Milestone | Content | State |
@@ -180,7 +223,7 @@ Cache hit rate (segments served / segments looked up), reported per scenario:
 | M4 | Subagent handoff, shared repo map, MCP server (map, board, handoff, recall, cached bulk-read), secret handling | done |
 | M5 | Reproducible benchmark (no tools / RTK / RTK + rma), docs, proxy design | done |
 | M6 | Independent sessions on the same repo: global/daily budgets, cross-session invalidation test, shared map cache, opt-in content-keyed worktree cache, chained-command caching, N-session benchmark | done |
-| M7 | Sessions on different repos: dependency-store content cache, cross-repo map, repo-independent allowlisted cache, `gain --by-repo`, N-repo benchmark | next |
+| M7 | Sessions on different repos: dependency-store content cache, cross-repo map, repo-independent allowlisted cache, `gain --by-repo`, N-repo benchmark | done |
 
 ## Licence
 

@@ -112,7 +112,7 @@ sections = ["Summary", "Files touched", "Decisions", "Open issues", "Next steps"
 inject = "off"
 max_chars = 9000
 # M7: other local repos this one depends on that detection misses (detected: Cargo path
-# and git deps, go.mod local replace, package.json file:/link:). Absolute, ~/ or relative
+# and git deps, go.mod local replace, package.json file:/link:/workspace:). Absolute, ~/ or relative
 # to the repo root. Their API maps: MCP rma_deps_map, `rma map --deps` / `--api NAME`.
 related = []
 

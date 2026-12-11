@@ -6,6 +6,17 @@ Versions follow [SemVer](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- M7: `gain --by-repo` (ledger schema v6 stores the repo of each call).
+- M7: reads inside dependency stores (Cargo registry/git checkouts, Go module cache, pnpm
+  store, configured; single vendored files) are keyed by the content read, shared across
+  repos (`[deps]`).
+- M7: repo-independent cache for `--version`/`--help` and opt-in external queries
+  (`docker ps`, `kubectl get`, `gh pr list`, `npm view`, …; `[cache] external`, 30 s TTL).
+- M7: cross-repo API maps of the local repos a repo depends on (Cargo path/git deps,
+  go.mod replace, package.json file:/link:/workspace:, `[map] related`): MCP `rma_deps_map`,
+  `rma map --deps` / `--api`; the injected map lists related repos.
+- M7: benchmark workload `repos` (N sessions in N different repos sharing a dependency),
+  reported separately.
 - M6: read-only chained commands are cached segment by segment (`a && b | head`), with
   `--piped` producers (header on stderr, no pointer) and streaming capture that keeps
   SIGPIPE semantics; strict `sed -n '<range>p'` is cacheable.
@@ -17,6 +28,8 @@ Versions follow [SemVer](https://semver.org/).
 - M6: ledger schema v5 (`cache_segments`, `served_segments`); `gain` JSON exposes them.
 
 ### Fixed
+- M7: a cache hit produced by another session no longer names that session's agent ("the
+  main agent's identical run"); it says "another session's identical run".
 - M6: the same-agent "unchanged" pointer could be wrong after an entry was re-stored under
   the same key with different output (a write the key can't see); it now compares a hash
   of the output itself.

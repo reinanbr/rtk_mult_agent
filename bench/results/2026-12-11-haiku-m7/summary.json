@@ -1,0 +1,164 @@
+{
+  "repos/none": {
+    "runs": 3,
+    "errors": 0,
+    "cost_usd": {
+      "mean": 0.013539753333333335,
+      "min": 0.01227784,
+      "max": 0.014368060000000002
+    },
+    "duration_s": {
+      "mean": 14.337333333333333,
+      "min": 13.264,
+      "max": 15.864
+    },
+    "input_tokens": {
+      "mean": 274776.3333333333,
+      "min": 243839,
+      "max": 321888
+    },
+    "keywords_found": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "output_tokens": {
+      "mean": 6378.666666666667,
+      "min": 6055,
+      "max": 6764
+    },
+    "turns": {
+      "mean": 15.666666666666666,
+      "min": 15,
+      "max": 17
+    }
+  },
+  "repos/rma": {
+    "runs": 3,
+    "errors": 0,
+    "bash_calls": {
+      "mean": 13.333333333333334,
+      "min": 12,
+      "max": 16
+    },
+    "cache_segments": {
+      "mean": 9,
+      "min": 6,
+      "max": 12
+    },
+    "chained_calls": {
+      "mean": 11.333333333333334,
+      "min": 11,
+      "max": 12
+    },
+    "cost_usd": {
+      "mean": 0.013797536666666667,
+      "min": 0.01269834,
+      "max": 0.015260319999999999
+    },
+    "dep_calls": {
+      "mean": 3,
+      "min": 3,
+      "max": 3
+    },
+    "dep_hit_rate": {
+      "mean": 0.041666666666666664,
+      "min": 0.0,
+      "max": 0.125
+    },
+    "dep_lookups": {
+      "mean": 5.333333333333333,
+      "min": 3,
+      "max": 8
+    },
+    "dep_served": {
+      "mean": 0.3333333333333333,
+      "min": 0,
+      "max": 1
+    },
+    "duration_s": {
+      "mean": 16.082666666666668,
+      "min": 13.545,
+      "max": 19.168
+    },
+    "hit_rate": {
+      "mean": 0.027777777777777776,
+      "min": 0.0,
+      "max": 0.08333333333333333
+    },
+    "input_tokens": {
+      "mean": 307287.6666666667,
+      "min": 267999,
+      "max": 362445
+    },
+    "keywords_found": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "output_tokens": {
+      "mean": 6621,
+      "min": 5923,
+      "max": 7724
+    },
+    "rma_cache_served": {
+      "mean": 0.3333333333333333,
+      "min": 0,
+      "max": 1
+    },
+    "rma_pointer_tokens": {
+      "mean": 0,
+      "min": 0,
+      "max": 0
+    },
+    "rtk_saved_tokens": {
+      "mean": 69.66666666666667,
+      "min": 0,
+      "max": 203
+    },
+    "served_segments": {
+      "mean": 0.3333333333333333,
+      "min": 0,
+      "max": 1
+    },
+    "turns": {
+      "mean": 17.333333333333332,
+      "min": 16,
+      "max": 20
+    }
+  },
+  "repos/rtk": {
+    "runs": 3,
+    "errors": 0,
+    "cost_usd": {
+      "mean": 0.014391593333333334,
+      "min": 0.013165610000000001,
+      "max": 0.01505882
+    },
+    "duration_s": {
+      "mean": 18.584,
+      "min": 15.334,
+      "max": 21.316
+    },
+    "input_tokens": {
+      "mean": 323497,
+      "min": 267209,
+      "max": 363013
+    },
+    "keywords_found": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "output_tokens": {
+      "mean": 7302.666666666667,
+      "min": 6762,
+      "max": 7733
+    },
+    "turns": {
+      "mean": 17,
+      "min": 14,
+      "max": 19
+    }
+  }
+}

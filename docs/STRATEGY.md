@@ -144,11 +144,11 @@ What carries over from subagents, and what doesn't:
 
 | Mechanism | Subagents of one session | Independent sessions, same repo | Different repos |
 |---|---|---|---|
-| Command cache (scope `repo`) | yes | yes, same key = same repo state | ~none: the key includes the repo |
+| Command cache (scope `repo`) | yes | yes, same key = same repo state | ~none: the key includes the repo; dependency-store reads and repo-independent commands are keyed without it (M7) |
 | Invalidation | global per repo | global per repo (epochs are not per session) | n/a |
 | Same-agent pointer | yes | per agent of each session | per agent |
 | Handoff compression (F4) | yes | **does not apply**: independent sessions don't report to a parent | does not apply |
-| Repo map (F5) | yes | shared when the repo state is the same (M6) | cross-repo map of dependencies (M7) |
+| Repo map (F5) | yes | shared when the repo state is the same (M6) | API map of dependency repos, shared (M7) |
 | Ledger / budgets | per agent and session | + global (daily) budget (M6) | + per-repo breakdown (M7) |
 
 **M6, same repo (done; see ARCHITECTURE §4e).** Global daily budget across sessions; a test that a write in one session
@@ -168,16 +168,22 @@ Key modes and their risks (as built, `[cache] key_mode`):
   ignore them, and explicit ignored paths are refused as in path mode. Hashing modified
   files costs time (capped at 64 MiB per key, else no caching).
 
-**M7, different repos.** The repo-state cache gives about nothing here, and the docs and
-benchmark say so. Only what saves or controls tokens:
-- A content-addressed cache for reads and greps inside dependency stores
-  (`~/.cargo/registry`, Go module cache, npm/pnpm stores, `vendor/`): the key is the
-  content hash of the files read, so two repos reading the same crate version share.
-- A cross-repo map: when repo B depends on repo A (Cargo path/git deps, go.mod `replace`,
-  package.json `file:`/`workspace:`, or configured), sessions in B can get A's map.
-- A repo-independent command cache (`--version`, `--help`, `docker ps`, `kubectl get`, `gh`
-  queries, `npm view`) behind an explicit allowlist with a short TTL, and a header that
-  states its age. Volatile entries (`docker ps`, `kubectl`) are opt-in.
-- `gain --by-repo`, and global budgets across repos.
-- A benchmark scenario with N sessions on N repos, its (likely low) hit rate reported
-  separately and never mixed with same-repo numbers.
+**M7, different repos (done; see ARCHITECTURE §4f).** The repo-state cache gives about
+nothing here, and the docs and benchmark say so. Built:
+- Content-addressed cache for reads and greps inside dependency stores (Cargo registry
+  sources and git checkouts, Go module cache, pnpm store, configured stores; single files
+  under `vendor/`, `node_modules/`, `third_party/`). Two repos reading the same crate
+  version share. npm's own cache (`~/.npm/_cacache`) holds tarballs, not sources, so it is
+  not a store; packages under each repo's `node_modules` are covered as vendored files.
+- Cross-repo API map: when repo B depends on repo A (Cargo path/git deps, go.mod
+  `replace`, package.json `file:`/`link:`/`workspace:` when the workspace member lies
+  outside B, or `[map] related`), sessions in B get A's API map (public items) through
+  MCP `rma_deps_map`, shared by every session.
+- Repo-independent cache: `--version`/`--help` on by default; `docker`/`kubectl`/`gh`/
+  `npm view` queries opt-in with a 30 s TTL and an age header. RTK does not rewrite
+  `--version`, `--help` or `npm view`, so under normal permissions those stay uncached.
+- `gain --by-repo`; the global daily budget spans repos.
+- Benchmark `repos`: N sessions on N repos, hit rate on its own row and a separate table
+  for dependency reads, never pooled with same-repo numbers. Measured (haiku, 3 runs):
+  3% hit rate; most dependency reads ran after a `cd` out of the project, where RTK finds
+  no allow rules, and the rest were phrased differently by each session.

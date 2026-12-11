@@ -197,6 +197,31 @@ Prints the rewrite, exit codes: `0` rewritten + allow rules cover it, `1` no rew
   `sed -n`), so such calls can't be wrapped (`no-rewrite` in the ledger); chains with a
   command outside the user's allow rules get no `allow` from RTK (`not-allowed`).
 
+### M7 checks (different repos)
+- `rtk rewrite` (1.3.0) [BIN]: `docker ps` → `rtk docker ps`, `kubectl get pods` →
+  `rtk kubectl get pods`, `gh pr list` / `gh api …` → `rtk gh …`, `cat F` → `rtk read F`,
+  `rg …` → `rtk rg …`; **no rewrite** for `cargo --version`, `node --help`, `go version`,
+  `npm view react version`. Without a rewrite RTK's hook emits no decision, so rma can't
+  wrap those calls unless the session bypasses permissions.
+- Cargo git checkouts live in `$CARGO_HOME/git/checkouts/<repo>-<hash>/<7-char commit>/`
+  and are git working trees (`.git`, `.cargo-ok`) [PROBE, this machine]; Cargo.lock
+  records git sources as `git+<url>[?query]#<full commit>` [PROBE].
+- Dependency-store layout on this machine [PROBE]: crate sources in
+  `~/.cargo/registry/src/index.crates.io-<hash>/<name>-<version>/`, Go modules in
+  `~/go/pkg/mod`, pnpm store in `~/.local/share/pnpm/store`.
+- End to end through the real hook (rtk 1.3.0 + `rma hook claude`, two sessions in two
+  different repos): `cat <anyhow>/src/chain.rs` is rewritten to `rma exec … -- rtk read
+  …` in both, and the second is served from the first [PROBE].
+
+- RTK 1.3.0 reads the allow rules from **its process's cwd**, not the payload's `cwd`
+  [PROBE]: with a project whose `.claude/settings.json` allows `cat`/`sed`, the same
+  payload (cwd = a registry crate) gets `allow` when `rtk hook claude` runs in the
+  project and **no decision** when it runs in the crate dir. Hooks run in the Bash
+  shell's cwd, which persists after `cd`. Benchmark M7: 18 of 30 dependency reads were
+  unwrappable (`not-allowed`) for this reason. rma keeps RTK's cwd: running it from the
+  project dir would produce `allow` for reads outside the project and skip Claude Code's
+  prompt.
+
 ## 6. How we chain with RTK (the plan)
 
 ```
