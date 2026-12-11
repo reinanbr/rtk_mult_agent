@@ -37,6 +37,18 @@ scope = "repo"
 # git worktrees share results. ls/find/stat/du and absolute paths stay path-keyed.
 # Risk: hashing modified files costs time (capped at 64 MiB); see docs/STRATEGY.md section 7.
 key_mode = "path"
+# M7: `<tool> --version` / `--help` (fixed tool list: cargo, node, go, gh, rg, ...) cached
+# independently of the repo, keyed by the binary, environment and toolchain files
+# (rust-toolchain, .nvmrc, .tool-versions, package.json, ...). Note: RTK does not rewrite
+# these, so outside bypassPermissions they run uncached (rma only wraps what RTK allows).
+versions = true
+# M7, opt-in: repo-independent read-only queries cached for external_ttl_secs, as command
+# prefixes. Only query forms are accepted (docker ps/images/inspect, kubectl get/describe,
+# gh pr|issue|run|release|repo list/view, gh api without -X/-f/--input, npm view).
+# Their output changes on its own; every hit states its age. Example:
+# external = ["docker ps", "kubectl get", "gh pr list", "gh issue view"]
+external = []
+external_ttl_secs = 30
 # Same agent re-runs an unchanged command: "pointer" (one short line, once; running it again
 # returns the full output) or "full".
 repeat = "pointer"

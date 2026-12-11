@@ -379,6 +379,9 @@ pub fn read_only_argv(argv: &[String]) -> bool {
     let Some(cmd) = argv.first() else {
         return false;
     };
+    if version_form(argv) || external_read_only(argv) {
+        return true;
+    }
     let args = &argv[1..];
     match basename(cmd) {
         "git" => git_read_only(args),
@@ -442,6 +445,76 @@ fn git_read_only(args: &[String]) -> bool {
     }
 }
 
+/// Tools whose `--version` / `--help` output depends only on the binary, environment and
+/// toolchain files. (`-h` is left out: `du -h`, `ls -h`, `sort -h` mean something else.)
+const VERSION_TOOLS: &[&str] = &[
+    "cargo", "rustc", "rustup", "rtk", "node", "npm", "pnpm", "yarn", "deno", "bun", "tsc", "go",
+    "python", "python3", "pip", "pip3", "uv", "java", "javac", "mvn", "gradle", "make", "cmake",
+    "gcc", "clang", "docker", "kubectl", "gh", "rg", "git", "jq",
+];
+
+/// `<tool> --version`, `<tool> -V`, `<tool> [<sub>] --help`, `go|docker|kubectl version`.
+pub fn version_form(argv: &[String]) -> bool {
+    let tool = |p: &String| VERSION_TOOLS.contains(&basename(p));
+    match argv {
+        [p, f] if tool(p) => {
+            f == "--version"
+                || f == "-V"
+                || f == "--help"
+                || (f == "version" && matches!(basename(p), "go" | "docker"))
+        }
+        [p, v, c] if basename(p) == "kubectl" && v == "version" => c == "--client",
+        [p, sub, f] if tool(p) => f == "--help" && !sub.starts_with('-'),
+        _ => false,
+    }
+}
+
+/// Read-only queries of external state (containers, clusters, GitHub, registries).
+pub fn external_read_only(argv: &[String]) -> bool {
+    let Some(cmd) = argv.first() else {
+        return false;
+    };
+    let a: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+    match (basename(cmd), a.as_slice()) {
+        ("docker", ["ps" | "images" | "inspect", ..]) => true,
+        ("docker", ["image" | "container", "ls" | "inspect", ..]) => true,
+        ("kubectl", ["get" | "describe" | "api-resources", ..]) => !a
+            .iter()
+            .any(|x| matches!(*x, "-w" | "--watch" | "--watch-only") || x.starts_with("--watch=")),
+        ("gh", ["pr", "list" | "view" | "diff" | "checks" | "status", ..])
+        | ("gh", ["issue", "list" | "view" | "status", ..])
+        | ("gh", ["run" | "release", "list" | "view", ..])
+        | ("gh", ["repo", "view" | "list", ..]) => !a.iter().any(|x| *x == "--web" || *x == "-w"),
+        ("gh", ["api", ..]) => !a.iter().any(|x| {
+            matches!(
+                *x,
+                "-X" | "--method" | "-f" | "-F" | "--field" | "--raw-field" | "--input"
+            ) || x.starts_with("--method=")
+                || x.starts_with("-X")
+                || x.starts_with("--field=")
+                || x.starts_with("--raw-field=")
+        }),
+        ("npm", ["view" | "info" | "show", ..]) => true,
+        _ => false,
+    }
+}
+
+/// [`cacheable`] plus the repo-independent classes (M7) allowed by the config.
+pub fn classify(argv: &[String], cache: &crate::config::CacheConfig) -> Option<InputClass> {
+    if version_form(argv) {
+        return cache.versions.then_some(InputClass::Version);
+    }
+    if external_read_only(argv) {
+        let joined = argv.join(" ");
+        let allowed = cache.external.iter().any(|a| {
+            let a = a.trim();
+            !a.is_empty() && (joined == a || joined.starts_with(&format!("{a} ")))
+        });
+        return allowed.then_some(InputClass::External);
+    }
+    cacheable(argv, &cache.allow)
+}
+
 /// Where `rma exec` can be inserted in a line: before a segment that is cacheable on its
 /// own. `piped` = its stdout feeds a `|` (the hit header must then go to stderr, and a
 /// pointer would corrupt the consumer's input).
@@ -456,7 +529,10 @@ pub struct WrapPoint {
 /// (each wrapped segment behaves like the command it replaces). Only for lines that are
 /// read-only as a whole, so no write window is needed. A segment reading a pipe
 /// (`… | head`) is never wrapped: its output depends on its input. `Err` = why not.
-pub fn wrap_points(p: &Parsed, allow: &[String]) -> Result<Vec<WrapPoint>, &'static str> {
+pub fn wrap_points(
+    p: &Parsed,
+    cache: &crate::config::CacheConfig,
+) -> Result<Vec<WrapPoint>, &'static str> {
     if p.unsupported.is_some() {
         return Err("unsupported-syntax");
     }
@@ -474,7 +550,7 @@ pub fn wrap_points(p: &Parsed, allow: &[String]) -> Result<Vec<WrapPoint>, &'sta
         if !fed
             && seg.env.is_empty()
             && redirects_ok
-            && cacheable(logical_argv(seg), allow).is_some()
+            && classify(logical_argv(seg), cache).is_some()
         {
             points.push(WrapPoint {
                 segment: i,
@@ -500,6 +576,11 @@ pub enum InputClass {
     Listing,
     /// Walks directory trees (`find`, `tree`, `grep -r`, `ls -R`, `rg --no-ignore`).
     Recursive,
+    /// `<tool> --version` / `--help`: binary, environment and toolchain files (M7).
+    Version,
+    /// Repo-independent queries (`docker ps`, `kubectl get`, `gh pr list`, …), opt-in,
+    /// short TTL (M7).
+    External,
 }
 
 /// Is this logical command cacheable, and how is its key built?
@@ -740,7 +821,7 @@ mod wrap_tests {
 
     fn points(line: &str) -> Result<Vec<(String, bool)>, &'static str> {
         let p = parse(line);
-        wrap_points(&p, &allow()).map(|v| {
+        wrap_points(&p, &crate::config::CacheConfig::default()).map(|v| {
             v.into_iter()
                 .map(|w| {
                     (
@@ -810,5 +891,82 @@ mod wrap_tests {
             cacheable(&v("sed -n 1,5p f"), &allow()),
             Some(InputClass::Files)
         );
+    }
+}
+
+#[cfg(test)]
+mod external_tests {
+    use super::*;
+    use crate::config::CacheConfig;
+
+    fn v(s: &str) -> Vec<String> {
+        s.split(' ').map(String::from).collect()
+    }
+
+    #[test]
+    fn version_and_help_forms() {
+        for ok in [
+            "cargo --version",
+            "rg -V",
+            "node --help",
+            "cargo build --help",
+            "go version",
+            "kubectl version --client",
+        ] {
+            assert!(version_form(&v(ok)), "{ok}");
+        }
+        for no in [
+            "du -h",
+            "ls --version",
+            "cargo --version --verbose",
+            "kubectl version",
+            "make -h",
+        ] {
+            assert!(!version_form(&v(no)), "{no}");
+        }
+    }
+
+    #[test]
+    fn external_queries_are_read_only_only_in_their_query_forms() {
+        for ok in [
+            "docker ps -a",
+            "kubectl get pods -n x",
+            "gh pr list",
+            "gh api repos/o/r/pulls",
+            "npm view react version",
+        ] {
+            assert!(external_read_only(&v(ok)), "{ok}");
+        }
+        for no in [
+            "docker run x",
+            "kubectl get pods -w",
+            "kubectl delete pod x",
+            "gh pr create",
+            "gh pr view 1 --web",
+            "gh api -X POST repos/o/r/issues",
+            "gh api repos/o/r/issues -f title=x",
+            "gh api --method=DELETE x",
+            "npm install",
+        ] {
+            assert!(!external_read_only(&v(no)), "{no}");
+            assert!(!read_only_argv(&v(no)), "{no}");
+        }
+    }
+
+    #[test]
+    fn external_commands_are_opt_in_versions_on_by_default() {
+        let mut c = CacheConfig::default();
+        assert_eq!(
+            classify(&v("cargo --version"), &c),
+            Some(InputClass::Version)
+        );
+        assert_eq!(classify(&v("docker ps"), &c), None, "opt-in");
+        c.external = vec!["docker ps".into(), "gh pr".into()];
+        assert_eq!(classify(&v("docker ps -a"), &c), Some(InputClass::External));
+        assert_eq!(classify(&v("gh pr list"), &c), Some(InputClass::External));
+        assert_eq!(classify(&v("gh pr create"), &c), None, "not read-only");
+        assert_eq!(classify(&v("kubectl get pods"), &c), None, "not listed");
+        c.versions = false;
+        assert_eq!(classify(&v("cargo --version"), &c), None);
     }
 }

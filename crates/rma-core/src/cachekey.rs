@@ -252,6 +252,127 @@ fn tree_sig(
     Ok(())
 }
 
+/// Pseudo repo for repo-independent entries (no writer window or epoch applies).
+pub const EXTERNAL_REPO: &str = "rma:external";
+const EXTERNAL_KEY_VERSION: &str = "rma-key-ext-v1";
+
+/// Environment that selects a toolchain, a cluster, a daemon, an account or a registry.
+const EXTERNAL_ENV_PREFIXES: &[&str] = &[
+    "KUBE",
+    "DOCKER_",
+    "GH_",
+    "GITHUB_",
+    "NPM_CONFIG_",
+    "npm_config_",
+    "CARGO_",
+    "RUSTUP_",
+    "RUSTC",
+    "GO",
+    "NODE_",
+    "NVM_",
+    "VOLTA_",
+    "COREPACK_",
+    "PYTHON",
+    "PYENV_",
+    "VIRTUAL_ENV",
+    "CONDA_",
+    "ASDF_",
+    "MISE_",
+    "JAVA_HOME",
+    "MAVEN_",
+    "GRADLE_",
+];
+
+/// Files in the cwd and its ancestors that pick a toolchain version or a registry.
+const TOOLCHAIN_FILES: &[&str] = &[
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    ".tool-versions",
+    ".mise.toml",
+    ".nvmrc",
+    ".node-version",
+    ".python-version",
+    ".npmrc",
+    ".yarnrc.yml",
+    "package.json",
+    "go.mod",
+    "go.work",
+];
+
+/// Repo-independent key (`--version`, `docker ps`, `gh pr list`, …): argv, the binary,
+/// selecting environment, the tools' config files and toolchain files around the cwd.
+/// For `gh`, also the repo's git config (its remotes decide which GitHub repo is meant).
+fn compute_external(input: &KeyInput) -> Result<CacheKey, KeyError> {
+    let cwd = input
+        .cwd
+        .canonicalize()
+        .map_err(|e| KeyError::Io(e.to_string()))?;
+    let mut s = String::with_capacity(2048);
+    let _ = writeln!(s, "{EXTERNAL_KEY_VERSION}");
+    for a in input.argv {
+        let _ = writeln!(s, "A {a}");
+    }
+    common_env_and_tools(input, &mut s)?;
+    let mut env: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| EXTERNAL_ENV_PREFIXES.iter().any(|p| k.starts_with(p)))
+        .collect();
+    env.sort();
+    for (k, v) in env {
+        // Values may be tokens: only their hash enters the key text.
+        let _ = writeln!(s, "X {k}={}", blake3::hash(v.as_bytes()).to_hex());
+    }
+    let mut budget = MAX_CONTENT_BYTES;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let mut configs: Vec<PathBuf> = [
+        ".kube/config",
+        ".docker/config.json",
+        ".config/gh/hosts.yml",
+        ".config/gh/config.yml",
+        ".npmrc",
+    ]
+    .iter()
+    .map(|f| home.join(f))
+    .collect();
+    if let Some(k) = std::env::var_os("KUBECONFIG") {
+        configs.extend(std::env::split_paths(&k));
+    }
+    for f in configs {
+        let _ = writeln!(s, "K {} {}", f.display(), content_sig(&f, &mut budget)?);
+    }
+    for dir in cwd.ancestors() {
+        for name in TOOLCHAIN_FILES {
+            let f = dir.join(name);
+            if f.exists() {
+                let _ = writeln!(s, "T {} {}", f.display(), content_sig(&f, &mut budget)?);
+            }
+        }
+    }
+    let seg = crate::cmdline::Segment {
+        words: input.argv.to_vec(),
+        ..Default::default()
+    };
+    let is_gh = crate::cmdline::logical_argv(&seg)
+        .first()
+        .is_some_and(|c| crate::cmdline::basename(c) == "gh");
+    if is_gh {
+        match git(&cwd, &["rev-parse", "--git-common-dir"]) {
+            Ok(dir) => {
+                let cfg = cwd
+                    .join(String::from_utf8_lossy(&dir).trim())
+                    .join("config");
+                let _ = writeln!(s, "R {}", content_sig(&cfg, &mut budget)?);
+            }
+            Err(_) => s.push_str("R none\n"),
+        }
+    }
+    Ok(CacheKey {
+        digest: blake3::hash(s.as_bytes()).to_hex().to_string(),
+        repo_root: PathBuf::from(EXTERNAL_REPO),
+    })
+}
+
 /// Dependency key: argv, environment, tools, and the content of what is read. No repo
 /// state, no cwd unless the search scope is the cwd.
 fn compute_dep(input: &KeyInput, scope: DepScope) -> Result<CacheKey, KeyError> {
@@ -491,6 +612,9 @@ fn path_args(argv: &[String], cwd: &Path) -> Vec<(String, PathBuf)> {
 }
 
 pub fn compute(input: &KeyInput) -> Result<CacheKey, KeyError> {
+    if matches!(input.class, InputClass::Version | InputClass::External) {
+        return compute_external(input);
+    }
     if let Some(scope) = input.deps.and_then(|d| dep_scope(input, d)) {
         return compute_dep(input, scope);
     }
@@ -689,6 +813,9 @@ fn compute_path(input: &KeyInput) -> Result<CacheKey, KeyError> {
     }
 
     match input.class {
+        InputClass::Version | InputClass::External => {
+            unreachable!("compute dispatches these to compute_external")
+        }
         InputClass::GitState => {
             let refs = git(
                 &root,
@@ -1310,5 +1437,65 @@ mod tests {
         };
         let r = dep_key(&a.path(), "rg Context src", &in_repo);
         assert_ne!(r.map(|k| k.1).unwrap_or_default(), DEPS_REPO);
+    }
+
+    fn ext_key(cwd: &Path, line: &str) -> (String, String) {
+        let argv: Vec<String> = line.split(' ').map(String::from).collect();
+        let c = crate::config::CacheConfig {
+            external: vec!["gh pr list".into()],
+            ..Default::default()
+        };
+        let class = crate::cmdline::classify(&argv, &c).expect("classified");
+        let k = compute(&KeyInput {
+            argv: &argv,
+            cwd,
+            class,
+            max_dirty_paths: 100,
+            mode: KeyMode::Path,
+            deps: None,
+        })
+        .unwrap();
+        (k.digest, k.repo_root.display().to_string())
+    }
+
+    #[test]
+    fn version_keys_ignore_the_repo_but_not_toolchain_files() {
+        let (a, b) = (Repo::new(), Repo::new());
+        b.write("a.txt", "dirty\n");
+        let (ka, repo) = ext_key(&a.path(), "git --version");
+        assert_eq!(repo, EXTERNAL_REPO);
+        assert_eq!(
+            ka,
+            ext_key(&b.path(), "git --version").0,
+            "repo state is irrelevant"
+        );
+        b.write(".nvmrc", "20\n");
+        assert_ne!(
+            ext_key(&a.path(), "node --version").0,
+            ext_key(&b.path(), "node --version").0,
+            "a toolchain file picks another version"
+        );
+    }
+
+    #[test]
+    fn gh_keys_follow_the_repos_remotes() {
+        let (a, b) = (Repo::new(), Repo::new());
+        for r in [&a, &b] {
+            r.git(&["remote", "add", "origin", "https://github.com/o/r.git"]);
+        }
+        assert_eq!(
+            ext_key(&a.path(), "gh pr list").0,
+            ext_key(&b.path(), "gh pr list").0
+        );
+        b.git(&[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/o/other.git",
+        ]);
+        assert_ne!(
+            ext_key(&a.path(), "gh pr list").0,
+            ext_key(&b.path(), "gh pr list").0
+        );
     }
 }

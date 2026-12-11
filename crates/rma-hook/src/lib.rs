@@ -369,7 +369,7 @@ fn try_wrap(p: &HookPayload, rtk_out: &HookOutput, ctx: &Ctx) -> Result<Vec<u8>,
     let parsed = cmdline::parse(&final_cmd);
     // Single commands and read-only chains alike: each cacheable segment gets its own
     // `rma exec`, so `&& || ; |` keep their meaning.
-    let points = cmdline::wrap_points(&parsed, &cache.allow)?;
+    let points = cmdline::wrap_points(&parsed, cache)?;
     p.cwd
         .as_deref()
         .and_then(|c| repo_of(Path::new(c)))

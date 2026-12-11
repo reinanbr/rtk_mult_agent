@@ -860,3 +860,41 @@ impl TapMkdir for PathBuf {
         self
     }
 }
+
+#[test]
+fn external_queries_are_shared_across_repos_with_the_same_remote() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin").tap_mkdir();
+    let gh = bin.join("gh");
+    // A fake gh that prints a "PR list" and counts its runs.
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\necho run >> {}\nprintf '#1 fix things\\n#2 add stuff\\n'\n",
+            tmp.path().join("runs").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mk = |name: &str, remote: &str| {
+        let r = repo(&tmp.path().join(name).tap_mkdir());
+        git(&r, &["remote", "add", "origin", remote]);
+        r
+    };
+    let a = mk("a", "https://github.com/o/r.git");
+    let b = mk("b", "https://github.com/o/r.git");
+    let c = mk("c", "https://github.com/o/other.git");
+    let h = Harness::with_config("/nonexistent", "[cache]\nexternal = [\"gh pr list\"]\n");
+    let hit = |o: &std::process::Output| text(o).starts_with("[rma cache hit");
+    let run =
+        |s: &str, t: &str, dir: &Path| h.sh(&exec_in(s, "main", t, "gh pr list"), dir, Some(&bin));
+
+    assert!(!hit(&run("s1", "t1", &a)));
+    assert!(
+        hit(&run("s2", "t2", &b)),
+        "same GitHub repo from another clone: shared"
+    );
+    assert!(!hit(&run("s3", "t3", &c)), "another GitHub repo");
+    let runs = std::fs::read_to_string(tmp.path().join("runs")).unwrap();
+    assert_eq!(runs.lines().count(), 2);
+}

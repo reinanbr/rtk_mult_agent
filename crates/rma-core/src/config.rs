@@ -270,6 +270,14 @@ pub struct CacheConfig {
     pub key_mode: KeyMode,
     /// Entries older than this are never served.
     pub ttl_secs: u64,
+    /// M7: `<tool> --version` / `--help` (fixed tool list) are cached independently of
+    /// the repo, keyed by the binary, environment and toolchain files.
+    pub versions: bool,
+    /// M7, opt-in: repo-independent read-only commands that may be cached for
+    /// `external_ttl_secs`, as prefixes (e.g. "docker ps", "kubectl get", "gh pr list",
+    /// "npm view"). Their output changes on its own: every hit states its age.
+    pub external: Vec<String>,
+    pub external_ttl_secs: u64,
     /// Outputs larger than this (stdout + stderr) are not stored.
     pub max_output_bytes: u64,
     /// More modified/untracked paths than this: don't cache (key would be expensive).
@@ -295,6 +303,9 @@ impl Default for CacheConfig {
             repeat: RepeatMode::Pointer,
             key_mode: KeyMode::Path,
             ttl_secs: 300,
+            versions: true,
+            external: vec![],
+            external_ttl_secs: 30,
             max_output_bytes: 1_000_000,
             max_dirty_paths: 2_000,
             writer_timeout_secs: 600,

@@ -218,7 +218,7 @@ pub fn run(a: &ExecArgs, cfg: &Config) -> i32 {
     };
     let logical = cmdline::logical_argv(&seg).to_vec();
     // Re-check after shell expansion: `$VAR` or a glob may have produced something else.
-    let Some(class) = cmdline::cacheable(&logical, &cfg.cache.allow) else {
+    let Some(class) = cmdline::classify(&logical, &cfg.cache) else {
         return run_direct(&a.argv);
     };
     let deps = cfg
@@ -246,7 +246,12 @@ pub fn run(a: &ExecArgs, cfg: &Config) -> i32 {
         agent_type: a.agent_type.clone(),
         tool_use_id: a.tool_use.clone(),
         cmd: a.argv.join(" "),
-        ttl_ms: cfg.cache.ttl_secs * 1000,
+        // External state changes on its own: a short TTL, stated by the hit's age.
+        ttl_ms: if class == cmdline::InputClass::External {
+            cfg.cache.external_ttl_secs.min(cfg.cache.ttl_secs) * 1000
+        } else {
+            cfg.cache.ttl_secs * 1000
+        },
         // A pointer in place of output would feed the message into the pipe's consumer.
         repeat_pointer: cfg.cache.repeat == RepeatMode::Pointer && !a.piped,
         bypass_reason: None,
