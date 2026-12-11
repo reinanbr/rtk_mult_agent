@@ -91,6 +91,14 @@ pub async fn serve(opts: DaemonOptions) -> Result<ServeOutcome> {
             .create(dir)
             .with_context(|| dir.display().to_string())?;
     }
+    if rma_core::paths::is_shortened(&opts.socket)
+        && !rma_core::paths::socket_dir_is_private(&opts.socket)
+    {
+        anyhow::bail!(
+            "refusing {}: its directory is not private to this user",
+            opts.socket.display()
+        );
+    }
     let lock_file = File::create(&opts.lock).with_context(|| opts.lock.display().to_string())?;
     if lock_file.try_lock().is_err() {
         return Ok(ServeOutcome::AlreadyRunning);

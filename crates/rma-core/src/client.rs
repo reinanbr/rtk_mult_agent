@@ -29,6 +29,14 @@ impl Client {
     /// Open a connection that can carry several requests (needed for cache leads:
     /// `CacheBegin` and `CacheEnd` must use the same connection).
     pub fn connect(&self) -> Result<Conn> {
+        if crate::paths::is_shortened(&self.socket)
+            && !crate::paths::socket_dir_is_private(&self.socket)
+        {
+            bail!(
+                "refusing {}: its directory is not private to this user",
+                self.socket.display()
+            );
+        }
         let stream = UnixStream::connect(&self.socket)
             .with_context(|| format!("connect {}", self.socket.display()))?;
         stream.set_read_timeout(Some(self.timeout))?;

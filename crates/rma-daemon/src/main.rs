@@ -32,9 +32,16 @@ fn main() -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    match rt.block_on(serve(DaemonOptions::from_config(&cfg)))? {
-        ServeOutcome::Stopped => {}
-        ServeOutcome::AlreadyRunning => tracing::debug!("another rmad is running"),
+    // Started detached, so stderr goes nowhere: fatal errors must reach the log.
+    match rt.block_on(serve(DaemonOptions::from_config(&cfg))) {
+        Ok(ServeOutcome::Stopped) => Ok(()),
+        Ok(ServeOutcome::AlreadyRunning) => {
+            tracing::debug!("another rmad is running");
+            Ok(())
+        }
+        Err(e) => {
+            tracing::error!("rmad failed: {e:#}");
+            Err(e)
+        }
     }
-    Ok(())
 }
