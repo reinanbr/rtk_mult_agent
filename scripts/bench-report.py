@@ -14,6 +14,7 @@ import sys
 KEYWORDS = {
     "single": ["blake3", "git status", "cwd"],
     "multi": ["cachebegin", "budget", "mcp"],
+    "sessions": ["cachebegin", "budget", "mcp"],
 }
 
 
@@ -58,6 +59,11 @@ def main(out):
             try:
                 t = json.load(open(gain))["total"]
                 row["rma_cache_served"] = t["rma"]["cache_served_calls"]
+                asked = t["rma"].get("cache_segments", 0)
+                row["cache_segments"] = asked
+                row["served_segments"] = t["rma"].get("served_segments", 0)
+                if asked:
+                    row["hit_rate"] = row["served_segments"] / asked
                 row["rma_pointer_tokens"] = t["rma"]["pointer_saved_tokens_est"]
                 row["rtk_saved_tokens"] = t["rtk"]["saved_tokens_est"]
                 row["bash_calls"] = t["calls"] - t["read_calls"]
@@ -86,6 +92,8 @@ def main(out):
         s = cell.get(k)
         return "-" if not s else f"{fmt.format(s['mean'])} ({fmt.format(s['min'])}–{fmt.format(s['max'])})"
 
+    # Each workload is its own row: subagents (multi), independent sessions (sessions)
+    # and single are never pooled.
     lines = [
         "| workload | config | runs | cost USD | input tokens | output tokens | turns | wall s | keywords |",
         "|---|---|---|---|---|---|---|---|---|",
@@ -100,10 +108,11 @@ def main(out):
         )
     rma = [(n, c) for n, c in summary.items() if c.get("bash_calls")]
     if rma:
-        lines += ["", "| rma run | bash calls | chained (uncacheable) | cache-served | pointer tokens saved | RTK saved tokens (matched) |", "|---|---|---|---|---|---|"]
+        lines += ["", "| rma run | bash calls | chained | cache lookups | served | hit rate | pointer tokens saved | RTK saved tokens (matched) |", "|---|---|---|---|---|---|---|---|"]
         for n, c in rma:
             lines.append(
-                f"| {n} | {m(c, 'bash_calls', '{:.1f}')} | {m(c, 'chained_calls', '{:.1f}')} | {m(c, 'rma_cache_served', '{:.1f}')} "
+                f"| {n} | {m(c, 'bash_calls', '{:.1f}')} | {m(c, 'chained_calls', '{:.1f}')} "
+                f"| {m(c, 'cache_segments', '{:.1f}')} | {m(c, 'served_segments', '{:.1f}')} | {m(c, 'hit_rate', '{:.0%}')} "
                 f"| {m(c, 'rma_pointer_tokens', '{:,.0f}')} | {m(c, 'rtk_saved_tokens', '{:,.0f}')} |"
             )
     open(f"{out}/summary.md", "w").write("\n".join(lines) + "\n")

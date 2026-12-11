@@ -4,7 +4,10 @@
 #
 # Usage: scripts/bench.sh <outdir> [runs per cell, default 3]
 # Env:   MODEL (haiku), RUN_BUDGET_USD (0.40), TOTAL_BUDGET_USD (6), BENCH_COMMIT,
-#        CONFIGS ("none rtk rma"), WORKLOADS ("single multi")
+#        CONFIGS ("none rtk rma"), WORKLOADS ("single multi sessions")
+# Workloads: single = one agent; multi = three subagents of one session;
+#            sessions = three independent `claude -p` sessions at once on the same repo
+#            (same questions and instructions as multi), served by one rma daemon.
 # Output: <outdir>/<workload>-<config>-<n>/result.json (+ gain.json for rma),
 #         <outdir>/summary.json and <outdir>/summary.md (scripts/bench-report.py).
 source "$(dirname "$0")/bench-lib.sh"
@@ -15,11 +18,16 @@ RUNS="${2:-3}"
 RUN_BUDGET_USD="${RUN_BUDGET_USD:-0.40}"
 TOTAL_BUDGET_USD="${TOTAL_BUDGET_USD:-6}"
 CONFIGS="${CONFIGS:-none rtk rma}"
-WORKLOADS="${WORKLOADS:-single multi}"
+WORKLOADS="${WORKLOADS:-single multi sessions}"
 mkdir -p "$OUT"
 
 SINGLE='In this repository, find where the cache key for shared command results is computed and list which inputs it hashes. Explore with shell commands (git, grep or rg, ls, cat, head). Answer in at most 10 bullet points.'
 MULTI='Use the Agent tool to start three general-purpose subagents in parallel, in the foreground. Give each one of these questions about this repository and tell it to begin with `git status` and `git ls-files`, then explore with shell commands (git, grep or rg, ls, cat, head) and answer in at most 6 bullet points: (a) How does the daemon handle a CacheBegin request? (b) How are per-agent budgets enforced? (c) How is the MCP server started and which tools does it offer? Then combine their answers into at most 15 bullet points.'
+
+SESSION_INTRO='In this repository, begin with `git status` and `git ls-files`, then explore with shell commands (git, grep or rg, ls, cat, head) and answer in at most 6 bullet points: '
+SESSION_QS=('How does the daemon handle a CacheBegin request?'
+            'How are per-agent budgets enforced?'
+            'How is the MCP server started and which tools does it offer?')
 
 # rma settings for the benchmark: defaults + map injection into subagents + handoff.
 RMA_EXTRA=$'[map]\ninject = "subagents"\n[handoff]\nenabled = true'
@@ -41,15 +49,22 @@ for n in $(seq 1 "$RUNS"); do
       d="$OUT/$w-$c-$n"
       if [ -s "$d/result.json" ]; then continue; fi   # resumable
       total=$(spent)
-      if python3 -c "import sys; sys.exit(0 if $total + $RUN_BUDGET_USD > $TOTAL_BUDGET_USD else 1)"; then
+      cell_budget=$RUN_BUDGET_USD
+      [ "$w" = sessions ] && cell_budget=$(python3 -c "print(3 * $RUN_BUDGET_USD)")
+      if python3 -c "import sys; sys.exit(0 if $total + $cell_budget > $TOTAL_BUDGET_USD else 1)"; then
         echo "stop: spent \$$total, next run could pass TOTAL_BUDGET_USD=$TOTAL_BUDGET_USD" >&2
         break 3
       fi
       extra=""; [ "$c" = rma ] && extra="$RMA_EXTRA"
       new_run "$d" "$c" "$extra"
-      prompt="$SINGLE"; [ "$w" = multi ] && prompt="$MULTI"
       start=$(date +%s)
-      run_claude "$d" "$RUN_BUDGET_USD" "$prompt"
+      case "$w" in
+        single) run_claude "$d" "$RUN_BUDGET_USD" "$SINGLE" ;;
+        multi) run_claude "$d" "$RUN_BUDGET_USD" "$MULTI" ;;
+        sessions)
+          run_sessions "$d" "$RUN_BUDGET_USD" \
+            "$SESSION_INTRO${SESSION_QS[0]}" "$SESSION_INTRO${SESSION_QS[1]}" "$SESSION_INTRO${SESSION_QS[2]}" ;;
+      esac
       if [ "$c" = rma ]; then
         sleep 6   # let RTK rows settle before correlation
         "$RMA_BIN" gain --by-agent --format json > "$d/gain.json" 2>/dev/null || true

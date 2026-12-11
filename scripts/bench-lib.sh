@@ -12,7 +12,7 @@ RMA_BIN="${RMA_BIN:-$ROOT/target/release/rma}"
 BENCH_COMMIT="${BENCH_COMMIT:-1099506}"
 MODEL="${MODEL:-haiku}"
 
-ALLOW='["Bash(git:*)","Bash(rtk:*)","Bash(ls:*)","Bash(cat:*)","Bash(head:*)","Bash(tail:*)","Bash(wc:*)","Bash(grep:*)","Bash(rg:*)","Bash(find:*)","Bash(tree:*)","Read","Grep","Glob","Agent","Task"]'
+ALLOW='["Bash(git:*)","Bash(rtk:*)","Bash(ls:*)","Bash(cat:*)","Bash(head:*)","Bash(tail:*)","Bash(sed:*)","Bash(echo:*)","Bash(cd:*)","Bash(pwd:*)","Bash(wc:*)","Bash(grep:*)","Bash(rg:*)","Bash(find:*)","Bash(tree:*)","Read","Grep","Glob","Agent","Task"]'
 DENY='["Bash(rm:*)","Edit","Write","NotebookEdit","WebFetch","WebSearch"]'
 
 # new_run <dir> <config: none|rtk|rma> [extra rma config toml]
@@ -44,9 +44,9 @@ cli_rules() {
   python3 -c 'import json,sys; print(" ".join(json.loads(sys.argv[1])))' "$1"
 }
 
-# run_claude <dir> <budget-usd> <prompt>  → writes <dir>/result.json
-run_claude() {
-  local dir="$1" budget="$2" prompt="$3"
+# claude_once <dir> <budget-usd> <prompt> <name>  → writes <dir>/<name>.json (no daemon stop)
+claude_once() {
+  local dir="$1" budget="$2" prompt="$3" name="$4"
   local allow deny
   read -r -a allow <<< "$(cli_rules "$ALLOW")"
   read -r -a deny <<< "$(cli_rules "$DENY")"
@@ -58,6 +58,48 @@ run_claude() {
       --strict-mcp-config \
       --permission-mode dontAsk \
       --max-budget-usd "$budget" \
-      --output-format json < /dev/null) > "$dir/result.json" 2> "$dir/stderr.log" || true
+      --output-format json < /dev/null) > "$dir/$name.json" 2> "$dir/$name.stderr.log" || true
+}
+
+# run_claude <dir> <budget-usd> <prompt>  → writes <dir>/result.json
+run_claude() {
+  claude_once "$1" "$2" "$3" result
   "$RMA_BIN" daemon stop >/dev/null 2>&1 || true
+}
+
+# run_sessions <dir> <budget-usd per session> <prompt>...  → N independent `claude -p`
+# processes started together in the same clone (one rma daemon serves them all), then
+# <dir>/result.json = their sum (cost, tokens, turns), wall time = the slowest.
+run_sessions() {
+  local dir="$1" budget="$2"; shift 2
+  local i=0 pids=()
+  for prompt in "$@"; do
+    i=$((i + 1))
+    claude_once "$dir" "$budget" "$prompt" "session-$i" &
+    pids+=($!)
+  done
+  wait "${pids[@]}" || true
+  "$RMA_BIN" daemon stop >/dev/null 2>&1 || true
+  python3 - "$dir" <<'EOF'
+import glob, json, sys
+d = sys.argv[1]
+agg = {"total_cost_usd": 0.0, "num_turns": 0, "duration_ms": 0, "is_error": False,
+       "result": "", "usage": {}, "sessions": 0}
+for f in sorted(glob.glob(f"{d}/session-*.json")):
+    try:
+        r = json.load(open(f))
+    except Exception:
+        agg["is_error"] = True
+        continue
+    agg["sessions"] += 1
+    agg["total_cost_usd"] += r.get("total_cost_usd") or 0
+    agg["num_turns"] += r.get("num_turns") or 0
+    agg["duration_ms"] = max(agg["duration_ms"], r.get("duration_ms") or 0)
+    agg["is_error"] |= bool(r.get("is_error"))
+    agg["result"] += (r.get("result") or "") + "\n"
+    for k, v in (r.get("usage") or {}).items():
+        if isinstance(v, (int, float)):
+            agg["usage"][k] = agg["usage"].get(k, 0) + v
+json.dump(agg, open(f"{d}/result.json", "w"))
+EOF
 }
