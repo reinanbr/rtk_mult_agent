@@ -48,6 +48,17 @@ pub enum Op {
     /// F1b: the agent received this Read's content.
     ReadDelivered(ReadEvent),
     BudgetCheck(BudgetQuery),
+    BoardPost(BoardPost),
+    BoardQuery(BoardQuery),
+    /// Full output of a cached entry (MCP `rma_recall`). Entries holding secrets are not
+    /// returned: the caller's identity isn't known over MCP.
+    Recall {
+        entry_id: i64,
+    },
+    /// True the first time `key` is seen by this daemon run (e.g. one handoff denial).
+    Once {
+        key: String,
+    },
     Shutdown,
 }
 
@@ -189,6 +200,34 @@ pub struct GainQuery {
     pub session_id: Option<String>,
     /// Only rows newer than this (ms since epoch).
     pub since_ms: Option<i64>,
+}
+
+/// A finding shared between agents working in the same repo.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BoardPost {
+    pub repo: String,
+    pub session_id: Option<String>,
+    pub author: String,
+    pub topic: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BoardQuery {
+    pub repo: String,
+    pub topic: Option<String>,
+    /// Case-insensitive substring of topic or text.
+    pub contains: Option<String>,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BoardEntry {
+    pub id: i64,
+    pub ts_ms: i64,
+    pub author: String,
+    pub topic: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

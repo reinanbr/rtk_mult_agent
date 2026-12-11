@@ -407,6 +407,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "regex-automata"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -432,6 +444,8 @@ dependencies = [
  "rma-core",
  "rma-daemon",
  "rma-hook",
+ "rma-map",
+ "rma-mcp",
  "serde",
  "serde_json",
  "tempfile",
@@ -445,6 +459,7 @@ dependencies = [
  "anyhow",
  "base64",
  "blake3",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
@@ -469,6 +484,10 @@ dependencies = [
 [[package]]
 name = "rma-handoff"
 version = "0.1.0"
+dependencies = [
+ "rma-core",
+ "serde",
+]
 
 [[package]]
 name = "rma-hook"
@@ -476,6 +495,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "rma-core",
+ "rma-handoff",
+ "rma-map",
  "serde",
  "serde_json",
  "tempfile",
@@ -485,6 +506,26 @@ dependencies = [
 [[package]]
 name = "rma-map"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tempfile",
+]
+
+[[package]]
+name = "rma-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "rma-core",
+ "rma-daemon",
+ "rma-handoff",
+ "rma-hook",
+ "rma-map",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "rsqlite-vfs"

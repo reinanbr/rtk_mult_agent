@@ -73,6 +73,7 @@ struct State {
     next_conn: AtomicU64,
     /// (session, agent, level) already told to that agent.
     budget_told: Mutex<std::collections::HashSet<(String, String, rma_core::budget::Level)>>,
+    once: Mutex<std::collections::HashSet<String>>,
     shutdown: Notify,
 }
 
@@ -115,6 +116,7 @@ pub async fn serve(opts: DaemonOptions) -> Result<ServeOutcome> {
         last_activity: AtomicI64::new(now_ms()),
         next_conn: AtomicU64::new(1),
         budget_told: Mutex::new(Default::default()),
+        once: Mutex::new(Default::default()),
         shutdown: Notify::new(),
     });
     tracing::info!(socket = %opts.socket.display(), pid = std::process::id(), "rmad listening");
@@ -368,6 +370,35 @@ async fn dispatch(op: Op, state: &Arc<State>, conn: &mut Conn) -> (Response, boo
             })
             .await,
         ),
+        Op::BoardPost(mut b) => respond(
+            blocking(move || {
+                // The board is shared by every agent in the repo: never store secrets in it.
+                let (text, n) = rma_core::redact::redact(&b.text);
+                b.text = text;
+                b.topic = rma_core::redact::redact(&b.topic).0;
+                let id = lock(&st.store).board_post(&b, now_ms())?;
+                Ok(serde_json::json!({ "id": id, "redacted": n }))
+            })
+            .await,
+        ),
+        Op::BoardQuery(q) => respond(blocking(move || lock(&st.store).board_query(&q)).await),
+        Op::Recall { entry_id } => respond(
+            blocking(move || {
+                let e = lock(&st.store).cache_get_by_id(entry_id)?;
+                Ok(match e {
+                    Some(e) if !e.private => Some(serde_json::json!({
+                        "cmd": e.cmd,
+                        "stdout": String::from_utf8_lossy(&e.stdout),
+                        "stderr": String::from_utf8_lossy(&e.stderr),
+                        "exit_code": e.exit_code,
+                        "age_ms": now_ms() - e.created_ms,
+                    })),
+                    _ => None,
+                })
+            })
+            .await,
+        ),
+        Op::Once { key } => respond(Ok(lock(&st.once).insert(key))),
         Op::ReadCheck(r) => respond(Ok(lock(&st.cache).read_check(&r))),
         Op::ReadDelivered(r) => {
             lock(&st.cache).read_delivered(&r, now_ms());

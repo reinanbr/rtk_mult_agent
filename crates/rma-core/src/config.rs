@@ -14,6 +14,69 @@ pub struct Config {
     pub cache: CacheConfig,
     pub checkpoint: CheckpointConfig,
     pub budgets: BudgetConfig,
+    pub handoff: HandoffConfig,
+    pub map: MapConfig,
+}
+
+/// F4: keep subagent reports short. When a subagent's final report is longer than
+/// `max_tokens` (estimated) by more than `slack_pct`, SubagentStop blocks once and asks
+/// for a rewrite in these sections; the second stop always passes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct HandoffConfig {
+    pub enabled: bool,
+    pub max_tokens: u64,
+    pub slack_pct: u64,
+    pub sections: Vec<String>,
+}
+
+impl Default for HandoffConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_tokens: 800,
+            slack_pct: 50,
+            sections: [
+                "Summary",
+                "Files touched",
+                "Decisions",
+                "Open issues",
+                "Next steps",
+            ]
+            .map(String::from)
+            .to_vec(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MapInject {
+    /// Only on demand (`rtk_mult_agent map`, MCP `rma_map`).
+    #[default]
+    Off,
+    /// Into every subagent at SubagentStart.
+    Subagents,
+    /// Subagents and the main agent (SessionStart).
+    All,
+}
+
+/// F5: shared repo map.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct MapConfig {
+    pub inject: MapInject,
+    /// Hard cap (Claude Code caps injected context at 10,000 chars).
+    pub max_chars: usize,
+}
+
+impl Default for MapConfig {
+    fn default() -> Self {
+        Self {
+            inject: MapInject::Off,
+            max_chars: 9_000,
+        }
+    }
 }
 
 /// F3: budgets on tool **output** an agent receives, in estimated tokens (bytes / 4).

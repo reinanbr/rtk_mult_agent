@@ -7,7 +7,7 @@ use rma_core::protocol::{AgentGain, GainQuery, LedgerPost, LedgerPre};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 pub struct Store {
     conn: Connection,
@@ -110,6 +110,22 @@ impl Store {
                 PRAGMA user_version = 3;",
             )?;
         }
+        if version < 4 {
+            self.conn.execute_batch(
+                "ALTER TABLE cache_entries ADD COLUMN private INTEGER NOT NULL DEFAULT 0;
+                CREATE TABLE IF NOT EXISTS board (
+                    id         INTEGER PRIMARY KEY,
+                    ts_ms      INTEGER NOT NULL,
+                    repo       TEXT    NOT NULL,
+                    session_id TEXT,
+                    author     TEXT    NOT NULL,
+                    topic      TEXT    NOT NULL,
+                    text       TEXT    NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS board_repo_ts ON board (repo, ts_ms);
+                PRAGMA user_version = 4;",
+            )?;
+        }
         Ok(())
     }
 
@@ -118,42 +134,105 @@ impl Store {
             .conn
             .query_row(
                 "SELECT id, repo, epoch, cmd, stdout, stderr, exit_code, producer_session,
-                        producer_agent, producer_agent_type, created_ms, duration_ms
+                        producer_agent, producer_agent_type, created_ms, duration_ms, private
                  FROM cache_entries WHERE scope = ?1 AND key = ?2",
                 [scope, key],
-                |r| {
-                    Ok(Entry {
-                        id: r.get(0)?,
-                        repo: r.get(1)?,
-                        epoch: r.get::<_, i64>(2)? as u64,
-                        cmd: r.get(3)?,
-                        stdout: r.get(4)?,
-                        stderr: r.get(5)?,
-                        exit_code: r.get(6)?,
-                        producer_session: r.get(7)?,
-                        producer_agent: r.get(8)?,
-                        producer_agent_type: r.get(9)?,
-                        created_ms: r.get(10)?,
-                        duration_ms: r.get::<_, i64>(11)? as u64,
-                    })
-                },
+                entry_row,
             )
             .optional()?)
     }
 
+    pub fn cache_get_by_id(&self, id: i64) -> Result<Option<Entry>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, repo, epoch, cmd, stdout, stderr, exit_code, producer_session,
+                        producer_agent, producer_agent_type, created_ms, duration_ms, private
+                 FROM cache_entries WHERE id = ?1",
+                [id],
+                entry_row,
+            )
+            .optional()?)
+    }
+
+    pub fn board_post(&self, p: &rma_core::protocol::BoardPost, ts_ms: i64) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO board (ts_ms, repo, session_id, author, topic, text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![ts_ms, p.repo, p.session_id, p.author, p.topic, p.text],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Newest first.
+    pub fn board_query(
+        &self,
+        q: &rma_core::protocol::BoardQuery,
+    ) -> Result<Vec<rma_core::protocol::BoardEntry>> {
+        let like = q.contains.as_ref().map(|c| {
+            format!(
+                "%{}%",
+                c.to_lowercase().replace('%', "\\%").replace('_', "\\_")
+            )
+        });
+        let mut stmt = self.conn.prepare(
+            "SELECT id, ts_ms, author, topic, text FROM board
+             WHERE repo = ?1 AND (?2 IS NULL OR topic = ?2)
+               AND (?3 IS NULL OR lower(topic) LIKE ?3 ESCAPE '\\' OR lower(text) LIKE ?3 ESCAPE '\\')
+             ORDER BY ts_ms DESC, id DESC LIMIT ?4",
+        )?;
+        let limit = if q.limit == 0 { 20 } else { q.limit.min(200) };
+        let rows = stmt.query_map(params![q.repo, q.topic, like, limit], |r| {
+            Ok(rma_core::protocol::BoardEntry {
+                id: r.get(0)?,
+                ts_ms: r.get(1)?,
+                author: r.get(2)?,
+                topic: r.get(3)?,
+                text: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+fn entry_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
+    {
+        {
+            Ok(Entry {
+                id: r.get(0)?,
+                repo: r.get(1)?,
+                epoch: r.get::<_, i64>(2)? as u64,
+                cmd: r.get(3)?,
+                stdout: r.get(4)?,
+                stderr: r.get(5)?,
+                exit_code: r.get(6)?,
+                producer_session: r.get(7)?,
+                producer_agent: r.get(8)?,
+                producer_agent_type: r.get(9)?,
+                created_ms: r.get(10)?,
+                duration_ms: r.get::<_, i64>(11)? as u64,
+                private: r.get(12)?,
+            })
+        }
+    }
+}
+
+impl Store {
     /// Insert or replace the entry for (scope, key); returns its id.
     pub fn cache_put(&self, scope: &str, key: &str, e: &Entry) -> Result<i64> {
         self.conn.execute(
             "INSERT INTO cache_entries (scope, key, repo, epoch, cmd, stdout, stderr, exit_code,
-                 producer_session, producer_agent, producer_agent_type, created_ms, duration_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 producer_session, producer_agent, producer_agent_type, created_ms, duration_ms,
+                 private)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT (scope, key) DO UPDATE SET
                  repo = excluded.repo, epoch = excluded.epoch, cmd = excluded.cmd,
                  stdout = excluded.stdout, stderr = excluded.stderr,
                  exit_code = excluded.exit_code, producer_session = excluded.producer_session,
                  producer_agent = excluded.producer_agent,
                  producer_agent_type = excluded.producer_agent_type,
-                 created_ms = excluded.created_ms, duration_ms = excluded.duration_ms",
+                 created_ms = excluded.created_ms, duration_ms = excluded.duration_ms,
+                 private = excluded.private",
             params![
                 scope,
                 key,
@@ -168,6 +247,7 @@ impl Store {
                 e.producer_agent_type,
                 e.created_ms,
                 e.duration_ms as i64,
+                e.private,
             ],
         )?;
         Ok(self.conn.query_row(
@@ -490,6 +570,8 @@ pub struct Entry {
     pub producer_agent_type: Option<String>,
     pub created_ms: i64,
     pub duration_ms: u64,
+    /// Output looked like it contains secrets: served only to the agent that produced it.
+    pub private: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -616,6 +698,7 @@ mod tests {
             producer_agent_type: None,
             created_ms: created,
             duration_ms: 12,
+            private: false,
         }
     }
 
@@ -730,5 +813,48 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn board_post_and_query() {
+        use rma_core::protocol::{BoardPost, BoardQuery};
+        let s = Store::open_in_memory().unwrap();
+        let post = |topic: &str, text: &str, ts| {
+            s.board_post(
+                &BoardPost {
+                    repo: "/r".into(),
+                    author: "a".into(),
+                    topic: topic.into(),
+                    text: text.into(),
+                    ..Default::default()
+                },
+                ts,
+            )
+            .unwrap()
+        };
+        post("bug", "parser fails on empty input (src/parser.rs:42)", 1);
+        post("perf", "slow test: tests/big.rs", 2);
+        post("bug", "100%_done marker", 3);
+        let q = |topic: Option<&str>, contains: Option<&str>| {
+            s.board_query(&BoardQuery {
+                repo: "/r".into(),
+                topic: topic.map(String::from),
+                contains: contains.map(String::from),
+                limit: 0,
+            })
+            .unwrap()
+        };
+        assert_eq!(q(None, None).len(), 3);
+        assert_eq!(q(None, None)[0].ts_ms, 3, "newest first");
+        assert_eq!(q(Some("bug"), None).len(), 2);
+        assert_eq!(q(None, Some("PARSER")).len(), 1, "case-insensitive");
+        assert_eq!(q(None, Some("%_")).len(), 1, "LIKE wildcards escaped");
+        assert!(s
+            .board_query(&BoardQuery {
+                repo: "/other".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty());
     }
 }

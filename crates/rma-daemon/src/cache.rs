@@ -181,10 +181,15 @@ impl CacheState {
         }
         let epoch = self.repo(&b.repo, now).epoch;
         if let Some(e) = store.cache_get(&b.scope_id, &b.key)? {
-            if e.epoch == epoch && now - e.created_ms <= b.ttl_ms as i64 {
+            let fresh = e.epoch == epoch && now - e.created_ms <= b.ttl_ms as i64;
+            let producer = e.producer_session == b.session_id && e.producer_agent == b.agent;
+            if fresh && (!e.private || producer) {
                 return Ok(Begin::Reply(self.hit(b, &e, now, false)));
             }
-            store.cache_delete(e.id)?;
+            if !fresh {
+                store.cache_delete(e.id)?;
+            }
+            // Private and not ours: run it ourselves (our result replaces the entry).
         }
         let ik = (b.scope_id.clone(), b.key.clone());
         if let Some(f) = self.inflight.get_mut(&ik) {
@@ -244,6 +249,8 @@ impl CacheState {
             && stdout.len() + stderr.len() <= max_output;
         let mut stored = None;
         if ok {
+            let private = rma_core::redact::contains_secret(&String::from_utf8_lossy(&stdout))
+                || rma_core::redact::contains_secret(&String::from_utf8_lossy(&stderr));
             let mut e = Entry {
                 id: 0,
                 repo: f.begin.repo.clone(),
@@ -257,6 +264,7 @@ impl CacheState {
                 producer_agent_type: f.begin.agent_type.clone(),
                 created_ms: now,
                 duration_ms: end.duration_ms,
+                private,
             };
             e.id = store.cache_put(scope, key, &e)?;
             // The leader has now received this entry.
@@ -272,7 +280,8 @@ impl CacheState {
             stored = Some(e);
         }
         for w in f.waiters {
-            let _ = w.send(stored.clone());
+            // Waiters are other calls: never hand them an entry that holds secrets.
+            let _ = w.send(stored.clone().filter(|e| !e.private));
         }
         Ok(stored.is_some())
     }
@@ -678,5 +687,30 @@ mod tests {
         assert!(!c.read_check(&other).dedup, "other agent never received it");
         c.compacted("s");
         assert!(!c.read_check(&r).dedup, "compaction resets");
+    }
+
+    #[test]
+    fn output_with_secrets_is_served_only_to_its_producer() {
+        let (mut c, s) = setup();
+        reply(c.begin(&s, &begin("a", "k"), 1, 0).unwrap());
+        let Begin::Wait(mut rx) = c.begin(&s, &begin("b", "k"), 2, 1).unwrap() else {
+            panic!()
+        };
+        c.end(&s, "r", "k", 1, &end_ok("k", "AWS=AKIAIOSFODNN7EXAMPLE"), 2)
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap(), None, "waiter runs it itself");
+        assert!(s.cache_get("r", "k").unwrap().unwrap().private);
+        assert_eq!(
+            reply(c.begin(&s, &begin("b", "k"), 3, 3).unwrap()),
+            CacheReply::Lead
+        );
+        c.abandon("r", "k", 3);
+        assert!(matches!(
+            reply(c.begin(&s, &begin("a", "k"), 4, 4).unwrap()),
+            CacheReply::Hit {
+                same_agent: true,
+                ..
+            }
+        ));
     }
 }

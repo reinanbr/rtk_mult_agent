@@ -6,6 +6,7 @@ members = [
     "crates/rma-hook",
     "crates/rma-handoff",
     "crates/rma-map",
+    "crates/rma-mcp",
     "crates/rma-cli",
 ]
 
@@ -21,10 +22,14 @@ publish = false
 rma-core = { path = "crates/rma-core" }
 rma-daemon = { path = "crates/rma-daemon" }
 rma-hook = { path = "crates/rma-hook" }
+rma-handoff = { path = "crates/rma-handoff" }
+rma-map = { path = "crates/rma-map" }
+rma-mcp = { path = "crates/rma-mcp" }
 anyhow = "1"
 base64 = "0.22"
 blake3 = "1"
 clap = { version = "4.5", features = ["derive"] }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
