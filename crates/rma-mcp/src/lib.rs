@@ -58,7 +58,7 @@ fn tools() -> Value {
     json!([
         { "name": "rma_map", "description": "Compact map of the repo's files (ignored files excluded). Use it to choose files instead of running ls/find/tree.",
           "inputSchema": s(json!({ "max_chars": { "type": "integer", "description": "default from config (9000)" } }), &[]) },
-        { "name": "rma_deps_map", "description": "Without name: the other local repos this repo depends on (Cargo path/git deps, go.mod replace, package.json file:/link:, configured). With name: that repo's public API (items and file:line), shared with every session.",
+        { "name": "rma_deps_map", "description": "Without name: the other local repos this repo depends on (Cargo path/git deps, go.mod replace, package.json file:/link:/workspace:, configured). With name: that repo's public API (items and file:line), shared with every session.",
           "inputSchema": s(json!({ "name": { "type": "string", "description": "a related repo's name or directory name" }, "max_chars": { "type": "integer", "description": "default from config (9000)" } }), &[]) },
         { "name": "rma_board_post", "description": "Share a finding with the other agents working in this repo (secret-like values are redacted).",
           "inputSchema": s(json!({ "topic": { "type": "string" }, "text": { "type": "string" } }), &["topic", "text"]) },

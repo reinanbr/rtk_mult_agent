@@ -157,8 +157,8 @@ pub fn deps_map(
         if related.is_empty() {
             return Ok(
                 "No related repos: no Cargo path/git dependency, go.mod local replace or \
-                       package.json file:/link: dependency outside this repo, and no [map] \
-                       related entry in the config.\n"
+                       package.json file:/link:/workspace: dependency outside this repo, and no \
+                       [map] related entry in the config.\n"
                     .into(),
             );
         }
