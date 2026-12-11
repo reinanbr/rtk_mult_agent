@@ -37,9 +37,14 @@ pub fn human_age(ms: i64) -> String {
     }
 }
 
-fn who(e: &CachedOutput, same_agent: bool) -> String {
+fn who(e: &CachedOutput, same_agent: bool, session: &str) -> String {
     if same_agent {
         return "your own identical run".into();
+    }
+    // Another session (another terminal, possibly another repo): its agent names mean
+    // nothing here.
+    if e.producer_session != session {
+        return "another session's identical run".into();
     }
     let ty = e
         .producer_agent_type
@@ -60,6 +65,7 @@ pub fn render_hit(
     pointer: bool,
     waited: bool,
     same_agent: bool,
+    session: &str,
 ) -> (Vec<u8>, Vec<u8>) {
     let age = human_age(e.age_ms);
     if pointer {
@@ -74,12 +80,12 @@ pub fn render_hit(
     let header = if waited {
         format!(
             "[rma cache hit: reused {} that was in progress]\n",
-            who(e, same_agent)
+            who(e, same_agent, session)
         )
     } else {
         format!(
             "[rma cache hit: same output as {} {age} ago]\n",
-            who(e, same_agent)
+            who(e, same_agent, session)
         )
     };
     let mut out = header.into_bytes();
@@ -302,7 +308,7 @@ pub fn run(a: &ExecArgs, cfg: &Config) -> i32 {
             waited,
             same_agent,
         }) => {
-            let (mut out, mut err) = render_hit(&entry, pointer, waited, same_agent);
+            let (mut out, mut err) = render_hit(&entry, pointer, waited, same_agent, &a.session);
             if a.piped {
                 // Keep the consumer's input identical to the real output; the header
                 // (still never silent) goes to stderr.
@@ -362,6 +368,7 @@ mod tests {
             false,
             false,
             false,
+            "s",
         );
         let out = String::from_utf8(out).unwrap();
         assert!(out.starts_with(
@@ -369,15 +376,19 @@ mod tests {
         ));
         assert!(out.ends_with("clean\n"));
         assert_eq!(err, b"warn\n");
-        let (out, _) = render_hit(&entry("main", None, "x"), false, true, false);
+        let (out, _) = render_hit(&entry("main", None, "x"), false, true, false, "s");
         assert!(String::from_utf8(out)
             .unwrap()
             .contains("the main agent's identical run that was in progress"));
+        let (out, _) = render_hit(&entry("main", None, "x"), false, false, false, "other");
+        assert!(String::from_utf8(out).unwrap().starts_with(
+            "[rma cache hit: same output as another session's identical run 42s ago]"
+        ));
     }
 
     #[test]
     fn pointer_replaces_output() {
-        let (out, err) = render_hit(&entry("a", None, "big output"), true, false, true);
+        let (out, err) = render_hit(&entry("a", None, "big output"), true, false, true, "s");
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("unchanged since your identical run 42s ago"));
         assert!(!out.contains("big output"));
