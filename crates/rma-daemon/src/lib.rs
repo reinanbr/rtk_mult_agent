@@ -4,6 +4,7 @@
 //! racing to autostart the daemon end with exactly one running.
 
 pub mod cache;
+pub mod rtk_history;
 pub mod store;
 
 use anyhow::{Context, Result};
@@ -70,6 +71,8 @@ struct State {
     store: Mutex<Store>,
     last_activity: AtomicI64,
     next_conn: AtomicU64,
+    /// (session, agent, level) already told to that agent.
+    budget_told: Mutex<std::collections::HashSet<(String, String, rma_core::budget::Level)>>,
     shutdown: Notify,
 }
 
@@ -111,6 +114,7 @@ pub async fn serve(opts: DaemonOptions) -> Result<ServeOutcome> {
         store: Mutex::new(store),
         last_activity: AtomicI64::new(now_ms()),
         next_conn: AtomicU64::new(1),
+        budget_told: Mutex::new(Default::default()),
         shutdown: Notify::new(),
     });
     tracing::info!(socket = %opts.socket.display(), pid = std::process::id(), "rmad listening");
@@ -345,6 +349,25 @@ async fn dispatch(op: Op, state: &Arc<State>, conn: &mut Conn) -> (Response, boo
             lock(&st.cache).compacted(&session_id);
             Response::ok(serde_json::Value::Null)
         }
+        Op::BudgetCheck(q) => respond(
+            blocking(move || {
+                let (agent_tokens, session_tokens) =
+                    lock(&st.store).spend(&q.session_id, &q.agent)?;
+                let (level, scope) =
+                    rma_core::budget::level(&q.limits, agent_tokens, session_tokens, q.is_main);
+                let newly = q.notify
+                    && level != rma_core::budget::Level::Ok
+                    && lock(&st.budget_told).insert((q.session_id.clone(), q.agent.clone(), level));
+                Ok(rma_core::protocol::BudgetStatus {
+                    agent_tokens,
+                    session_tokens,
+                    level,
+                    scope,
+                    newly,
+                })
+            })
+            .await,
+        ),
         Op::ReadCheck(r) => respond(Ok(lock(&st.cache).read_check(&r))),
         Op::ReadDelivered(r) => {
             lock(&st.cache).read_delivered(&r, now_ms());

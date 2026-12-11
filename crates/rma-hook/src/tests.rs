@@ -8,6 +8,8 @@ struct Recorder {
     ops: RefCell<Vec<Op>>,
     /// Canned response for ReadCheck.
     read_dedup: bool,
+    /// Canned response for BudgetCheck.
+    budget: BudgetStatus,
 }
 
 impl Sink for Recorder {
@@ -20,6 +22,11 @@ impl Sink for Recorder {
                 })
                 .unwrap(),
             ),
+            Op::BudgetCheck(q) => {
+                let mut b = self.budget.clone();
+                b.newly = b.newly && q.notify;
+                Response::ok(serde_json::to_value(b).unwrap())
+            }
             _ => Response::ok(Value::Null),
         };
         self.ops.borrow_mut().push(op);
@@ -319,4 +326,160 @@ fn shell_quoting_of_wrapper_args() {
     assert_eq!(shq(""), "''");
     assert!(is_our_exec("'/x y/rma' exec --session s -- rtk ls"));
     assert!(!is_our_exec("rma exec -- ls | sh"));
+}
+
+fn budget_cfg(binary: String) -> Config {
+    let mut c = cfg_with(binary);
+    c.budgets.per_agent_soft = 100;
+    c.budgets.per_agent_hard = 200;
+    c
+}
+
+fn hard() -> BudgetStatus {
+    BudgetStatus {
+        agent_tokens: 250,
+        level: Level::Hard,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn hard_budget_denies_bash_without_running_rtk() {
+    let r = repo();
+    let rec = Recorder {
+        budget: hard(),
+        ..Default::default()
+    };
+    // rtk path doesn't exist: a deny must not depend on it.
+    let out = run(
+        &pre(r.path(), "git status"),
+        &budget_cfg("/nonexistent".into()),
+        &rec,
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+    let reason = v["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        reason.contains("~250 tokens") && reason.contains("per_agent_hard"),
+        "{reason}"
+    );
+    assert!(!rec
+        .ops
+        .borrow()
+        .iter()
+        .any(|o| matches!(o, Op::LedgerPre(_))));
+}
+
+#[test]
+fn hard_budget_warn_mode_does_not_deny_and_budgets_off_sends_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo();
+    let rtk_out = rtk_rewrite("rtk cargo build", None);
+    let mut cfg = budget_cfg(fake_rtk(dir.path(), &rtk_out, 0));
+    cfg.budgets.hard_action = rma_core::config::HardAction::Warn;
+    let rec = Recorder {
+        budget: hard(),
+        ..Default::default()
+    };
+    let out = run(&pre(r.path(), "cargo build"), &cfg, &rec);
+    assert_eq!(out.stdout, rtk_out.as_bytes());
+
+    let rec = Recorder::default();
+    run(
+        &pre(r.path(), "cargo build"),
+        &cfg_with(fake_rtk(dir.path(), &rtk_out, 0)),
+        &rec,
+    );
+    assert!(!rec
+        .ops
+        .borrow()
+        .iter()
+        .any(|o| matches!(o, Op::BudgetCheck(_))));
+}
+
+#[test]
+fn crossing_soft_budget_adds_one_notice_after_the_call() {
+    let r = repo();
+    let post = serde_json::json!({
+        "session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "Bash",
+        "tool_use_id": "t1", "agent_id": "sub9", "cwd": r.path(),
+        "tool_input": {"command": "rtk cargo build"},
+        "tool_response": {"stdout": "ok", "stderr": "", "interrupted": false, "isImage": false}
+    })
+    .to_string();
+    let soft = BudgetStatus {
+        agent_tokens: 120,
+        level: Level::Soft,
+        newly: true,
+        ..Default::default()
+    };
+    let rec = Recorder {
+        budget: soft.clone(),
+        ..Default::default()
+    };
+    let out = run(&post, &budget_cfg("/nonexistent".into()), &rec);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+    let ctx = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        ctx.starts_with("[rma budget]") && ctx.contains("soft limit ~100"),
+        "{ctx}"
+    );
+
+    let rec = Recorder {
+        budget: BudgetStatus {
+            newly: false,
+            ..soft
+        },
+        ..Default::default()
+    };
+    assert!(run(&post, &budget_cfg("/nonexistent".into()), &rec)
+        .stdout
+        .is_empty());
+}
+
+#[test]
+fn soft_budget_turns_on_read_dedup_and_reads_are_ledgered() {
+    let f = tempfile::NamedTempFile::new().unwrap();
+    let pre_read = serde_json::json!({
+        "session_id": "s1", "hook_event_name": "PreToolUse", "tool_name": "Read",
+        "tool_use_id": "r1", "agent_id": "sub9", "tool_input": {"file_path": f.path()}
+    })
+    .to_string();
+    let rec = Recorder {
+        read_dedup: true,
+        budget: BudgetStatus {
+            level: Level::Soft,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let cfg = budget_cfg("/nonexistent".into());
+    assert!(!cfg.cache.read_dedup);
+    let out = run(&pre_read, &cfg, &rec);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    let post_read = serde_json::json!({
+        "session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "Read",
+        "tool_use_id": "r1", "agent_id": "sub9", "tool_input": {"file_path": f.path()},
+        "tool_response": {"type": "text", "file": {"filePath": f.path(), "content": "0123456789"}}
+    })
+    .to_string();
+    let rec = Recorder::default();
+    run(&post_read, &cfg_with("/nonexistent".into()), &rec);
+    let ops = rec.ops.borrow();
+    let Some(Op::LedgerPost(l)) = ops.iter().find(|o| matches!(o, Op::LedgerPost(_))) else {
+        panic!("{ops:?}")
+    };
+    assert_eq!(l.tool_name, "Read");
+    assert_eq!(l.output_bytes, Some(10));
+    assert!(
+        !ops.iter().any(|o| matches!(o, Op::ReadDelivered(_))),
+        "dedup and budgets off"
+    );
 }

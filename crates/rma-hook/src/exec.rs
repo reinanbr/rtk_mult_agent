@@ -228,6 +228,24 @@ pub fn run(a: &ExecArgs, cfg: &Config) -> i32 {
     begin.key = key.digest.clone();
     begin.repo = key.repo_root.display().to_string();
 
+    // Adaptive intensity: past a soft budget, repeats become pointers even with repeat=full.
+    if cfg.budgets.any() && !begin.repeat_pointer {
+        let q = rma_core::protocol::BudgetQuery {
+            session_id: a.session.clone(),
+            agent: a.agent.clone(),
+            is_main: a.agent == rma_core::agent::MAIN_AGENT,
+            limits: cfg.budgets.clone(),
+            notify: false,
+        };
+        let st: Option<rma_core::protocol::BudgetStatus> = conn
+            .request(Op::BudgetCheck(q))
+            .ok()
+            .filter(|r| r.ok)
+            .and_then(|r| serde_json::from_value(r.data).ok());
+        if st.is_some_and(|s| s.level >= rma_core::budget::Level::Soft) {
+            begin.repeat_pointer = true;
+        }
+    }
     let _ = conn.set_read_timeout(Some(WAIT_LIMIT));
     let reply = conn
         .request(Op::CacheBegin(begin))

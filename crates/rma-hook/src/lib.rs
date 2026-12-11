@@ -21,9 +21,12 @@ pub mod daemon;
 pub mod exec;
 pub mod rtk;
 
+use rma_core::budget::Level;
 use rma_core::cmdline;
+use rma_core::config::HardAction;
 use rma_core::protocol::{
-    now_ms, LedgerPost, LedgerPre, Op, ReadEvent, ReadReply, Response, WriterEvent,
+    now_ms, BudgetQuery, BudgetStatus, LedgerPost, LedgerPre, Op, ReadEvent, ReadReply, Response,
+    WriterEvent,
 };
 use rma_core::{Config, HookPayload};
 use serde_json::Value;
@@ -67,10 +70,16 @@ pub fn handle(stdin: &[u8], ctx: &Ctx) -> HookOutput {
         let _ = checkpoint::on_event(&p, &ctx.cfg.checkpoint.dir, now_ms());
     }
     match (p.event(), p.tool()) {
-        ("PreToolUse", "Bash") => pre_bash(stdin, &p, ctx),
+        ("PreToolUse", "Bash") => {
+            let b = budget(&p, ctx, false);
+            if let Some(deny) = hard_deny(&b, ctx) {
+                return deny;
+            }
+            pre_bash(stdin, &p, ctx)
+        }
         ("PostToolUse" | "PostToolUseFailure", "Bash") => {
             post_bash(&p, ctx);
-            HookOutput::default()
+            post_budget(&p, ctx)
         }
         ("PreToolUse", "Edit" | "Write" | "NotebookEdit") => {
             if let Some(w) = edit_writer(&p) {
@@ -84,12 +93,26 @@ pub fn handle(stdin: &[u8], ctx: &Ctx) -> HookOutput {
             }
             HookOutput::default()
         }
-        ("PreToolUse", "Read") if ctx.cfg.cache.read_dedup => pre_read(&p, ctx),
-        ("PostToolUse", "Read") if ctx.cfg.cache.read_dedup => {
-            if let Some(r) = read_event(&p) {
-                ctx.sink.send(Op::ReadDelivered(r));
+        ("PreToolUse", "Read") => {
+            let b = budget(&p, ctx, false);
+            if let Some(deny) = hard_deny(&b, ctx) {
+                return deny;
             }
-            HookOutput::default()
+            // Adaptive intensity: past a soft limit, read dedup is on for this agent.
+            if ctx.cfg.cache.read_dedup || b.level >= Level::Soft {
+                pre_read(&p, ctx)
+            } else {
+                HookOutput::default()
+            }
+        }
+        ("PostToolUse" | "PostToolUseFailure", "Read") => {
+            if ctx.cfg.cache.read_dedup || ctx.cfg.budgets.any() {
+                if let Some(r) = read_event(&p).filter(|_| p.event() == "PostToolUse") {
+                    ctx.sink.send(Op::ReadDelivered(r));
+                }
+            }
+            ledger_post(&p, ctx, None);
+            post_budget(&p, ctx)
         }
         ("PreCompact", _) => {
             compacted(&p, ctx);
@@ -298,20 +321,82 @@ fn post_bash(p: &HookPayload, ctx: &Ctx) {
     if let Some(w) = bash_writer(p, cmd) {
         ctx.sink.send(Op::WriterEnd(w));
     }
-    if ctx.cfg.ledger.enabled {
-        let agent = p.agent();
-        ctx.sink.send(Op::LedgerPost(LedgerPost {
-            ts_ms: now_ms(),
+    ledger_post(p, ctx, Some(cmd));
+}
+
+fn ledger_post(p: &HookPayload, ctx: &Ctx, cmd: Option<&str>) {
+    if !ctx.cfg.ledger.enabled {
+        return;
+    }
+    let agent = p.agent();
+    ctx.sink.send(Op::LedgerPost(LedgerPost {
+        ts_ms: now_ms(),
+        session_id: agent.session_id,
+        agent: agent.agent,
+        agent_type: p.agent_type.clone(),
+        tool_use_id: p.tool_use_id.clone().unwrap_or_default(),
+        tool_name: p.tool().to_owned(),
+        final_cmd: cmd
+            .filter(|_| ctx.cfg.ledger.record_commands)
+            .map(str::to_string),
+        output_bytes: p.tool_output_bytes(),
+        duration_ms: p.duration_ms,
+        failed: p.event() == "PostToolUseFailure",
+    }));
+}
+
+/// Budget level of this agent (Ok when budgets are off or the daemon is unreachable).
+fn budget(p: &HookPayload, ctx: &Ctx, notify: bool) -> BudgetStatus {
+    if !ctx.cfg.budgets.any() {
+        return BudgetStatus::default();
+    }
+    let agent = p.agent();
+    let is_main = agent.agent == rma_core::agent::MAIN_AGENT;
+    ctx.sink
+        .send(Op::BudgetCheck(BudgetQuery {
             session_id: agent.session_id,
             agent: agent.agent,
-            agent_type: p.agent_type.clone(),
-            tool_use_id: p.tool_use_id.clone().unwrap_or_default(),
-            tool_name: p.tool().to_owned(),
-            final_cmd: ctx.cfg.ledger.record_commands.then(|| cmd.to_string()),
-            output_bytes: p.bash_output_bytes(),
-            duration_ms: p.duration_ms,
-            failed: p.event() == "PostToolUseFailure",
-        }));
+            is_main,
+            limits: ctx.cfg.budgets.clone(),
+            notify,
+        }))
+        .filter(|r| r.ok)
+        .and_then(|r| serde_json::from_value(r.data).ok())
+        .unwrap_or_default()
+}
+
+fn hard_deny(b: &BudgetStatus, ctx: &Ctx) -> Option<HookOutput> {
+    if b.level != Level::Hard || ctx.cfg.budgets.hard_action != HardAction::Deny {
+        return None;
+    }
+    let out = serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": rma_core::budget::deny_reason(&ctx.cfg.budgets, b),
+        }
+    });
+    Some(HookOutput {
+        stdout: serde_json::to_vec(&out).unwrap_or_default(),
+        ..Default::default()
+    })
+}
+
+/// One-time notice when this call made the agent cross a budget level.
+fn post_budget(p: &HookPayload, ctx: &Ctx) -> HookOutput {
+    let b = budget(p, ctx, true);
+    if !b.newly {
+        return HookOutput::default();
+    }
+    let out = serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": p.event(),
+            "additionalContext": rma_core::budget::notice(&ctx.cfg.budgets, &b),
+        }
+    });
+    HookOutput {
+        stdout: serde_json::to_vec(&out).unwrap_or_default(),
+        ..Default::default()
     }
 }
 

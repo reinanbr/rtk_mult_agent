@@ -13,6 +13,38 @@ pub struct Config {
     pub ledger: LedgerConfig,
     pub cache: CacheConfig,
     pub checkpoint: CheckpointConfig,
+    pub budgets: BudgetConfig,
+}
+
+/// F3: budgets on tool **output** an agent receives, in estimated tokens (bytes / 4).
+/// 0 = no limit. All off by default.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct BudgetConfig {
+    pub per_agent_soft: u64,
+    pub per_agent_hard: u64,
+    pub per_session_soft: u64,
+    pub per_session_hard: u64,
+    /// Per-agent limits also apply to the main (user-driven) agent. Session limits always do.
+    pub apply_to_main: bool,
+    pub hard_action: HardAction,
+}
+
+impl BudgetConfig {
+    pub fn any(&self) -> bool {
+        self.per_agent_soft + self.per_agent_hard + self.per_session_soft + self.per_session_hard
+            > 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HardAction {
+    /// PreToolUse deny for Bash and Read once over the hard limit.
+    #[default]
+    Deny,
+    /// Only a one-time notice.
+    Warn,
 }
 
 /// F7: copy session transcripts into the project so a closed/crashed agent can resume.

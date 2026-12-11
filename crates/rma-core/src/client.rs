@@ -3,6 +3,7 @@
 
 use crate::protocol::{Op, Request, Response, PROTOCOL_VERSION};
 use anyhow::{bail, Context, Result};
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -70,11 +71,35 @@ impl Conn {
         }
         let resp: Response = serde_json::from_str(&buf).context("decode daemon response")?;
         if resp.v != PROTOCOL_VERSION {
-            bail!(
-                "daemon speaks protocol v{}, this binary v{PROTOCOL_VERSION}; restart it with `rtk_mult_agent daemon restart`",
-                resp.v
-            );
+            return Err(VersionMismatch { daemon: resp.v }.into());
         }
         Ok(resp)
     }
+
+    /// Ask a daemon speaking protocol `v` (possibly older than ours) to shut down.
+    /// `shutdown` has the same shape in every version.
+    pub fn shutdown_as(&mut self, v: u32) -> Result<()> {
+        (&self.stream).write_all(format!("{{\"v\":{v},\"op\":\"shutdown\"}}\n").as_bytes())?;
+        let mut buf = String::new();
+        let _ = self.reader.read_line(&mut buf);
+        Ok(())
+    }
 }
+
+/// The daemon answered with another protocol version (e.g. still running after an upgrade).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VersionMismatch {
+    pub daemon: u32,
+}
+
+impl std::fmt::Display for VersionMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "daemon speaks protocol v{}, this binary v{PROTOCOL_VERSION}; restart it with `rtk_mult_agent daemon restart`",
+            self.daemon
+        )
+    }
+}
+
+impl std::error::Error for VersionMismatch {}

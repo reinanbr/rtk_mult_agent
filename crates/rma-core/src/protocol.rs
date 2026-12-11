@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Request {
@@ -47,6 +47,7 @@ pub enum Op {
     ReadCheck(ReadEvent),
     /// F1b: the agent received this Read's content.
     ReadDelivered(ReadEvent),
+    BudgetCheck(BudgetQuery),
     Shutdown,
 }
 
@@ -191,6 +192,27 @@ pub struct GainQuery {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BudgetQuery {
+    pub session_id: String,
+    pub agent: String,
+    pub is_main: bool,
+    /// Sent by the caller (it just loaded the config), so changes apply without a restart.
+    pub limits: crate::config::BudgetConfig,
+    /// Report a level the first time this agent reaches it (`BudgetStatus::newly`).
+    pub notify: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BudgetStatus {
+    pub agent_tokens: u64,
+    pub session_tokens: u64,
+    pub level: crate::budget::Level,
+    pub scope: crate::budget::Scope,
+    /// With `notify`: true the first time this agent is told about this level.
+    pub newly: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AgentGain {
     pub session_id: String,
     pub agent: String,
@@ -198,8 +220,18 @@ pub struct AgentGain {
     pub calls: u64,
     pub rtk_rewritten_calls: u64,
     pub output_bytes: u64,
-    /// Sum of raw bytes where known (RTK correlation, M3). `None` until then.
-    pub raw_bytes: Option<u64>,
+    /// Calls that were Read (the rest are Bash).
+    pub read_calls: u64,
+    /// RTK correlation (best effort, from RTK's history.db): calls with a unique match,
+    /// calls left unattributed because several ledger rows could have produced the row.
+    pub rtk_matched_calls: u64,
+    pub rtk_ambiguous_calls: u64,
+    /// Rewritten calls served by the rma cache (rtk did not run for them).
+    pub rtk_cached_calls: u64,
+    /// RTK's own estimates (chars / 4) for matched calls: before and after its filters.
+    pub rtk_input_tokens: u64,
+    pub rtk_output_tokens: u64,
+    pub rtk_saved_tokens: u64,
     pub cache_hits: u64,
     /// Bytes not re-sent thanks to same-agent pointers (token saving).
     pub pointer_saved_bytes: u64,
@@ -254,7 +286,7 @@ mod tests {
     fn request_round_trip_is_flat_json() {
         let req = Request::new(Op::Ping);
         let line = serde_json::to_string(&req).unwrap();
-        assert_eq!(line, r#"{"v":2,"op":"ping"}"#);
+        assert_eq!(line, r#"{"v":3,"op":"ping"}"#);
         assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), req);
     }
 

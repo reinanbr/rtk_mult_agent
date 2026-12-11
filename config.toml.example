@@ -55,12 +55,19 @@ read_dedup = false
 enabled = false
 dir = ".rma/sessions"
 
-# (planned, M3) Budgets, in estimated tokens of tool output (bytes / 4).
-# [budgets]
-# per_agent_soft = 40000
-# per_agent_hard = 80000
-# per_session_soft = 200000
-# per_session_hard = 400000
+# F3: budgets on tool output received (Bash and Read), in estimated tokens (bytes / 4).
+# 0 = no limit. Soft: one short notice, then tighter modes for that agent (repeats become
+# "unchanged" pointers, re-reads of unchanged files are deduplicated). Hard: with
+# hard_action = "deny", further Bash/Read calls are denied with a "summarize and finish"
+# reason; "warn" only notifies. The main agent is exempt from per-agent limits unless
+# apply_to_main = true (session limits always apply).
+[budgets]
+per_agent_soft = 0
+per_agent_hard = 0
+per_session_soft = 0
+per_session_hard = 0
+apply_to_main = false
+hard_action = "deny"
 
 # (planned, M4) Subagent handoff.
 # [handoff]

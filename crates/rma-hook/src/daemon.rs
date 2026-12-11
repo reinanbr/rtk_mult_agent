@@ -1,6 +1,7 @@
 //! Finding (and, if allowed, starting) the daemon from a short-lived process.
 
-use rma_core::client::{Client, Conn};
+use rma_core::client::{Client, Conn, VersionMismatch};
+use rma_core::protocol::PROTOCOL_VERSION;
 use rma_core::protocol::{Op, Response};
 use rma_core::Config;
 use std::cell::RefCell;
@@ -57,7 +58,24 @@ pub fn connect(cfg: &Config) -> Option<Conn> {
     if let Some(conn) = ping(&client) {
         return Some(conn);
     }
-    if !cfg.daemon.autostart || spawn_detached().is_err() {
+    if !cfg.daemon.autostart {
+        return None;
+    }
+    // An older rmad still running after an upgrade would make every hook fail open until
+    // its idle timeout: replace it. A *newer* daemon is left alone (this binary is the old one).
+    if let Ok(mut conn) = client.connect() {
+        match conn.request(Op::Ping) {
+            Err(e) => match e.downcast_ref::<VersionMismatch>() {
+                Some(m) if m.daemon < PROTOCOL_VERSION => {
+                    let _ = conn.shutdown_as(m.daemon);
+                    wait_gone(&client);
+                }
+                _ => return None,
+            },
+            Ok(_) => return None, // answered but not ok: leave it
+        }
+    }
+    if spawn_detached().is_err() {
         return None;
     }
     let deadline = Instant::now() + STARTUP_WAIT;
@@ -68,6 +86,14 @@ pub fn connect(cfg: &Config) -> Option<Conn> {
         }
     }
     None
+}
+
+/// Wait (bounded) until the old daemon released its socket.
+fn wait_gone(client: &Client) {
+    let deadline = Instant::now() + STARTUP_WAIT;
+    while Instant::now() < deadline && client.connect().is_ok() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// A [`crate::Sink`] that connects (and autostarts) on the first event, then reuses the
