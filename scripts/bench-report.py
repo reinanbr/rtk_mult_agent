@@ -15,6 +15,7 @@ KEYWORDS = {
     "single": ["blake3", "git status", "cwd"],
     "multi": ["cachebegin", "budget", "mcp"],
     "sessions": ["cachebegin", "budget", "mcp"],
+    "repos": ["context", "chain", "source"],
 }
 
 
@@ -74,8 +75,19 @@ def main(out):
             con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
             cmds = [c or "" for (c,) in con.execute("SELECT final_cmd FROM ledger WHERE tool_name = 'Bash'")]
             con.close()
-            # rma caches single simple commands only; chained calls are never cacheable.
             row["chained_calls"] = sum(any(op in c for op in ("&&", "||", "|", ";")) for c in cmds)
+            # Bash calls reading the dependency (registry path in the command): how many
+            # had a cache lookup and how many were served from it.
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            dep = con.execute(
+                "SELECT COALESCE(SUM(cache_segments),0), COALESCE(SUM(served_segments),0), COUNT(*) "
+                "FROM ledger WHERE tool_name = 'Bash' AND final_cmd LIKE '%/registry/src/%'"
+            ).fetchone()
+            con.close()
+            if workload == "repos":
+                row["dep_calls"], row["dep_lookups"], row["dep_served"] = dep[2], dep[0], dep[1]
+                if dep[0]:
+                    row["dep_hit_rate"] = dep[1] / dep[0]
         cells.setdefault((workload, config), []).append(row)
 
     summary = {}
@@ -114,6 +126,15 @@ def main(out):
                 f"| {n} | {m(c, 'bash_calls', '{:.1f}')} | {m(c, 'chained_calls', '{:.1f}')} "
                 f"| {m(c, 'cache_segments', '{:.1f}')} | {m(c, 'served_segments', '{:.1f}')} | {m(c, 'hit_rate', '{:.0%}')} "
                 f"| {m(c, 'rma_pointer_tokens', '{:,.0f}')} | {m(c, 'rtk_saved_tokens', '{:,.0f}')} |"
+            )
+    dep = [(n, c) for n, c in summary.items() if c.get("dep_calls")]
+    if dep:
+        lines += ["", "Dependency reads (commands on the anyhow sources), repos workload only:", "",
+                  "| rma run | dependency calls | cache lookups | served | hit rate |", "|---|---|---|---|---|"]
+        for n, c in dep:
+            lines.append(
+                f"| {n} | {m(c, 'dep_calls', '{:.1f}')} | {m(c, 'dep_lookups', '{:.1f}')} "
+                f"| {m(c, 'dep_served', '{:.1f}')} | {m(c, 'dep_hit_rate', '{:.0%}')} |"
             )
     open(f"{out}/summary.md", "w").write("\n".join(lines) + "\n")
     print("\n".join(lines))

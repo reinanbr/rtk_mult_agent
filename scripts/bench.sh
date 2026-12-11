@@ -4,10 +4,14 @@
 #
 # Usage: scripts/bench.sh <outdir> [runs per cell, default 3]
 # Env:   MODEL (haiku), RUN_BUDGET_USD (0.40), TOTAL_BUDGET_USD (6), BENCH_COMMIT,
-#        CONFIGS ("none rtk rma"), WORKLOADS ("single multi sessions")
+#        CONFIGS ("none rtk rma"), WORKLOADS ("single multi sessions repos")
 # Workloads: single = one agent; multi = three subagents of one session;
 #            sessions = three independent `claude -p` sessions at once on the same repo
-#            (same questions and instructions as multi), served by one rma daemon.
+#            (same questions and instructions as multi), served by one rma daemon;
+#            repos = three independent sessions at once, each in a DIFFERENT small repo
+#            (its own code, all using the anyhow crate from the local Cargo registry),
+#            served by one rma daemon. Reported on its own row, never pooled with
+#            same-repo numbers.
 # Output: <outdir>/<workload>-<config>-<n>/result.json (+ gain.json for rma),
 #         <outdir>/summary.json and <outdir>/summary.md (scripts/bench-report.py).
 source "$(dirname "$0")/bench-lib.sh"
@@ -18,7 +22,7 @@ RUNS="${2:-3}"
 RUN_BUDGET_USD="${RUN_BUDGET_USD:-0.40}"
 TOTAL_BUDGET_USD="${TOTAL_BUDGET_USD:-6}"
 CONFIGS="${CONFIGS:-none rtk rma}"
-WORKLOADS="${WORKLOADS:-single multi sessions}"
+WORKLOADS="${WORKLOADS:-single multi sessions repos}"
 mkdir -p "$OUT"
 
 SINGLE='In this repository, find where the cache key for shared command results is computed and list which inputs it hashes. Explore with shell commands (git, grep or rg, ls, cat, head). Answer in at most 10 bullet points.'
@@ -28,6 +32,8 @@ SESSION_INTRO='In this repository, begin with `git status` and `git ls-files`, t
 SESSION_QS=('How does the daemon handle a CacheBegin request?'
             'How are per-agent budgets enforced?'
             'How is the MCP server started and which tools does it offer?')
+
+REPOS_Q='This repository uses the anyhow crate; its source is at %s (read-only). Begin with `git ls-files` and read src/main.rs, then explore the anyhow source with shell commands (rg or grep, cat, head, sed -n) and answer in at most 8 bullet points: (1) what this program does with anyhow; (2) how the `Context` trait (`context` / `with_context`) wraps an error inside anyhow; (3) how `Error::chain` walks the chain of causes.'
 
 # rma settings for the benchmark: defaults + map injection into subagents + handoff.
 RMA_EXTRA=$'[map]\ninject = "subagents"\n[handoff]\nenabled = true'
@@ -50,13 +56,13 @@ for n in $(seq 1 "$RUNS"); do
       if [ -s "$d/result.json" ]; then continue; fi   # resumable
       total=$(spent)
       cell_budget=$RUN_BUDGET_USD
-      [ "$w" = sessions ] && cell_budget=$(python3 -c "print(3 * $RUN_BUDGET_USD)")
+      [ "$w" = sessions ] || [ "$w" = repos ] && cell_budget=$(python3 -c "print(3 * $RUN_BUDGET_USD)")
       if python3 -c "import sys; sys.exit(0 if $total + $cell_budget > $TOTAL_BUDGET_USD else 1)"; then
         echo "stop: spent \$$total, next run could pass TOTAL_BUDGET_USD=$TOTAL_BUDGET_USD" >&2
         break 3
       fi
       extra=""; [ "$c" = rma ] && extra="$RMA_EXTRA"
-      new_run "$d" "$c" "$extra"
+      if [ "$w" = repos ]; then new_repos_run "$d" "$c" "$extra" 3; else new_run "$d" "$c" "$extra"; fi
       start=$(date +%s)
       case "$w" in
         single) run_claude "$d" "$RUN_BUDGET_USD" "$SINGLE" ;;
@@ -64,13 +70,17 @@ for n in $(seq 1 "$RUNS"); do
         sessions)
           run_sessions "$d" "$RUN_BUDGET_USD" \
             "$SESSION_INTRO${SESSION_QS[0]}" "$SESSION_INTRO${SESSION_QS[1]}" "$SESSION_INTRO${SESSION_QS[2]}" ;;
+        repos)
+          q=$(printf "$REPOS_Q" "$DEP_SRC")
+          ADD_DIR="$DEP_SRC" SESSION_REPOS=1 run_sessions "$d" "$RUN_BUDGET_USD" "$q" "$q" "$q" ;;
       esac
       if [ "$c" = rma ]; then
         sleep 6   # let RTK rows settle before correlation
         "$RMA_BIN" gain --by-agent --format json > "$d/gain.json" 2>/dev/null || true
+        "$RMA_BIN" gain --by-repo --format json > "$d/gain-repos.json" 2>/dev/null || true
       fi
       echo "$w/$c/$n: $(( $(date +%s) - start ))s, total spent \$$(spent)"
-      rm -rf "$d/repo"
+      rm -rf "$d/repo" "$d"/repo-*
     done
   done
 done
