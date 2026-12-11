@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rma-core",
+    "crates/rma-daemon",
+    "crates/rma-hook",
+    "crates/rma-handoff",
+    "crates/rma-map",
+    "crates/rma-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+repository = "https://github.com/OWNER/rtk_mult_agent"
+publish = false
+
+[workspace.dependencies]
+rma-core = { path = "crates/rma-core" }
+rma-daemon = { path = "crates/rma-daemon" }
+rma-hook = { path = "crates/rma-hook" }
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time", "signal"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wait-timeout = "0.2"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

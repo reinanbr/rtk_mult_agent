@@ -1,0 +1,55 @@
+# rtk_mult_agent configuration.
+# Location: $RMA_CONFIG, else $XDG_CONFIG_HOME/rtk_mult_agent/config.toml,
+# else ~/.config/rtk_mult_agent/config.toml. Every key is optional.
+#
+# Sections marked "(planned)" are documented here so the shape is visible, but are not read
+# yet; they are commented out because unknown keys are rejected.
+
+[daemon]
+# Start rmad automatically when a hook finds no daemon running.
+autostart = true
+# rmad exits after this many idle seconds (0 = never).
+idle_timeout_secs = 1800
+# Hooks give up on the daemon after this long and fail open (the call runs normally).
+request_timeout_ms = 200
+
+[rtk]
+# rtk binary: "rtk" (full edition) or "rtk-oss" (Apache-2.0 only edition), or an absolute path.
+binary = "rtk"
+# If `rtk hook claude` takes longer than this, the command runs without RTK's rewrite.
+hook_timeout_ms = 5000
+
+[ledger]
+enabled = true
+# Record the command text. Set false to keep only sizes, ids and timestamps.
+record_commands = true
+retention_days = 90
+
+# (planned, M2) Shared command cache.
+# [cache]
+# enabled = true
+# scope = "repo"            # "agent" (single-channel) | "session" | "repo" (multi-channel, across sessions)
+# repeat = "pointer"        # same agent re-runs an unchanged command: "pointer" | "full"
+# ttl_secs = 120
+# allow = ["git status", "git log", "git diff", "git show", "ls", "cat", "head", "tail", "wc",
+#          "grep", "rg", "find", "tree"]
+# [[cache.opt_in]]          # test runners / linters: only with explicit inputs
+# command = "cargo clippy"
+# inputs = ["**/*.rs", "Cargo.toml", "Cargo.lock"]
+
+# (planned, M3) Budgets, in estimated tokens of tool output (bytes / 4).
+# [budgets]
+# per_agent_soft = 40000
+# per_agent_hard = 80000
+# per_session_soft = 200000
+# per_session_hard = 400000
+
+# (planned, M4) Subagent handoff.
+# [handoff]
+# max_tokens = 800
+# sections = ["Summary", "Files touched", "Decisions", "Open issues", "Next steps"]
+
+# (planned, M4) Repo map.
+# [map]
+# inject_on = ["SessionStart", "SubagentStart"]
+# max_inject_chars = 9000

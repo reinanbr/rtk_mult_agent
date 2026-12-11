@@ -1,0 +1,468 @@
+//! `rtk_mult_agent` / `rma` command line.
+
+pub mod install;
+pub mod settings;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use install::Scope;
+use rma_core::protocol::{AgentGain, GainQuery, Op};
+use rma_core::{estimate_tokens, Config};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "rtk_mult_agent",
+    version,
+    about = "Token-saving layer for many AI coding agents at once, in front of RTK.\n\
+             Independent project, not affiliated with rtk-ai."
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Hook entry point called by the agent (reads the hook JSON on stdin).
+    Hook {
+        #[arg(value_enum)]
+        agent: HookAgent,
+    },
+    /// Install the hook. Default: this project's .claude/settings.local.json.
+    Init {
+        /// Install in ~/.claude/settings.json instead, replacing RTK's own Bash hook entry.
+        #[arg(long)]
+        global: bool,
+        /// Show what would change, write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Project directory (default: git toplevel of the current directory).
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Print the full resulting settings file (with --dry-run).
+        #[arg(long)]
+        show: bool,
+    },
+    /// Remove the hook and restore what init changed.
+    Uninstall {
+        #[arg(long)]
+        global: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Check rtk, the daemon, the config and every settings file that can run Bash hooks.
+    Doctor,
+    /// Daemon status and ledger totals.
+    Status,
+    /// Per-agent ledger (byte-based estimates).
+    Gain {
+        /// One row per agent (the only grouping so far; accepted for forward compatibility).
+        #[arg(long)]
+        by_agent: bool,
+        /// Only this session.
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
+    /// Control the daemon (rmad).
+    Daemon {
+        #[arg(value_enum)]
+        action: DaemonAction,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum HookAgent {
+    Claude,
+}
+
+#[derive(Clone, Copy, ValueEnum, PartialEq)]
+enum Format {
+    Table,
+    Json,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DaemonAction {
+    Start,
+    Stop,
+    Restart,
+    Status,
+}
+
+/// Entry point shared by the `rtk_mult_agent` and `rma` binaries.
+pub fn main() -> ! {
+    let cli = Cli::parse();
+    let code = match run(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("rtk_mult_agent: {e:#}");
+            1
+        }
+    };
+    std::process::exit(code)
+}
+
+fn run(cli: Cli) -> Result<i32> {
+    match cli.cmd {
+        Cmd::Hook {
+            agent: HookAgent::Claude,
+        } => hook_claude(),
+        Cmd::Init {
+            global,
+            dry_run,
+            project,
+            show,
+        } => {
+            let project = resolve_project(project)?;
+            let plan = install::init(
+                scope(global),
+                &project,
+                &install::our_hook_command(),
+                dry_run,
+            )?;
+            print_plan("init", &plan, dry_run);
+            if dry_run && show {
+                if let Some(c) = &plan.new_content {
+                    println!("--- {} (after)\n{c}", plan.path.display());
+                }
+            }
+            Ok(0)
+        }
+        Cmd::Uninstall {
+            global,
+            dry_run,
+            project,
+        } => {
+            let project = resolve_project(project)?;
+            let plan = install::uninstall(scope(global), &project, dry_run)?;
+            print_plan("uninstall", &plan, dry_run);
+            Ok(0)
+        }
+        Cmd::Doctor => doctor(),
+        Cmd::Status => status(),
+        Cmd::Gain {
+            by_agent: _,
+            session,
+            format,
+        } => gain(session, format),
+        Cmd::Daemon { action } => daemon(action),
+    }
+}
+
+fn scope(global: bool) -> Scope {
+    if global {
+        Scope::Global
+    } else {
+        Scope::Project
+    }
+}
+
+fn resolve_project(p: Option<PathBuf>) -> Result<PathBuf> {
+    let start = match p {
+        Some(p) => p,
+        None => std::env::current_dir()?,
+    };
+    Ok(install::project_root(&start))
+}
+
+fn print_plan(what: &str, plan: &install::Plan, dry_run: bool) {
+    let tag = if dry_run {
+        " (dry run, nothing written)"
+    } else {
+        ""
+    };
+    println!("{what}: {}{tag}", plan.path.display());
+    if plan.changes.is_empty() {
+        println!("  nothing to change");
+    }
+    for c in &plan.changes {
+        println!("  • {c}");
+    }
+    for w in &plan.warnings {
+        println!("  ! {w}");
+    }
+}
+
+fn hook_claude() -> Result<i32> {
+    let mut input = Vec::new();
+    std::io::stdin().read_to_end(&mut input)?;
+    let cfg = Config::load_or_default();
+    let sink = rma_hook::daemon::LazyDaemon::new(&cfg);
+    let out = rma_hook::handle(&input, &cfg, &sink);
+    std::io::stdout().write_all(&out.stdout)?;
+    std::io::stderr().write_all(&out.stderr)?;
+    Ok(out.code)
+}
+
+fn client(cfg: &Config) -> rma_core::client::Client {
+    rma_core::client::Client::new(
+        rma_core::paths::socket_file(),
+        std::time::Duration::from_millis(cfg.daemon.request_timeout_ms.max(1000)),
+    )
+}
+
+fn daemon(action: DaemonAction) -> Result<i32> {
+    let cfg = Config::load_or_default();
+    let c = client(&cfg);
+    let stop = |c: &rma_core::client::Client| -> bool {
+        if !c.ping() {
+            return false;
+        }
+        let _ = c.call(Op::Shutdown);
+        for _ in 0..50 {
+            if !c.ping() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        true
+    };
+    let start = |c: &rma_core::client::Client| -> Result<i32> {
+        if c.ping() {
+            println!("rmad already running ({})", c.socket().display());
+            return Ok(0);
+        }
+        rma_hook::daemon::spawn_detached()
+            .with_context(|| format!("start {}", rma_hook::daemon::rmad_path().display()))?;
+        for _ in 0..50 {
+            if c.ping() {
+                println!("rmad started ({})", c.socket().display());
+                return Ok(0);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        eprintln!(
+            "rmad did not come up; see {}",
+            rma_core::paths::log_file().display()
+        );
+        Ok(1)
+    };
+    match action {
+        DaemonAction::Start => start(&c),
+        DaemonAction::Stop => {
+            println!(
+                "{}",
+                if stop(&c) {
+                    "rmad stopped"
+                } else {
+                    "rmad not running"
+                }
+            );
+            Ok(0)
+        }
+        DaemonAction::Restart => {
+            stop(&c);
+            start(&c)
+        }
+        DaemonAction::Status => match c.call(Op::Ping) {
+            Ok(r) if r.ok => {
+                println!("rmad running: {} ({})", r.data, c.socket().display());
+                Ok(0)
+            }
+            _ => {
+                println!("rmad not running ({})", c.socket().display());
+                Ok(3)
+            }
+        },
+    }
+}
+
+fn load_gain(session: Option<String>) -> Result<Vec<AgentGain>> {
+    let db = rma_core::paths::db_file();
+    if !db.exists() {
+        return Ok(vec![]);
+    }
+    let store = rma_daemon::store::Store::open(&db)?;
+    store.gain(&GainQuery {
+        session_id: session,
+        since_ms: None,
+    })
+}
+
+fn gain(session: Option<String>, format: Format) -> Result<i32> {
+    let rows = load_gain(session)?;
+    if format == Format::Json {
+        let out = serde_json::json!({
+            "estimate": "tokens = bytes / 4 (no tokenizer); output_bytes = what agents received after RTK",
+            "raw_bytes_note": "raw (pre-RTK) bytes are filled from RTK's history.db from M3 on; null = unknown",
+            "agents": rows.iter().map(|r| serde_json::json!({
+                "session_id": r.session_id,
+                "agent": r.agent,
+                "agent_type": r.agent_type,
+                "calls": r.calls,
+                "rtk_rewritten_calls": r.rtk_rewritten_calls,
+                "output_bytes": r.output_bytes,
+                "output_tokens_est": estimate_tokens(r.output_bytes),
+                "raw_bytes": r.raw_bytes,
+                "cache_hits": r.cache_hits,
+                "first_ts_ms": r.first_ts_ms,
+                "last_ts_ms": r.last_ts_ms,
+            })).collect::<Vec<_>>(),
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(0);
+    }
+    if rows.is_empty() {
+        println!("no ledger data yet (is the hook installed? `rtk_mult_agent doctor`)");
+        return Ok(0);
+    }
+    println!(
+        "{:<10} {:<18} {:<16} {:>6} {:>6} {:>10} {:>9} {:>5}",
+        "SESSION", "AGENT", "TYPE", "CALLS", "RTK", "OUT BYTES", "~TOKENS", "HITS"
+    );
+    let (mut calls, mut bytes) = (0, 0);
+    for r in &rows {
+        calls += r.calls;
+        bytes += r.output_bytes;
+        println!(
+            "{:<10} {:<18} {:<16} {:>6} {:>6} {:>10} {:>9} {:>5}",
+            r.session_id.chars().take(8).collect::<String>(),
+            r.agent.chars().take(18).collect::<String>(),
+            r.agent_type
+                .as_deref()
+                .unwrap_or("-")
+                .chars()
+                .take(16)
+                .collect::<String>(),
+            r.calls,
+            r.rtk_rewritten_calls,
+            r.output_bytes,
+            estimate_tokens(r.output_bytes),
+            r.cache_hits
+        );
+    }
+    println!(
+        "total: {calls} Bash calls, {bytes} bytes received (~{} tokens, estimated as bytes/4)",
+        estimate_tokens(bytes)
+    );
+    println!("RTK = calls RTK rewrote. Raw-vs-filtered savings and cache savings arrive in M2/M3.");
+    Ok(0)
+}
+
+fn status() -> Result<i32> {
+    let cfg = Config::load_or_default();
+    let c = client(&cfg);
+    match c.call(Op::Ping) {
+        Ok(r) if r.ok => println!("daemon: running {}", r.data),
+        _ => println!("daemon: not running (starts on the first hook call)"),
+    }
+    let rows = load_gain(None)?;
+    let sessions: std::collections::BTreeSet<_> = rows.iter().map(|r| &r.session_id).collect();
+    let calls: u64 = rows.iter().map(|r| r.calls).sum();
+    let bytes: u64 = rows.iter().map(|r| r.output_bytes).sum();
+    println!(
+        "ledger: {} sessions, {} agents, {calls} Bash calls, ~{} tokens received",
+        sessions.len(),
+        rows.len(),
+        estimate_tokens(bytes)
+    );
+    Ok(0)
+}
+
+fn doctor() -> Result<i32> {
+    let mut problems = 0;
+    let mut check = |ok: bool, msg: String| {
+        println!("{} {msg}", if ok { "ok  " } else { "FAIL" });
+        if !ok {
+            problems += 1;
+        }
+    };
+
+    let cfg_path = rma_core::paths::config_file();
+    let cfg = match Config::load() {
+        Ok(c) => {
+            check(true, format!("config {}", cfg_path.display()));
+            c
+        }
+        Err(e) => {
+            check(false, format!("config {}: {e:#}", cfg_path.display()));
+            Config::default()
+        }
+    };
+
+    match std::process::Command::new(&cfg.rtk.binary)
+        .arg("--version")
+        .output()
+    {
+        Ok(o) if o.status.success() => check(
+            true,
+            format!("rtk: {}", String::from_utf8_lossy(&o.stdout).trim()),
+        ),
+        _ => check(
+            false,
+            format!(
+                "rtk binary `{}` not found: commands will run unfiltered",
+                cfg.rtk.binary
+            ),
+        ),
+    }
+
+    let rmad = rma_hook::daemon::rmad_path();
+    let c = client(&cfg);
+    let up = c.ping();
+    check(
+        up || cfg.daemon.autostart,
+        format!(
+            "daemon {} ({}; autostart={}, rmad={})",
+            if up { "running" } else { "not running" },
+            c.socket().display(),
+            cfg.daemon.autostart,
+            rmad.display()
+        ),
+    );
+
+    let project = install::project_root(&std::env::current_dir()?);
+    let files = [
+        install::claude_config_dir().join("settings.json"),
+        project.join(".claude/settings.json"),
+        project.join(".claude/settings.local.json"),
+    ];
+    let mut ours = vec![];
+    let mut rtk = vec![];
+    for f in &files {
+        let Ok(text) = std::fs::read_to_string(f) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            check(false, format!("{} is not valid JSON", f.display()));
+            continue;
+        };
+        for cmd in settings::bash_pre_hooks(&v) {
+            if settings::is_our_hook(&cmd) {
+                ours.push(f.display().to_string());
+            } else if settings::is_rtk_hook(&cmd) {
+                rtk.push(f.display().to_string());
+            }
+        }
+    }
+    check(
+        !ours.is_empty(),
+        if ours.is_empty() {
+            "rma hook not installed for this project (run `rtk_mult_agent init`)".to_string()
+        } else {
+            format!("rma Bash hook in {}", ours.join(", "))
+        },
+    );
+    if !ours.is_empty() && !rtk.is_empty() {
+        println!(
+            "warn RTK also rewrites Bash in {}: both hooks race (last to finish wins). Output stays correct \
+             because rma includes RTK's rewrite; `rtk_mult_agent init --global` removes the race.",
+            rtk.join(", ")
+        );
+    }
+    println!(
+        "{}",
+        if problems == 0 {
+            "all checks passed"
+        } else {
+            "some checks failed"
+        }
+    );
+    Ok(if problems == 0 { 0 } else { 1 })
+}
