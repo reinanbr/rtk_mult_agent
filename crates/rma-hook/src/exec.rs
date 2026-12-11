@@ -221,12 +221,17 @@ pub fn run(a: &ExecArgs, cfg: &Config) -> i32 {
     let Some(class) = cmdline::cacheable(&logical, &cfg.cache.allow) else {
         return run_direct(&a.argv);
     };
+    let deps = cfg
+        .deps
+        .enabled
+        .then(|| cachekey::DepStores::detect(&cfg.deps));
     let input = KeyInput {
         argv: &a.argv,
         cwd: &cwd,
         class,
         max_dirty_paths: cfg.cache.max_dirty_paths,
         mode: cfg.cache.key_mode,
+        deps: deps.as_ref(),
     };
     let key = cachekey::compute(&input);
     let Some(mut conn) = crate::daemon::connect(cfg) else {

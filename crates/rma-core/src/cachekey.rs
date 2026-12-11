@@ -73,6 +73,216 @@ pub struct KeyInput<'a> {
     pub class: InputClass,
     pub max_dirty_paths: usize,
     pub mode: KeyMode,
+    /// Dependency stores (M7); `None` = off.
+    pub deps: Option<&'a DepStores>,
+}
+
+/// Where dependency sources live (see [`crate::config::DepsConfig`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DepStores {
+    /// Canonical store roots that exist.
+    pub roots: Vec<PathBuf>,
+    pub vendor_dirs: Vec<String>,
+}
+
+/// Pseudo repo for dependency entries: no writer window or epoch ever applies to it (their
+/// key is checked against the files' content at every lookup and after every run).
+pub const DEPS_REPO: &str = "rma:deps";
+
+impl DepStores {
+    pub fn detect(cfg: &crate::config::DepsConfig) -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let env = |k: &str| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let mut c: Vec<PathBuf> = Vec::new();
+        let cargo = env("CARGO_HOME").or_else(|| home.as_ref().map(|h| h.join(".cargo")));
+        if let Some(cargo) = cargo {
+            c.push(cargo.join("registry/src"));
+            c.push(cargo.join("git/checkouts"));
+        }
+        let gopath_mod =
+            env("GOPATH").and_then(|g| std::env::split_paths(&g).next().map(|p| p.join("pkg/mod")));
+        if let Some(m) = env("GOMODCACHE")
+            .or(gopath_mod)
+            .or_else(|| home.as_ref().map(|h| h.join("go/pkg/mod")))
+        {
+            c.push(m);
+        }
+        if let Some(h) = &home {
+            c.push(h.join(".local/share/pnpm/store"));
+            c.push(h.join("Library/pnpm/store"));
+        }
+        for s in &cfg.stores {
+            let p = match (s.strip_prefix("~/"), &home) {
+                (Some(rest), Some(h)) => h.join(rest),
+                _ => PathBuf::from(s),
+            };
+            if p.is_absolute() {
+                c.push(p);
+            }
+        }
+        let mut roots: Vec<PathBuf> = c
+            .into_iter()
+            .filter_map(|p| p.canonicalize().ok())
+            .collect();
+        roots.sort();
+        roots.dedup();
+        Self {
+            roots,
+            vendor_dirs: cfg.vendor_dirs.clone(),
+        }
+    }
+
+    fn in_store(&self, canonical: &Path) -> bool {
+        self.roots.iter().any(|r| canonical.starts_with(r))
+    }
+
+    fn in_vendor_dir(&self, arg: &str, canonical: &Path) -> bool {
+        let has = |p: &Path| {
+            p.components().any(|c| {
+                matches!(c, std::path::Component::Normal(n)
+                    if self.vendor_dirs.iter().any(|v| n == v.as_str()))
+            })
+        };
+        has(Path::new(arg)) && has(canonical)
+    }
+}
+
+/// Programs keyed by content inside dependency stores (no `git`: stores aren't repos).
+const DEP_PROGRAMS: &[&str] = &[
+    "rg", "grep", "egrep", "fgrep", "cat", "head", "tail", "wc", "sed", "read", "diff", "cmp",
+    "jq", "nl", "cut", "sort", "uniq",
+];
+const DEP_KEY_VERSION: &str = "rma-key-dep-v1";
+const MAX_DEP_FILES: usize = 20_000;
+
+/// What a dependency key covers: existing path arguments (files or store directories),
+/// or the cwd when there are none (`rg foo` run inside a store).
+enum DepScope {
+    Args(Vec<(String, PathBuf)>),
+    Cwd(PathBuf),
+}
+
+/// Is this a read of dependency sources only? See [`crate::config::DepsConfig`].
+fn dep_scope(input: &KeyInput, stores: &DepStores) -> Option<DepScope> {
+    let seg = crate::cmdline::Segment {
+        words: input.argv.to_vec(),
+        ..Default::default()
+    };
+    let logical = crate::cmdline::logical_argv(&seg);
+    let prog = crate::cmdline::basename(logical.first()?);
+    if !DEP_PROGRAMS.contains(&prog) {
+        return None;
+    }
+    let recursive_ok = matches!(input.class, InputClass::GitState | InputClass::Recursive);
+    let cwd = input.cwd.canonicalize().ok()?;
+    // Arguments naming something that exists are paths; the rest (patterns, flag values)
+    // are covered by argv alone.
+    let mut paths = Vec::new();
+    for a in logical.iter().skip(1).filter(|a| !a.starts_with('-')) {
+        let p = cwd.join(a);
+        let Ok(canon) = p.canonicalize() else {
+            continue;
+        };
+        let ok = if canon.is_dir() {
+            recursive_ok && stores.in_store(&canon) && !inside_git_repo(&canon)
+        } else {
+            stores.in_store(&canon) || stores.in_vendor_dir(a, &canon)
+        };
+        if !ok {
+            return None;
+        }
+        paths.push((a.clone(), canon));
+    }
+    if !paths.is_empty() {
+        return Some(DepScope::Args(paths));
+    }
+    // No path argument: only `rg`/`grep -r` searching the cwd, itself inside a store.
+    (recursive_ok && matches!(prog, "rg" | "grep" | "egrep" | "fgrep"))
+        .then_some(())
+        .filter(|_| stores.in_store(&cwd) && !inside_git_repo(&cwd))
+        .map(|_| DepScope::Cwd(cwd))
+}
+
+fn inside_git_repo(dir: &Path) -> bool {
+    dir.ancestors().any(|d| d.join(".git").exists())
+}
+
+/// Every file under `dir` (sorted, relative path + content), plus the ignore files of
+/// `dir`'s ancestors (they change what rg searches).
+fn tree_sig(
+    dir: &Path,
+    s: &mut String,
+    budget: &mut u64,
+    files: &mut usize,
+) -> Result<(), KeyError> {
+    for anc in dir.ancestors().skip(1) {
+        for name in [".gitignore", ".ignore", ".rgignore"] {
+            let f = anc.join(name);
+            if f.exists() {
+                let _ = writeln!(s, "I {} {}", f.display(), content_sig(&f, budget)?);
+            }
+        }
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&d)
+            .map_err(|e| KeyError::Io(format!("{}: {e}", d.display())))?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
+        entries.sort();
+        for e in entries.into_iter().rev() {
+            *files += 1;
+            if *files > MAX_DEP_FILES {
+                return Err(KeyError::TooLarge("files in dependency scope"));
+            }
+            let rel = e.strip_prefix(dir).unwrap_or(&e).display().to_string();
+            let sig = content_sig(&e, budget)?;
+            let is_dir = sig.starts_with("d ");
+            let _ = writeln!(s, "T {rel} {sig}");
+            if is_dir {
+                stack.push(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Dependency key: argv, environment, tools, and the content of what is read. No repo
+/// state, no cwd unless the search scope is the cwd.
+fn compute_dep(input: &KeyInput, scope: DepScope) -> Result<CacheKey, KeyError> {
+    let mut s = String::with_capacity(4096);
+    let _ = writeln!(s, "{DEP_KEY_VERSION}");
+    for a in input.argv {
+        let _ = writeln!(s, "A {a}");
+    }
+    common_env_and_tools(input, &mut s)?;
+    let mut budget = MAX_CONTENT_BYTES;
+    let mut files = 0usize;
+    match scope {
+        DepScope::Cwd(cwd) => {
+            let _ = writeln!(s, "C {}", cwd.display());
+            tree_sig(&cwd, &mut s, &mut budget, &mut files)?;
+        }
+        DepScope::Args(paths) => {
+            for (arg, canon) in paths {
+                if canon.is_dir() {
+                    let _ = writeln!(s, "D {arg}");
+                    tree_sig(&canon, &mut s, &mut budget, &mut files)?;
+                } else {
+                    let _ = writeln!(s, "f {arg} {}", content_sig(&canon, &mut budget)?);
+                }
+            }
+        }
+    }
+    Ok(CacheKey {
+        digest: blake3::hash(s.as_bytes()).to_hex().to_string(),
+        repo_root: PathBuf::from(DEPS_REPO),
+    })
 }
 
 /// Programs whose output depends only on file contents and their arguments (no mtimes,
@@ -124,6 +334,7 @@ const ENV_EXACT: &[&str] = &[
     "TZ",
     "HOME",
     "PATH",
+    "RIPGREP_CONFIG_PATH",
 ];
 
 fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, KeyError> {
@@ -280,6 +491,9 @@ fn path_args(argv: &[String], cwd: &Path) -> Vec<(String, PathBuf)> {
 }
 
 pub fn compute(input: &KeyInput) -> Result<CacheKey, KeyError> {
+    if let Some(scope) = input.deps.and_then(|d| dep_scope(input, d)) {
+        return compute_dep(input, scope);
+    }
     if content_eligible(input) {
         return compute_content(input);
     }
@@ -423,6 +637,10 @@ fn common_env_and_tools(input: &KeyInput, s: &mut String) -> Result<(), KeyError
     }
     if let Some(bin) = input.argv.first().and_then(|c| which(c)) {
         let _ = writeln!(s, "B {} {}", bin.display(), stat_sig(&bin));
+    }
+    // ripgrep's config file changes its output (flags, ignores).
+    if let Some(rc) = std::env::var_os("RIPGREP_CONFIG_PATH").filter(|v| !v.is_empty()) {
+        let _ = writeln!(s, "Q {}", stat_sig(Path::new(&rc)));
     }
     for dir in rtk_config_dirs() {
         if dir.is_dir() {
@@ -657,6 +875,7 @@ mod tests {
                 class,
                 max_dirty_paths: 100,
                 mode: KeyMode::Path,
+                deps: None,
             })
             .map(|k| k.digest)
         }
@@ -825,6 +1044,7 @@ mod tests {
             class: InputClass::Listing,
             max_dirty_paths: 10,
             mode: KeyMode::Path,
+            deps: None,
         })
         .unwrap_err();
         assert_eq!(err, KeyError::NotARepo);
@@ -864,6 +1084,7 @@ mod tests {
             class,
             max_dirty_paths: 100,
             mode,
+            deps: None,
         })
         .map(|k| k.digest)
     }
@@ -969,5 +1190,125 @@ mod tests {
             key_at(&wt, "rg fn", c).unwrap(),
             "rg doesn't"
         );
+    }
+
+    fn dep_key(cwd: &Path, line: &str, stores: &DepStores) -> Result<(String, String), KeyError> {
+        let argv: Vec<String> = crate::cmdline::parse(line).segments[0].words.clone();
+        let seg = crate::cmdline::Segment {
+            words: argv.clone(),
+            ..Default::default()
+        };
+        let class = crate::cmdline::cacheable(
+            crate::cmdline::logical_argv(&seg),
+            &crate::config::CacheConfig::default().allow,
+        )
+        .expect("cacheable");
+        compute(&KeyInput {
+            argv: &argv,
+            cwd,
+            class,
+            max_dirty_paths: 100,
+            mode: KeyMode::Path,
+            deps: Some(stores),
+        })
+        .map(|k| (k.digest, k.repo_root.display().to_string()))
+    }
+
+    /// A fake dependency store (not in any git repo) and two unrelated repos.
+    fn store_and_repos() -> (tempfile::TempDir, DepStores, Repo, Repo) {
+        let store = tempfile::tempdir().unwrap();
+        let krate = store.path().join("idx/anyhow-1.0.0/src");
+        std::fs::create_dir_all(&krate).unwrap();
+        std::fs::write(krate.join("lib.rs"), "pub trait Context {}\n").unwrap();
+        std::fs::write(krate.join("error.rs"), "pub struct Error;\n").unwrap();
+        let stores = DepStores {
+            roots: vec![store.path().canonicalize().unwrap()],
+            vendor_dirs: vec!["node_modules".into(), "vendor".into()],
+        };
+        (store, stores, Repo::new(), Repo::new())
+    }
+
+    #[test]
+    fn dependency_reads_are_shared_across_repos_and_follow_content() {
+        let (store, st, a, b) = store_and_repos();
+        let krate = store
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("idx/anyhow-1.0.0");
+        let cat = format!("rtk read {}/src/lib.rs", krate.display());
+        let rg = format!("rtk rg -n Context {}", krate.display());
+        for line in [&cat, &rg] {
+            let ka = dep_key(&a.path(), line, &st).unwrap();
+            let kb = dep_key(&b.path(), line, &st).unwrap();
+            assert_eq!(ka, kb, "different repos, same dependency read: {line}");
+            assert_eq!(ka.1, DEPS_REPO);
+        }
+        // A different repo state doesn't matter...
+        b.write("a.txt", "changed\n");
+        assert_eq!(
+            dep_key(&a.path(), &rg, &st).unwrap(),
+            dep_key(&b.path(), &rg, &st).unwrap()
+        );
+        // ...but the dependency's contents do, including a new file deep in the tree.
+        let before = dep_key(&a.path(), &rg, &st).unwrap();
+        tick();
+        std::fs::write(krate.join("src/lib.rs"), "pub trait Context { fn c(); }\n").unwrap();
+        assert_ne!(dep_key(&a.path(), &rg, &st).unwrap(), before);
+        let before = dep_key(&a.path(), &rg, &st).unwrap();
+        std::fs::create_dir_all(krate.join("src/deep")).unwrap();
+        std::fs::write(krate.join("src/deep/x.rs"), "").unwrap();
+        assert_ne!(dep_key(&a.path(), &rg, &st).unwrap(), before);
+        // Searching from inside the store (cwd scope) works too.
+        let (k, repo) = dep_key(&krate, "rg Context", &st).unwrap();
+        assert_eq!(repo, DEPS_REPO);
+        assert!(!k.is_empty());
+    }
+
+    #[test]
+    fn vendored_files_share_by_content_but_not_vendored_trees() {
+        let (_store, st, a, b) = store_and_repos();
+        for r in [&a, &b] {
+            r.write("node_modules/left-pad/index.js", "module.exports = 1;\n");
+        }
+        let cat = "cat node_modules/left-pad/index.js";
+        assert_eq!(
+            dep_key(&a.path(), cat, &st).unwrap(),
+            dep_key(&b.path(), cat, &st).unwrap()
+        );
+        b.write("node_modules/left-pad/index.js", "module.exports = 2;\n");
+        assert_ne!(
+            dep_key(&a.path(), cat, &st).unwrap(),
+            dep_key(&b.path(), cat, &st).unwrap()
+        );
+        // A recursive search in a repo's vendored tree obeys the repo's ignores: path mode.
+        let (_, repo) =
+            dep_key(&a.path(), "rg exports node_modules/left-pad", &st).unwrap_or_default();
+        assert_ne!(repo, DEPS_REPO);
+    }
+
+    #[test]
+    fn not_dependency_reads_fall_back_to_repo_keys() {
+        let (store, st, a, _b) = store_and_repos();
+        let krate = store
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("idx/anyhow-1.0.0");
+        let mixed = format!("rg Context {} src", krate.display());
+        // Not a dependency key (path mode may then refuse it altogether: also fine).
+        let not_dep = |line: &str| dep_key(&a.path(), line, &st).map_or(true, |k| k.1 != DEPS_REPO);
+        assert!(not_dep(&mixed), "repo path mixed in");
+        assert!(
+            not_dep(&format!("ls {}", krate.display())),
+            "ls prints metadata"
+        );
+        // A store inside a git repo: rg would apply that repo's ignore rules.
+        let in_repo = DepStores {
+            roots: vec![a.path()],
+            vendor_dirs: vec![],
+        };
+        let r = dep_key(&a.path(), "rg Context src", &in_repo);
+        assert_ne!(r.map(|k| k.1).unwrap_or_default(), DEPS_REPO);
     }
 }

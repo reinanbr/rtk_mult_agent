@@ -99,3 +99,13 @@ sections = ["Summary", "Files touched", "Decisions", "Open issues", "Next steps"
 [map]
 inject = "off"
 max_chars = 9000
+
+# M7: reads of dependency sources (rg/grep/cat/head/sed -n/... on files inside these
+# stores) are keyed by the CONTENT of what is read, not by the repo, so sessions working in
+# different repos share them. Detected: Cargo registry sources and git checkouts, the Go
+# module cache, the pnpm store. Single files under vendor_dirs inside a repo are
+# content-keyed too (recursive searches there follow the repo's ignores: repo-keyed).
+[deps]
+enabled = true
+stores = []
+vendor_dirs = ["vendor", "node_modules", "third_party"]

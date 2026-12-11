@@ -813,3 +813,50 @@ fn content_mode_shares_between_worktrees_and_a_write_invalidates() {
     h.hook(&bash_event("PostToolUse", "s1", &a, "make", "w1"));
     assert!(!hit(&h.sh(&exec_in("s2", "main", "t5", cat), &b, None)));
 }
+
+#[test]
+fn dependency_reads_are_shared_between_sessions_in_different_repos() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = repo(&tmp.path().join("a").tap_mkdir());
+    let b = repo(&tmp.path().join("b").tap_mkdir());
+    let store = tmp.path().join("store/idx/somecrate-1.0.0/src");
+    std::fs::create_dir_all(&store).unwrap();
+    let body: String = (0..50).map(|i| format!("pub fn f{i}() {{}}\n")).collect();
+    std::fs::write(store.join("lib.rs"), &body).unwrap();
+    let h = Harness::with_config(
+        "/nonexistent",
+        &format!(
+            "[deps]\nstores = [\"{}\"]\n",
+            tmp.path().join("store").display()
+        ),
+    );
+    let hit = |o: &std::process::Output| text(o).starts_with("[rma cache hit");
+    let cat = format!("cat {}", store.join("lib.rs").display());
+
+    let first = h.sh(&exec_in("s1", "main", "t1", &cat), &a, None);
+    assert!(!hit(&first));
+    assert_eq!(text(&first), body);
+    let other = h.sh(&exec_in("s2", "main", "t2", &cat), &b, None);
+    assert!(hit(&other), "another session in another repo: shared");
+    assert!(text(&other).ends_with(&body));
+
+    // A write in repo a doesn't touch dependency entries; a change to the file does.
+    h.hook(&bash_event("PreToolUse", "s1", &a, "make", "w1"));
+    h.hook(&bash_event("PostToolUse", "s1", &a, "make", "w1"));
+    assert!(hit(&h.sh(&exec_in("s3", "main", "t3", &cat), &b, None)));
+    std::fs::write(store.join("lib.rs"), "changed\n").unwrap();
+    let after = h.sh(&exec_in("s3", "main", "t4", &cat), &b, None);
+    assert!(!hit(&after));
+    assert_eq!(text(&after), "changed\n");
+}
+
+trait TapMkdir {
+    fn tap_mkdir(self) -> Self;
+}
+
+impl TapMkdir for PathBuf {
+    fn tap_mkdir(self) -> Self {
+        std::fs::create_dir_all(&self).unwrap();
+        self
+    }
+}

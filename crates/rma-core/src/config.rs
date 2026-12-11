@@ -16,6 +16,33 @@ pub struct Config {
     pub budgets: BudgetConfig,
     pub handoff: HandoffConfig,
     pub map: MapConfig,
+    pub deps: DepsConfig,
+}
+
+/// M7: reads inside dependency stores are keyed by the content of the files read, not by
+/// the repo, so sessions in different repos share them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DepsConfig {
+    pub enabled: bool,
+    /// Extra store directories (absolute; `~/` allowed). Detected automatically: Cargo
+    /// registry sources and git checkouts, the Go module cache, the pnpm store.
+    pub stores: Vec<String>,
+    /// Directory names that hold vendored dependencies inside a repo. Only single files
+    /// under them are content-keyed (a recursive search there obeys the repo's ignores).
+    pub vendor_dirs: Vec<String>,
+}
+
+impl Default for DepsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            stores: vec![],
+            vendor_dirs: ["vendor", "node_modules", "third_party"]
+                .map(String::from)
+                .to_vec(),
+        }
+    }
 }
 
 /// F4: keep subagent reports short. When a subagent's final report is longer than
