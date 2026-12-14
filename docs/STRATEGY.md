@@ -69,6 +69,12 @@ lean-ctx (yvgude/lean-ctx), caveman (JuliusBrussee/caveman), claude-token-effici
 6. **Secret redaction before anything enters the shared store** (tokenade, lean-ctx). Shared caches widen who sees an output, so this matters more for us.
 7. **Structured handoff bus** (lean-ctx `ctx_handoff`, experimental there). Ours goes through MCP plus enforcement (§5).
 
+**Their published claims (not our measurements):** squeez reports 91.2% from a chars/4
+replay; caveman 42.9% through its proxy; tokenade "39% cheaper"; claude-token-efficient
+measured itself at about 4% for haiku. Three of these tools wrote outside the sandbox we
+gave them when we tried to benchmark them (README, "Lessons learned while benchmarking"),
+so we don't run them on a developer machine any more.
+
 **Avoid:**
 - Lossy rewriting of `Read` results without proving `Edit` still works. RTK itself adds a "re-read before Edit" note when it converts a Read.
 - Folding old tool output mid-conversation (caveman trim-2): it changes the prefix and kills the prompt cache.

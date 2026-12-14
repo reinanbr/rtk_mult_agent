@@ -213,6 +213,85 @@ This is a separate scenario; its numbers are never pooled with the same-repo one
   the real hook). The cross-repo API map wasn't exercised: these repos depend on a
   registry crate, not on another local repo.
 
+## Lessons learned while benchmarking (December 2026)
+
+The v0.2.0 comparison against RTK and other token-saving tools went wrong several times
+before it produced numbers worth publishing. What happened, and what we changed, so
+others can avoid the same mistakes.
+
+### 1. The benchmark found a bug that hid every cross-agent cache hit
+
+In the first comparison runs, rma served **0 of 31** cache lookups between subagents.
+Subagents run read-only commands as chains (`git status && git ls-files | head -100 &&
+rg …`). The hook wraps each segment as `rma exec … -- <cmd>`, but the PostToolUse handler
+only recognised a *single* `rma exec`. It took every wrapped chain for a write and bumped
+the repo's cache epoch when the call finished, which threw away everything stored so far.
+The fix judges each segment by the command inside `rma exec … --`. A regression test now
+replays the sequence the benchmark hit: agent A's chain, A's PostToolUse, then agent B
+expecting a hit. After the fix, live runs show hits between subagents and between
+independent sessions.
+
+**Lesson:** unit tests passed because each one checked a single step. The bug only showed
+up end to end (Pre → run → Post → another agent). Test whole hook sequences, not single
+events.
+
+### 2. Other tools' installers wrote outside the sandbox we gave them
+
+To compare fairly, each tool's installer ran with `HOME`, `XDG_*` and the working directory
+pointing at a throwaway directory. Its hooks were then copied into the benchmark clone's
+project settings only. That was not enough. These versions wrote into the **real** home
+directory or into the current directory anyway:
+
+| Tool (version) | What it wrote outside the sandbox |
+|---|---|
+| tokenade-cli 2.0.17 (git `93acbd34`) | appended ~4 KB of instructions to `~/.claude/CLAUDE.md` and `~/.copilot/copilot-instructions.md` (keeping `*.tokenade-original` backups); created `~/.cursor/rules/tokenade.mdc`, `~/.cline/rules/tokenade.md`, `~/.tokenade/` |
+| squeez 1.50.0 | `~/.claude/squeez/` (session data, written by its hooks at run time) |
+| lean-ctx 3.12.19 | when run from the project directory: `.claude/settings.local.json` (its hooks, live in the developer's own session at once), `AGENTS.md`, `LEAN-CTX.md`; at run time `~/.local/share/lean-ctx`, `~/.local/state/lean-ctx` |
+
+Everything was restored from the tools' own backups or moved aside. We are not saying this
+was intended: these tools are meant to be installed globally, and they probably find the
+home directory without reading `$HOME`. It still means that **installing a tool
+"temporarily" for a comparison can change every later Claude Code session on the
+machine**.
+
+**Lesson:** run third-party agent tooling only in a container or VM, and diff the real
+`~/.claude`, `~/.copilot`, `~/.cursor`, `~/.cline` and `~/.local` before and after. We no
+longer run these three tools on a developer machine. Their published numbers are listed
+in [docs/STRATEGY.md](docs/STRATEGY.md) as *their claims*, not our measurements.
+
+### 3. A changed environment can masquerade as a result
+
+The tokenade edit to `~/.claude/CLAUDE.md` added ~1.7K tokens to the system context of
+**every** later `claude -p` run, whatever the configuration. rma's cells were re-run after
+a fix, so all of them ran in the heavier environment, while most of RTK's ran before the
+edit. The report showed rma paying a constant +1.2K tokens per request. That looked like
+rma overhead, but it was not. The clue was the size of the *first* request of each run:
+18.3K tokens in early rounds and 20.0K in later ones, **for every configuration**.
+
+**Lessons:**
+- Interleave configurations within each round, never re-run one configuration alone later.
+- Record and compare the first-request context size per run: it must not drift.
+- When the baseline moves, look at instruction files (`CLAUDE.md`, rules) first.
+
+The polluted results were discarded. The published comparison was re-run from scratch,
+interleaved, in the restored environment.
+
+### 4. Where the tokens actually go
+
+Transcripts of the runs (main agent and subagents) show that **tool output is only a few
+percent of the tokens**: about 6K tokens per run, against 250K–600K tokens of context
+re-read over all requests. The system prompt and history are re-sent on every turn, so
+the number of requests dominates, followed by what stays in the context (subagent reports,
+injected maps). Two consequences for rma:
+
+- The full repo map (~1.6K tokens) injected into every agent cost more than it saved: it
+  rides along in every request. It is now off by default. Instead, rma injects a one-line
+  orientation (branch, working-tree state, top-level layout) that saves the first
+  `git status`/`ls` call.
+- rma now injects a short note at agent start: batch independent read-only commands into
+  one call, and keep subagent reports to what the caller needs (`[guidance]`, on by
+  default).
+
 ## Roadmap
 
 | Milestone | Content | State |
