@@ -37,25 +37,22 @@ pub fn human_age(ms: i64) -> String {
     }
 }
 
+/// Who produced a cached output, as short as possible: the header is re-sent with the
+/// agent's context on every later turn.
 fn who(e: &CachedOutput, same_agent: bool, session: &str) -> String {
     if same_agent {
-        return "your own identical run".into();
+        return "your earlier run".into();
     }
     // Another session (another terminal, possibly another repo): its agent names mean
     // nothing here.
     if e.producer_session != session {
-        return "another session's identical run".into();
+        return "another session".into();
     }
-    let ty = e
-        .producer_agent_type
-        .as_deref()
-        .map(|t| format!(" ({t})"))
-        .unwrap_or_default();
     if e.producer_agent == rma_core::agent::MAIN_AGENT {
-        format!("the main agent's identical run{ty}")
+        "main agent".into()
     } else {
         let short: String = e.producer_agent.chars().take(8).collect();
-        format!("agent {short}{ty}'s identical run")
+        format!("agent {short}")
     }
 }
 
@@ -79,12 +76,12 @@ pub fn render_hit(
     }
     let header = if waited {
         format!(
-            "[rma cache hit: reused {} that was in progress]\n",
+            "[rma cache hit: {}, run in progress]\n",
             who(e, same_agent, session)
         )
     } else {
         format!(
-            "[rma cache hit: same output as {} {age} ago]\n",
+            "[rma cache hit: {}, {age} ago]\n",
             who(e, same_agent, session)
         )
     };
@@ -178,7 +175,9 @@ fn tee(mut src: impl Read, mut dst: impl Write, cap: usize) -> (Vec<u8>, bool) {
 }
 
 /// Run the command, streaming its output to ours while keeping a copy for the cache.
-fn run_capture(argv: &[String], cap: usize) -> Result<Captured, i32> {
+/// `echo`: stream the output to our stdout/stderr while capturing (the normal case).
+/// Without it nothing is printed and everything is kept (`cap` should then be unbounded).
+fn run_capture(argv: &[String], cap: usize, echo: bool) -> Result<Captured, i32> {
     let start = Instant::now();
     let mut child = Command::new(&argv[0])
         .args(&argv[1..])
@@ -188,8 +187,17 @@ fn run_capture(argv: &[String], cap: usize) -> Result<Captured, i32> {
         .map_err(|e| spawn_error(&argv[0], &e))?;
     let so = child.stdout.take().expect("piped");
     let se = child.stderr.take().expect("piped");
-    let t_out = std::thread::spawn(move || tee(so, std::io::stdout(), cap));
-    let t_err = std::thread::spawn(move || tee(se, std::io::stderr(), cap));
+    let (t_out, t_err) = if echo {
+        (
+            std::thread::spawn(move || tee(so, std::io::stdout(), cap)),
+            std::thread::spawn(move || tee(se, std::io::stderr(), cap)),
+        )
+    } else {
+        (
+            std::thread::spawn(move || tee(so, std::io::sink(), cap)),
+            std::thread::spawn(move || tee(se, std::io::sink(), cap)),
+        )
+    };
     let (stdout, t1) = t_out.join().unwrap_or_default();
     let (stderr, t2) = t_err.join().unwrap_or_default();
     let status = child.wait().map_err(|e| spawn_error(&argv[0], &e))?;
@@ -200,6 +208,63 @@ fn run_capture(argv: &[String], cap: usize) -> Result<Captured, i32> {
         duration_ms: start.elapsed().as_millis() as u64,
         truncated: t1 || t2,
     })
+}
+
+/// `git ls-files [pathspec…]` whose output goes straight to the agent (not into a pipe):
+/// the same paths grouped by directory, one line per directory. RTK leaves this command
+/// alone, and agents often list a whole repo with it. Lossless: every path is still
+/// there. `None` when it wouldn't help or can't be done unambiguously (few lines, paths
+/// with whitespace or git's quoting).
+pub fn compact_listing(argv: &[String], stdout: &[u8]) -> Option<Vec<u8>> {
+    if !is_ls_files(argv) {
+        return None;
+    }
+    let text = std::str::from_utf8(stdout).ok()?;
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() < 12
+        || !text.ends_with('\n')
+        || lines
+            .iter()
+            .any(|l| l.is_empty() || l.starts_with('"') || l.contains(char::is_whitespace))
+    {
+        return None;
+    }
+    let mut out = format!(
+        "[rma: the {} paths of git ls-files, grouped by directory]\n",
+        lines.len()
+    );
+    let mut current: Option<&str> = None;
+    for path in &lines {
+        let (dir, file) = match path.rsplit_once('/') {
+            Some((d, f)) => (d, f),
+            None => ("", *path),
+        };
+        if current != Some(dir) {
+            if current.is_some() {
+                out.push('\n');
+            }
+            out.push_str(if dir.is_empty() { "." } else { dir });
+            out.push_str("/:");
+            current = Some(dir);
+        }
+        out.push(' ');
+        out.push_str(file);
+    }
+    out.push('\n');
+    (out.len() < stdout.len()).then(|| out.into_bytes())
+}
+
+/// `git ls-files` with only pathspecs (no options: they change what is printed).
+fn is_ls_files(argv: &[String]) -> bool {
+    let seg = Segment {
+        words: argv.to_vec(),
+        ..Default::default()
+    };
+    let logical = cmdline::logical_argv(&seg);
+    logical.len() >= 2
+        && cmdline::basename(&logical[0]) == "git"
+        && logical[1] == "ls-files"
+        && logical[2..].iter().all(|a| !a.starts_with('-'))
 }
 
 fn emit(stdout: &[u8], stderr: &[u8]) {
@@ -317,6 +382,12 @@ pub fn run(a: &ExecArgs, cfg: &Config) -> i32 {
             waited,
             same_agent,
         }) => {
+            let mut entry = entry;
+            if !a.piped && !pointer {
+                if let Some(c) = compact_listing(&a.argv, &unb64(&entry.stdout_b64)) {
+                    entry.stdout_b64 = b64(&c);
+                }
+            }
             let (mut out, mut err) = render_hit(&entry, pointer, waited, same_agent, &a.session);
             if a.piped {
                 // Keep the consumer's input identical to the real output; the header
@@ -330,10 +401,17 @@ pub fn run(a: &ExecArgs, cfg: &Config) -> i32 {
         }
         Some(CacheReply::Lead) => {
             let cap = cfg.cache.max_output_bytes.min(usize::MAX as u64) as usize;
-            let c = match run_capture(&a.argv, cap) {
+            // A listing we may compact is captured silently and printed afterwards.
+            let compactable = !a.piped && is_ls_files(&a.argv);
+            let limit = if compactable { usize::MAX } else { cap };
+            let c = match run_capture(&a.argv, limit, !compactable) {
                 Ok(c) => c,
                 Err(code) => return code, // CacheEnd not sent: daemon releases waiters.
             };
+            if compactable {
+                let shown = compact_listing(&a.argv, &c.stdout);
+                emit(shown.as_deref().unwrap_or(&c.stdout), &c.stderr);
+            }
             let key_after = cachekey::compute(&input).ok().map(|k| k.digest);
             let storable = storable_exit(&a.argv, c.code)
                 && !c.truncated
@@ -380,19 +458,17 @@ mod tests {
             "s",
         );
         let out = String::from_utf8(out).unwrap();
-        assert!(out.starts_with(
-            "[rma cache hit: same output as agent aed1bdbd (Explore)'s identical run 42s ago]\n"
-        ));
+        assert!(out.starts_with("[rma cache hit: agent aed1bdbd, 42s ago]\n"));
         assert!(out.ends_with("clean\n"));
         assert_eq!(err, b"warn\n");
         let (out, _) = render_hit(&entry("main", None, "x"), false, true, false, "s");
         assert!(String::from_utf8(out)
             .unwrap()
-            .contains("the main agent's identical run that was in progress"));
+            .contains("[rma cache hit: main agent, run in progress]"));
         let (out, _) = render_hit(&entry("main", None, "x"), false, false, false, "other");
-        assert!(String::from_utf8(out).unwrap().starts_with(
-            "[rma cache hit: same output as another session's identical run 42s ago]"
-        ));
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .starts_with("[rma cache hit: another session, 42s ago]"));
     }
 
     #[test]
@@ -445,5 +521,45 @@ mod tests {
         assert_eq!(human_age(0), "0s");
         assert_eq!(human_age(61_000), "1m");
         assert_eq!(human_age(3_720_000), "1h2m");
+    }
+
+    #[test]
+    fn ls_files_listing_is_grouped_losslessly() {
+        let argv: Vec<String> = ["git", "ls-files"].map(String::from).to_vec();
+        let mut paths: Vec<String> = vec!["Cargo.toml".into(), "README.md".into()];
+        for i in 0..10 {
+            paths.push(format!("crates/rma-core/src/module_{i}.rs"));
+        }
+        for i in 0..6 {
+            paths.push(format!("crates/rma-daemon/src/part_{i}.rs"));
+        }
+        paths.push("docs/ARCHITECTURE.md".into());
+        let raw = format!("{}\n", paths.join("\n"));
+        let out = String::from_utf8(compact_listing(&argv, raw.as_bytes()).unwrap()).unwrap();
+        assert!(out.len() < raw.len());
+        assert!(out.starts_with("[rma: the 19 paths of git ls-files, grouped by directory]\n"));
+        assert!(out.contains("\n./: Cargo.toml README.md\n"));
+        assert!(out.contains("\ncrates/rma-daemon/src/: part_0.rs part_1.rs"));
+        // Every path can be rebuilt.
+        let mut rebuilt = Vec::new();
+        for line in out.lines().skip(1) {
+            let (dir, files) = line.split_once("/: ").unwrap();
+            for f in files.split(' ') {
+                rebuilt.push(if dir == "." {
+                    f.to_string()
+                } else {
+                    format!("{dir}/{f}")
+                });
+            }
+        }
+        assert_eq!(rebuilt, paths);
+        // Not compacted: options, few lines, ambiguous names, other commands.
+        let opt: Vec<String> = ["git", "ls-files", "-s"].map(String::from).to_vec();
+        assert!(compact_listing(&opt, raw.as_bytes()).is_none());
+        assert!(compact_listing(&argv, b"a\nb\n").is_none());
+        let spaced = raw.replace("docs/ARCHITECTURE.md", "docs/A file.md");
+        assert!(compact_listing(&argv, spaced.as_bytes()).is_none());
+        let ls: Vec<String> = ["ls", "-R"].map(String::from).to_vec();
+        assert!(compact_listing(&ls, raw.as_bytes()).is_none());
     }
 }

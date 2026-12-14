@@ -313,10 +313,7 @@ fn exec_miss_then_cross_agent_hit_then_pointer_then_invalidation() {
 
     let second = h.sh(&exec_line("b", "t2", "ls"), &r, None);
     let out = text(&second);
-    assert!(
-        out.starts_with("[rma cache hit: same output as agent a's identical run"),
-        "{out}"
-    );
+    assert!(out.starts_with("[rma cache hit: agent a, "), "{out}");
     assert!(out.ends_with(&body), "hit = header + identical output");
 
     let third = h.sh(&exec_line("a", "t3", "ls"), &r, None);
@@ -398,7 +395,10 @@ fn exec_in_flight_dedup() {
     let runs = std::fs::read_to_string(&counter).unwrap();
     assert_eq!(runs.lines().count(), 1, "command ran once");
     let b = text(&outs[1]);
-    assert!(b.starts_with("[rma cache hit: reused agent a"), "{b}");
+    assert!(
+        b.starts_with("[rma cache hit: agent a, run in progress]"),
+        "{b}"
+    );
     assert!(b.ends_with(&text(&outs[0])));
 }
 
@@ -438,9 +438,7 @@ fn real_rtk_wrapped_command_end_to_end() {
         "a miss is exactly rtk's output"
     );
     let second = h.sh(&cmd.replace("--agent main", "--agent sub2"), &r, None);
-    assert!(
-        text(&second).starts_with("[rma cache hit: same output as the main agent's identical run")
-    );
+    assert!(text(&second).starts_with("[rma cache hit: main agent, "));
     assert!(text(&second).ends_with(&text(&direct)));
 }
 
@@ -1050,4 +1048,47 @@ fn finished_wrapped_chain_keeps_the_cache_for_other_agents() {
     assert!(!first.contains("[rma cache hit"), "{first}");
     let second = run("b", "t2");
     assert!(second.contains("[rma cache hit"), "{second}");
+}
+
+/// `git ls-files` straight to the agent is grouped by directory (lossless); piped into
+/// another command it stays byte for byte what git printed.
+#[test]
+fn ls_files_is_compacted_for_the_agent_but_not_for_a_pipe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    for d in ["crates/core/src", "crates/daemon/src"] {
+        std::fs::create_dir_all(r.join(d)).unwrap();
+        for i in 0..8 {
+            std::fs::write(r.join(format!("{d}/module_number_{i}.rs")), "x").unwrap();
+        }
+    }
+    git(&r, &["add", "."]);
+    let raw = Command::new("git")
+        .args(["ls-files"])
+        .current_dir(&r)
+        .output()
+        .unwrap()
+        .stdout;
+    let h = Harness::with_config("/nonexistent", "");
+
+    let first = text(&h.sh(&exec_line("a", "t1", "git ls-files"), &r, None));
+    assert!(
+        first.starts_with("[rma: the 56 paths of git ls-files, grouped by directory]\n"),
+        "{first}"
+    );
+    assert!(first.contains("\ncrates/core/src/: module_number_0.rs module_number_1.rs"));
+    assert!(first.len() < raw.len());
+
+    let second = text(&h.sh(&exec_line("b", "t2", "git ls-files"), &r, None));
+    assert!(second.starts_with("[rma cache hit: agent a, "), "{second}");
+    assert!(second.contains("\n[rma: the 56 paths of git ls-files"));
+
+    let piped = h.sh(
+        &format!(
+            "{RMA} exec --session sess-1 --agent c --tool-use t3 --piped -- git ls-files | cat"
+        ),
+        &r,
+        None,
+    );
+    assert_eq!(piped.stdout, raw, "a consumer sees git's own output");
 }

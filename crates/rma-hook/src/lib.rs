@@ -153,15 +153,13 @@ fn json_out(v: Value) -> HookOutput {
 }
 
 /// Main agent: what the notes ask for (see [`rma_core::config::GuidanceConfig`]).
-pub const MAIN_GUIDANCE: &str = "[rma] Each turn re-sends your whole context: put independent \
-read-only commands in one call (`a && b`, or parallel calls) instead of one per turn. Answer \
-directly, without recapping the task or narrating steps.";
+pub const MAIN_GUIDANCE: &str = "[rma] Every turn re-sends your whole context: batch \
+independent read-only commands into one call. Answer directly, no recap.";
 
 /// Subagents: their final report stays in the caller's context for the rest of the session.
-pub const SUBAGENT_GUIDANCE: &str = "[rma] Your final report goes into another agent's context: \
-return only what it needs (findings, file:line, short excerpts), no task recap or step \
-narration. Each turn re-sends your whole context: put independent read-only commands in one \
-call instead of one per turn.";
+pub const SUBAGENT_GUIDANCE: &str = "[rma] Your report stays in the caller's context: give \
+only findings (file:line, short excerpts), no recap. Every turn re-sends your whole context: \
+batch independent read-only commands into one call.";
 
 /// Context for a starting agent: guidance, then the repo map (if injected) or a one-line
 /// orientation. Capped below Claude Code's 10,000-char limit for injected context.
