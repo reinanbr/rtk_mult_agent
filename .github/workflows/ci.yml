@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -31,9 +31,21 @@ jobs:
       - name: install rtk-oss (Apache-2.0 edition) for integration tests
         # Integration tests run against the real rtk binary when it is on PATH.
         # Best effort: if the install fails, those tests print SKIP.
+        if: runner.os != 'Windows'
         continue-on-error: true
+        shell: bash
         run: |
           curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/develop/install.sh | RTK_EDITION=oss sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: test (with rtk if installed)
+        if: runner.os != 'Windows'
         run: cargo test --workspace -- --nocapture
+
+  package:
+    # Same check `cargo publish` runs, without uploading.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo publish --workspace --dry-run
