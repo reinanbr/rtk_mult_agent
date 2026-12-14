@@ -104,6 +104,43 @@ fn items(l: Lang, text: &str) -> Vec<(usize, String)> {
     out
 }
 
+/// Names of the public items of a source file (for the repo map), in order, deduplicated.
+/// `None` for unsupported languages and test files.
+pub(crate) fn names(path: &str, text: &str) -> Option<Vec<String>> {
+    static NAME: OnceLock<Regex> = OnceLock::new();
+    let re = NAME.get_or_init(|| {
+        Regex::new(
+            r"(?:\b(?:fn|struct|enum|trait|type|const|static|mod|union|class|interface|def|function\*?|let|var|namespace)\s+|macro_rules!\s*|^func\s+\([^)]*\)\s*|^func\s+)([A-Za-z_][A-Za-z0-9_]*)",
+        )
+        .expect("valid pattern")
+    });
+    let l = lang(path)?;
+    let mut out: Vec<String> = Vec::new();
+    for (_, sig) in items(l, text) {
+        let Some(c) = re.captures(&sig) else { continue };
+        let Some(n) = c.get(1) else { continue };
+        let n = n.as_str().to_string();
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    Some(out)
+}
+
+/// Is this a test file or a file under a test directory (any language)?
+pub(crate) fn is_test_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    path.split('/')
+        .any(|c| matches!(c, "tests" | "test" | "__tests__" | "spec" | "specs"))
+        || name.ends_with("_test.go")
+        || name.ends_with("_test.py")
+        || name.ends_with("_spec.rb")
+        || name.contains(".test.")
+        || name.contains(".spec.")
+        || (name.starts_with("test_") && name.ends_with(".py"))
+        || (name.ends_with("Test.java") || name.ends_with("Tests.cs"))
+}
+
 /// A declaration's first line, without its body.
 fn sig(line: &str) -> String {
     let mut s = line.trim_end();
@@ -283,6 +320,20 @@ mod tests {
             .map(|(_, s)| s)
             .collect();
         assert_eq!(got, ["def public(a)", "class Thing"]);
+    }
+
+    #[test]
+    fn item_names() {
+        let rs = "pub fn alpha(x: u8) {}\npub struct Beta;\npub use x::y;\nimpl Beta {\n    pub fn new() -> Self {}\n}\n";
+        assert_eq!(names("src/a.rs", rs).unwrap(), ["alpha", "Beta", "new"]);
+        let go = "func (s *S) Method() {\nfunc Run() {\ntype Config struct {\n";
+        assert_eq!(names("a.go", go).unwrap(), ["Method", "Run", "Config"]);
+        let ts = "export async function load() {\nexport default class App {\nexport { a };\n";
+        assert_eq!(names("src/x.ts", ts).unwrap(), ["load", "App"]);
+        assert!(names("tests/it.rs", rs).is_none());
+        assert!(names("README.md", "").is_none());
+        assert!(is_test_path("crates/x/tests/a.rs") && is_test_path("pkg/a_test.go"));
+        assert!(!is_test_path("src/testing_utils.rs"));
     }
 
     #[test]

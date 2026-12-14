@@ -90,7 +90,65 @@ pub fn build(root: &Path, max_chars: usize) -> Result<RepoMap> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "repo".into());
-    Ok(render(&name, head.as_deref(), &paths, max_chars))
+    let files = file_info(root, &paths);
+    Ok(render_files(&name, head.as_deref(), &files, max_chars))
+}
+
+/// Source files read for symbols (the rest still get sizes).
+const MAX_SYMBOL_FILES: usize = 3_000;
+/// Source files larger than this are not read for symbols.
+const MAX_SYMBOL_BYTES: u64 = 256 * 1024;
+
+/// What the map shows about one file.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FileInfo {
+    pub path: String,
+    pub bytes: u64,
+    /// Public item names (line-based, see [`api`]); empty when not a source file.
+    pub symbols: Vec<String>,
+    /// A Rust file with an inline `#[cfg(test)]` module.
+    pub inline_tests: bool,
+}
+
+fn file_info(root: &Path, paths: &[String]) -> Vec<FileInfo> {
+    let mut read = 0usize;
+    paths
+        .iter()
+        .map(|p| {
+            let full = root.join(p);
+            let bytes = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
+            let mut f = FileInfo {
+                path: p.clone(),
+                bytes,
+                ..Default::default()
+            };
+            if bytes <= MAX_SYMBOL_BYTES && read < MAX_SYMBOL_FILES {
+                let is_src = p.rsplit_once('.').is_some_and(|(_, e)| {
+                    matches!(
+                        e,
+                        "rs" | "go"
+                            | "ts"
+                            | "tsx"
+                            | "mts"
+                            | "cts"
+                            | "js"
+                            | "jsx"
+                            | "mjs"
+                            | "cjs"
+                            | "py"
+                    )
+                });
+                if is_src {
+                    if let Ok(text) = std::fs::read_to_string(&full) {
+                        read += 1;
+                        f.inline_tests = p.ends_with(".rs") && text.contains("#[cfg(test)]");
+                        f.symbols = api::names(p, &text).unwrap_or_default();
+                    }
+                }
+            }
+            f
+        })
+        .collect()
 }
 
 /// Most maps kept in the shared cache directory (oldest removed first).
@@ -185,7 +243,7 @@ pub fn deps_map(
 /// file. `None` (don't cache) when the state can't be read within the limits.
 fn state_key(root: &Path, kind: &str, max_chars: usize) -> Option<String> {
     let mut h = blake3::Hasher::new();
-    h.update(b"rma-map-v2\0");
+    h.update(b"rma-map-v3\0");
     h.update(kind.as_bytes());
     h.update(b"\0");
     h.update(root.as_os_str().as_encoded_bytes());
@@ -207,9 +265,10 @@ fn state_key(root: &Path, kind: &str, max_chars: usize) -> Option<String> {
         )
         .ok()?;
         h.update(&status);
-        // The API map reads file contents: modified files must change the key, and the
-        // status line of an already-modified file doesn't change when it is edited again.
-        if kind == "api" {
+        // Both maps read file contents (sizes, symbols): modified files must change the
+        // key, and the status line of an already-modified file doesn't change when it is
+        // edited again.
+        {
             for p in dirty_paths(&status) {
                 h.update(p.as_bytes());
                 match std::fs::read(top.join(&p)) {
@@ -300,15 +359,56 @@ fn ext_summary(paths: &[String]) -> String {
         .join(", ")
 }
 
-fn header(name: &str, head: Option<&str>, paths: &[String], level: u8) -> String {
+fn human_size(b: u64) -> String {
+    match b {
+        0..=1023 => format!("{b}B"),
+        1024..=1_048_575 => format!("{}K", b.div_ceil(1024)),
+        _ => format!("{:.1}M", b as f64 / 1_048_576.0),
+    }
+}
+
+/// Files that start a program: binaries, servers, CLIs (path conventions only).
+fn is_entry_point(path: &str) -> bool {
+    let (dir, file) = split(path);
+    let parent = dir.rsplit('/').next().unwrap_or(dir);
+    let grand = dir.rsplit('/').nth(1).unwrap_or("");
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    let ext = file.rsplit_once('.').map_or("", |(_, e)| e);
+    let shallow = dir.matches('/').count() < 3;
+    match ext {
+        "rs" => (file == "main.rs" && parent == "src") || parent == "bin" && grand == "src",
+        "go" => file == "main.go" && (dir.is_empty() || grand == "cmd" || parent == "cmd"),
+        "py" => {
+            matches!(
+                stem,
+                "__main__" | "manage" | "main" | "app" | "wsgi" | "asgi" | "cli"
+            ) && shallow
+        }
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => {
+            matches!(stem, "index" | "main" | "server" | "app" | "cli")
+                && (dir.is_empty() || parent == "src" || parent == "bin")
+                && !dir.contains("node_modules")
+                && shallow
+        }
+        "java" => file == "Main.java" || file == "Application.java",
+        "cs" => file == "Program.cs",
+        _ => false,
+    }
+}
+
+fn header(name: &str, head: Option<&str>, files: &[FileInfo], level: u8) -> String {
     let detail = ["file lists", "per-directory counts", "top-level counts"][level as usize];
+    let total: u64 = files.iter().map(|f| f.bytes).sum();
+    let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
     let mut h = format!(
-        "[rma repo map: {name}, {} files{}; {detail}; ignored files excluded. \
-         Use it to pick files to read instead of listing directories.]\n",
-        paths.len(),
+        "[rma repo map: {name}, {} files, {}{}; {detail}; ignored files excluded. \
+         Use it to pick files to read instead of listing directories. \
+         [NK] = file size when 16K or more.]\n",
+        files.len(),
+        human_size(total),
         head.map(|h| format!(", HEAD {h}")).unwrap_or_default()
     );
-    h.push_str(&format!("types: {}\n", ext_summary(paths)));
+    h.push_str(&format!("types: {}\n", ext_summary(&paths)));
     let keys: Vec<&str> = paths
         .iter()
         .map(String::as_str)
@@ -321,18 +421,54 @@ fn header(name: &str, head: Option<&str>, paths: &[String], level: u8) -> String
     if !keys.is_empty() {
         h.push_str(&format!("key files: {}\n", keys.join(" ")));
     }
+    let entries: Vec<&str> = paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| is_entry_point(p) && !api::is_test_path(p))
+        .collect();
+    if !entries.is_empty() {
+        let more = entries.len().saturating_sub(15);
+        h.push_str(&format!(
+            "entry points: {}",
+            entries[..entries.len().min(15)].join(" ")
+        ));
+        if more > 0 {
+            h.push_str(&format!(" +{more} more"));
+        }
+        h.push('\n');
+    }
+    // Test locations: directories holding test files, with counts.
+    let mut tests: BTreeMap<&str, usize> = BTreeMap::new();
+    for p in paths.iter().filter(|p| api::is_test_path(p)) {
+        *tests.entry(split(p).0).or_default() += 1;
+    }
+    let inline = files.iter().filter(|f| f.inline_tests).count();
+    if !tests.is_empty() || inline > 0 {
+        let mut v: Vec<String> = tests
+            .iter()
+            .take(12)
+            .map(|(d, n)| format!("{} ({n})", dir_label(d)))
+            .collect();
+        if tests.len() > 12 {
+            v.push(format!("+{} dirs", tests.len() - 12));
+        }
+        if inline > 0 {
+            v.push(format!("inline #[cfg(test)] in {inline} .rs files"));
+        }
+        h.push_str(&format!("tests: {}\n", v.join(", ")));
+    }
     h
 }
 
-fn by_dir(paths: &[String], depth: Option<usize>) -> BTreeMap<String, Vec<&str>> {
-    let mut m: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-    for p in paths {
-        let (dir, file) = split(p);
+fn by_dir(files: &[FileInfo], depth: Option<usize>) -> BTreeMap<String, Vec<&FileInfo>> {
+    let mut m: BTreeMap<String, Vec<&FileInfo>> = BTreeMap::new();
+    for f in files {
+        let (dir, _) = split(&f.path);
         let dir = match depth {
             Some(d) => dir.split('/').take(d).collect::<Vec<_>>().join("/"),
             None => dir.to_string(),
         };
-        m.entry(dir).or_default().push(file);
+        m.entry(dir).or_default().push(f);
     }
     m
 }
@@ -345,29 +481,70 @@ fn dir_label(d: &str) -> String {
     }
 }
 
-/// Pure rendering (tested without git).
+/// Files shown with their size.
+const BIG_FILE: u64 = 16 * 1024;
+/// Symbol names listed per file before "+N".
+const SYMBOLS_PER_FILE: usize = 10;
+
+/// Pure rendering from a path list only (no sizes or symbols).
 pub fn render(name: &str, head: Option<&str>, paths: &[String], max_chars: usize) -> RepoMap {
+    let files: Vec<FileInfo> = paths
+        .iter()
+        .map(|p| FileInfo {
+            path: p.clone(),
+            ..Default::default()
+        })
+        .collect();
+    render_files(name, head, &files, max_chars)
+}
+
+/// Pure rendering (tested without git). The directory part degrades in steps to fit;
+/// public symbols are then added per file while room is left.
+pub fn render_files(
+    name: &str,
+    head: Option<&str>,
+    files: &[FileInfo],
+    max_chars: usize,
+) -> RepoMap {
     let attempts: [(u8, Option<usize>); 4] = [(0, None), (1, None), (2, Some(2)), (2, Some(1))];
     let mut last = String::new();
     for (level, depth) in attempts {
-        let mut t = header(name, head, paths, level);
-        for (dir, files) in by_dir(paths, depth) {
+        let mut t = header(name, head, files, level);
+        for (dir, fs) in by_dir(files, depth) {
+            let size: u64 = fs.iter().map(|f| f.bytes).sum();
+            let size = if size > 0 {
+                format!(" [{}]", human_size(size))
+            } else {
+                String::new()
+            };
             if level == 0 {
-                let shown: Vec<&str> = files.iter().take(PER_DIR).copied().collect();
-                let more = files.len().saturating_sub(PER_DIR);
-                t.push_str(&format!("{} {}", dir_label(&dir), shown.join(" ")));
+                let shown: Vec<String> = fs
+                    .iter()
+                    .take(PER_DIR)
+                    .map(|f| {
+                        let (_, file) = split(&f.path);
+                        if f.bytes >= BIG_FILE {
+                            format!("{file}[{}]", human_size(f.bytes))
+                        } else {
+                            file.to_string()
+                        }
+                    })
+                    .collect();
+                let more = fs.len().saturating_sub(PER_DIR);
+                t.push_str(&format!("{}{size} {}", dir_label(&dir), shown.join(" ")));
                 if more > 0 {
                     t.push_str(&format!(" +{more} more"));
                 }
                 t.push('\n');
             } else {
-                t.push_str(&format!("{} ({})\n", dir_label(&dir), files.len()));
+                t.push_str(&format!("{} ({}){size}\n", dir_label(&dir), fs.len()));
             }
         }
         if t.len() <= max_chars {
+            add_symbols(&mut t, files, max_chars);
             return RepoMap {
                 text: t,
-                files: paths.len(),
+                files: files.len(),
                 level,
             };
         }
@@ -383,8 +560,46 @@ pub fn render(name: &str, head: Option<&str>, paths: &[String], max_chars: usize
     text.push_str(note);
     RepoMap {
         text,
-        files: paths.len(),
+        files: files.len(),
         level: 2,
+    }
+}
+
+/// Append `path: Name Name +N` lines while they fit, then say how many were left out.
+fn add_symbols(t: &mut String, files: &[FileInfo], max_chars: usize) {
+    let with: Vec<&FileInfo> = files.iter().filter(|f| !f.symbols.is_empty()).collect();
+    if with.is_empty() {
+        return;
+    }
+    let title =
+        "public symbols (line-based; MCP rma_map or `rma map --api <dir>` for signatures):\n";
+    let tail_room = 64;
+    if t.len() + title.len() + tail_room > max_chars {
+        return;
+    }
+    t.push_str(title);
+    let mut shown = 0usize;
+    for f in &with {
+        let mut line = format!(
+            "{}: {}",
+            f.path,
+            f.symbols[..f.symbols.len().min(SYMBOLS_PER_FILE)].join(" ")
+        );
+        if f.symbols.len() > SYMBOLS_PER_FILE {
+            line.push_str(&format!(" +{}", f.symbols.len() - SYMBOLS_PER_FILE));
+        }
+        line.push('\n');
+        if t.len() + line.len() + tail_room > max_chars {
+            break;
+        }
+        t.push_str(&line);
+        shown += 1;
+    }
+    if shown < with.len() {
+        t.push_str(&format!(
+            "[symbols of {} more files left out to fit]\n",
+            with.len() - shown
+        ));
     }
 }
 
@@ -409,7 +624,7 @@ mod tests {
         assert_eq!(m.level, 0);
         assert!(m
             .text
-            .starts_with("[rma repo map: proj, 32 files, HEAD abc1234; file lists"));
+            .starts_with("[rma repo map: proj, 32 files, 0B, HEAD abc1234; file lists"));
         assert!(m.text.contains("key files: Cargo.toml README.md"));
         assert!(m.text.contains("crates/c00/src/ file_00.rs"));
         assert!(m.text.contains("+3 more"));
@@ -453,9 +668,51 @@ mod tests {
         std::fs::create_dir_all(d.path().join("src")).unwrap();
         std::fs::write(d.path().join("src/main.rs"), "fn main() {}").unwrap();
         let m = build(d.path(), 9_000).unwrap();
-        assert!(m.text.contains("src/ main.rs"), "{}", m.text);
+        assert!(m.text.contains("src/ [12B] main.rs"), "{}", m.text);
         assert!(!m.text.contains("junk.o"));
         assert_eq!(m.files, 2); // .gitignore + src/main.rs
+    }
+
+    #[test]
+    fn map_shows_sizes_entry_points_tests_and_symbols() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(d.path())
+            .status()
+            .unwrap()
+            .success());
+        let w = |p: &str, t: &str| {
+            let f = d.path().join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, t).unwrap();
+        };
+        w("src/main.rs", "fn main() {}\n");
+        w(
+            "src/lib.rs",
+            &format!(
+                "pub fn parse() {{}}\npub struct Ast;\n#[cfg(test)]\nmod t {{}}\n// {}\n",
+                "x".repeat(20_000)
+            ),
+        );
+        w("tests/it.rs", "pub fn helper() {}\n");
+        w("cmd/tool/main.go", "package main\nfunc main() {}\n");
+        let m = build(d.path(), 9_000).unwrap();
+        let t = &m.text;
+        assert!(
+            t.contains("entry points: cmd/tool/main.go src/main.rs"),
+            "{t}"
+        );
+        assert!(
+            t.contains("tests: tests/ (1), inline #[cfg(test)] in 1 .rs files"),
+            "{t}"
+        );
+        assert!(t.contains("lib.rs[20K]"), "{t}");
+        assert!(t.contains("src/lib.rs: parse Ast"), "{t}");
+        assert!(!t.contains("helper"), "test files have no symbols listed");
+        // Symbols are dropped first when room is short; the limit always holds.
+        let small = build(d.path(), 700).unwrap();
+        assert!(small.text.len() <= 700, "{}", small.text.len());
     }
 
     #[test]
