@@ -296,6 +296,53 @@ fn state_key(root: &Path, kind: &str, max_chars: usize) -> Option<String> {
 }
 
 /// Paths named in a `git status --porcelain=v2 -z` output (changed and untracked).
+/// One short line to orient an agent without a map: repo name, branch and working-tree
+/// state, and the top-level entries with file counts (`crates/ (41)`). Cheap: one
+/// `git ls-files` and one `git status`.
+pub fn orientation(root: &Path, max_chars: usize) -> Option<String> {
+    let raw = git(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+    )
+    .ok()?;
+    let mut top: BTreeMap<String, usize> = BTreeMap::new();
+    let mut files = 0;
+    for p in raw.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let p = String::from_utf8_lossy(p);
+        files += 1;
+        let key = match p.split_once('/') {
+            Some((d, _)) => format!("{d}/"),
+            None => p.into_owned(),
+        };
+        *top.entry(key).or_default() += 1;
+    }
+    let name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "repo".into());
+    let state = work_state(root).unwrap_or_default();
+    let mut s = format!("[rma] repo {name}: {state}; {files} files. Top level:");
+    for (shown, (k, n)) in top.iter().enumerate() {
+        let item = if k.ends_with('/') {
+            format!(" {k} ({n})")
+        } else {
+            format!(" {k}")
+        };
+        if s.len() + item.len() + 12 > max_chars {
+            s.push_str(&format!(" +{} more", top.len() - shown));
+            break;
+        }
+        s.push_str(&item);
+    }
+    Some(s)
+}
+
 /// Branch and working-tree state, so agents need no `git status` to orient themselves:
 /// `on main, working tree clean` / `on main, 2 changed: a.rs b.rs`.
 fn work_state(root: &Path) -> Option<String> {

@@ -18,6 +18,30 @@ pub struct Config {
     pub map: MapConfig,
     pub deps: DepsConfig,
     pub proxy: ProxyConfig,
+    pub guidance: GuidanceConfig,
+}
+
+/// Short notes injected when an agent starts, aimed at the two largest costs in
+/// multi-agent runs: turns (each one re-sends the whole context) and subagent reports
+/// (they stay in the caller's context for the rest of the session).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct GuidanceConfig {
+    /// SessionStart (main agent) and SubagentStart (subagents): batch independent
+    /// read-only commands; subagents report only what the caller needs.
+    pub enabled: bool,
+    /// One line with branch, working-tree state and top-level layout (when no map is
+    /// injected), so agents skip `git status` / `ls` to orient themselves.
+    pub orientation: bool,
+}
+
+impl Default for GuidanceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            orientation: true,
+        }
+    }
 }
 
 /// Phase 2: the opt-in API proxy (`rma-proxy`, docs/PROXY_DESIGN.md). Clients use it by

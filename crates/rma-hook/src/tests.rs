@@ -567,27 +567,45 @@ fn map_injected_into_subagents_only_when_configured() {
         "agent_type": "Explore", "cwd": r.path()
     })
     .to_string();
+    let ctx_of = |out: HookOutput| -> String {
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
     let mut cfg = cfg_with("/nonexistent".into());
-    assert_eq!(
-        run(&start, &cfg, &Recorder::default()),
-        HookOutput::default(),
-        "off by default"
-    );
+    // Default: guidance and a one-line orientation, no map.
+    let text = ctx_of(run(&start, &cfg, &Recorder::default()));
+    assert!(text.starts_with(crate::SUBAGENT_GUIDANCE), "{text}");
+    assert!(text.contains("[rma] repo ") && text.contains("1 files. Top level: main.rs"));
+    assert!(!text.contains("[rma repo map:"));
+
     cfg.map.inject = rma_core::config::MapInject::Subagents;
     let out = run(&start, &cfg, &Recorder::default());
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SubagentStart");
-    let map = v["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .unwrap();
-    assert!(map.starts_with("[rma repo map:") && map.contains("main.rs"));
-    let session = serde_json::json!({"session_id": "s1", "hook_event_name": "SessionStart", "source": "startup", "cwd": r.path()}).to_string();
+    let text = ctx_of(out);
+    assert!(text.contains("[rma repo map:") && text.contains("main.rs"));
     assert!(
-        run(&session, &cfg, &Recorder::default()).stdout.is_empty(),
-        "main only with inject=all"
+        !text.contains("[rma] repo "),
+        "the map replaces the orientation line"
     );
+
+    let session = serde_json::json!({"session_id": "s1", "hook_event_name": "SessionStart", "source": "startup", "cwd": r.path()}).to_string();
+    let text = ctx_of(run(&session, &cfg, &Recorder::default()));
+    assert!(text.starts_with(crate::MAIN_GUIDANCE) && !text.contains("[rma repo map:"));
     cfg.map.inject = rma_core::config::MapInject::All;
-    assert!(!run(&session, &cfg, &Recorder::default()).stdout.is_empty());
+    assert!(ctx_of(run(&session, &cfg, &Recorder::default())).contains("[rma repo map:"));
+
+    // Everything off: nothing injected.
+    cfg.map.inject = rma_core::config::MapInject::Off;
+    cfg.guidance.enabled = false;
+    cfg.guidance.orientation = false;
+    assert_eq!(
+        run(&start, &cfg, &Recorder::default()),
+        HookOutput::default()
+    );
 }
 
 #[test]

@@ -5,6 +5,43 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-14
+
+### Added
+- Test runners, linters and type checkers in check-only form are cached (`cargo test`,
+  `cargo check`/`clippy`, `go test`/`vet`, `pytest`, `jest`/`vitest`, `eslint`, `ruff check`,
+  `mypy`, `tsc --noEmit`, `npm test`, …, also through `npx`/`uv run`/`poetry run`): only
+  passing runs are shared; flags that write (`--fix`, `-u`, `--watch`, `-o`, …) are never
+  cached. Keys include toolchain binaries, relevant environment and lockfile/venv markers.
+- Repo map: total and per-directory sizes, large files, entry points, test locations
+  (directories and inline `#[cfg(test)]`), public symbols per file, branch and
+  working-tree state; says when the file list is complete.
+- `rma-proxy` (phase 2 of docs/PROXY_DESIGN.md): local API proxy for Claude Code
+  (`ANTHROPIC_BASE_URL`), streaming pass-through with real `usage` per session, agent and
+  repo (`rma gain --usage`); opt-in dedup of identical tool results inside one request;
+  opt-in model routing per subagent type. `rma proxy start|stop|status|env`.
+- Own permission check: read-only commands RTK doesn't rewrite (`sed -n`, `wc`,
+  `npm test`, …) are cached when your Claude Code allow rules already allow them
+  (managed, user, project and local settings; deny/ask rules win; paths outside the
+  project are never allowed).
+- Windows: the daemon listens on loopback TCP with a per-start token; paths use
+  `%APPDATA%`/`%LOCALAPPDATA%`. Content-keyed sharing stays Unix-only.
+- Packaging: crates.io packages `rtk-mult-agent` (CLI: `rma`, `rmad`, `rma-proxy`,
+  `rtk_mult_agent`) and `rtk-mult-agent-{core,daemon,hook,handoff,map,mcp,proxy}`.
+- CI on Linux, macOS and Windows; `cargo publish --dry-run`; release workflow with
+  binaries for Linux (x86_64, aarch64), macOS (arm64, x86_64) and Windows (x86_64).
+- Benchmark: comparison configs for other tools (claude-token-efficient, squeez, lean-ctx,
+  tokenade) installed per clone from a throwaway HOME (`scripts/bench-competitors.sh`),
+  `rmaproxy` config, all-agent token totals and context sizes from transcripts, rankings.
+
+### Fixed
+- A finished wrapped command chain (`rma exec … -- a && rma exec … -- b`) was taken for a
+  write: its PostToolUse bumped the repo epoch and discarded the cache, so other agents
+  never got a hit from chained calls (found by the benchmark: 0 of 31 segments served).
+- RTK history correlation compares canonical paths (macOS `/var` → `/private/var`).
+
+### Older (unreleased before 0.2.0)
+
 ### Added
 - M7: `gain --by-repo` (ledger schema v6 stores the repo of each call).
 - M7: reads inside dependency stores (Cargo registry/git checkouts, Go module cache, pnpm

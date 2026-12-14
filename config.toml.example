@@ -139,3 +139,14 @@ max_body_bytes = 67108864
 # P5: model per subagent type (opt-in; changes quality as well as cost).
 # [proxy.route]
 # Explore = "claude-haiku-5-5"
+
+# Short notes injected when an agent starts (SessionStart / SubagentStart). They target
+# the two largest costs of multi-agent runs: turns (each re-sends the whole context) and
+# subagent reports (they stay in the caller's context).
+[guidance]
+# Main agent: batch independent read-only commands, answer directly.
+# Subagents: report only what the caller needs; batch commands.
+enabled = true
+# One line with branch, working-tree state and top-level layout when no map is injected
+# (saves the `git status` / `ls` an agent would run to orient itself).
+orientation = true

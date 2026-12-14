@@ -126,15 +126,19 @@ pub fn handle(stdin: &[u8], ctx: &Ctx) -> HookOutput {
             ) {
                 compacted(&p, ctx);
             }
-            if ctx.cfg.map.inject == MapInject::All {
-                inject_map(&p, ctx, "SessionStart")
-            } else {
-                HookOutput::default()
-            }
+            start_context(
+                &p,
+                ctx,
+                "SessionStart",
+                ctx.cfg.map.inject == MapInject::All,
+            )
         }
-        ("SubagentStart", _) if ctx.cfg.map.inject != MapInject::Off => {
-            inject_map(&p, ctx, "SubagentStart")
-        }
+        ("SubagentStart", _) => start_context(
+            &p,
+            ctx,
+            "SubagentStart",
+            ctx.cfg.map.inject != MapInject::Off,
+        ),
         ("SubagentStop", _) => subagent_stop(&p, ctx),
         ("PreToolUse", "SubagentHandback") => handback(&p, ctx),
         _ => HookOutput::default(),
@@ -148,32 +152,64 @@ fn json_out(v: Value) -> HookOutput {
     }
 }
 
-/// F5: put the shared repo map into the agent's context (capped below Claude Code's
-/// 10,000-char limit for injected context).
-fn inject_map(p: &HookPayload, ctx: &Ctx, event: &str) -> HookOutput {
-    let Some(root) = p
+/// Main agent: what the notes ask for (see [`rma_core::config::GuidanceConfig`]).
+pub const MAIN_GUIDANCE: &str = "[rma] Each turn re-sends your whole context: put independent \
+read-only commands in one call (`a && b`, or parallel calls) instead of one per turn. Answer \
+directly, without recapping the task or narrating steps.";
+
+/// Subagents: their final report stays in the caller's context for the rest of the session.
+pub const SUBAGENT_GUIDANCE: &str = "[rma] Your final report goes into another agent's context: \
+return only what it needs (findings, file:line, short excerpts), no task recap or step \
+narration. Each turn re-sends your whole context: put independent read-only commands in one \
+call instead of one per turn.";
+
+/// Context for a starting agent: guidance, then the repo map (if injected) or a one-line
+/// orientation. Capped below Claude Code's 10,000-char limit for injected context.
+fn start_context(p: &HookPayload, ctx: &Ctx, event: &str, with_map: bool) -> HookOutput {
+    let g = &ctx.cfg.guidance;
+    let mut parts: Vec<String> = Vec::new();
+    if g.enabled {
+        let note = if event == "SubagentStart" {
+            SUBAGENT_GUIDANCE
+        } else {
+            MAIN_GUIDANCE
+        };
+        parts.push(note.to_string());
+    }
+    let root = p
         .cwd
         .as_deref()
-        .and_then(|c| rma_core::cachekey::find_repo_root_fast(Path::new(c)))
-    else {
-        return HookOutput::default();
-    };
-    let maps = rma_core::paths::maps_dir();
-    let max = ctx.cfg.map.max_chars.min(9_500);
-    // M7: name the repos this one depends on, so their API maps can be asked for.
-    let related = rma_map::related::summary(&rma_map::related::detect(&root, &ctx.cfg.map.related));
-    match rma_map::build_shared(&root, max.saturating_sub(related.len()).max(500), &maps) {
-        Ok((m, _)) => {
-            let mut text = m.text;
-            if text.len() + related.len() <= max {
-                text.push_str(&related);
-            }
-            json_out(serde_json::json!({
-                "hookSpecificOutput": { "hookEventName": event, "additionalContext": text }
-            }))
+        .and_then(|c| rma_core::cachekey::find_repo_root_fast(Path::new(c)));
+    if let Some(root) = root {
+        let room = 9_500usize.saturating_sub(parts.iter().map(|t| t.len() + 1).sum());
+        let map = with_map.then(|| map_text(&root, ctx, room)).flatten();
+        match map {
+            Some(m) => parts.push(m),
+            None if g.orientation => parts.extend(rma_map::orientation(&root, 400.min(room))),
+            None => {}
         }
-        Err(_) => HookOutput::default(),
     }
+    if parts.is_empty() {
+        return HookOutput::default();
+    }
+    json_out(serde_json::json!({
+        "hookSpecificOutput": { "hookEventName": event, "additionalContext": parts.join("\n") }
+    }))
+}
+
+/// F5: the shared repo map, with the related repos (M7) when they fit.
+fn map_text(root: &Path, ctx: &Ctx, room: usize) -> Option<String> {
+    let maps = rma_core::paths::maps_dir();
+    let max = ctx.cfg.map.max_chars.min(room);
+    // M7: name the repos this one depends on, so their API maps can be asked for.
+    let related = rma_map::related::summary(&rma_map::related::detect(root, &ctx.cfg.map.related));
+    let (m, _) =
+        rma_map::build_shared(root, max.saturating_sub(related.len()).max(500), &maps).ok()?;
+    let mut text = m.text;
+    if text.len() + related.len() <= max {
+        text.push_str(&related);
+    }
+    Some(text)
 }
 
 /// F4: a long final report is sent back once with a request to compress it.
