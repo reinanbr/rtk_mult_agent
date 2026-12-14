@@ -19,6 +19,7 @@
 pub mod checkpoint;
 pub mod daemon;
 pub mod exec;
+pub mod permissions;
 pub mod rtk;
 
 use rma_core::budget::Level;
@@ -387,6 +388,44 @@ fn try_wrap(p: &HookPayload, rtk_out: &HookOutput, ctx: &Ctx) -> Result<Vec<u8>,
     serde_json::to_vec(&v).map_err(|_| "no-rewrite")
 }
 
+/// A read-only command RTK didn't rewrite: wrap it (and allow it) only when the user's
+/// settings already allow it (see [`permissions`]).
+fn own_wrap(p: &HookPayload, ctx: &Ctx) -> Result<Vec<u8>, &'static str> {
+    let cache = &ctx.cfg.cache;
+    if !cache.enabled {
+        return Err("cache-off");
+    }
+    if p.run_in_background() {
+        return Err("background");
+    }
+    let cmd = p.command().ok_or("no-rewrite")?;
+    let parsed = cmdline::parse(cmd);
+    let points = cmdline::wrap_points(&parsed, cache)?;
+    let cwd = Path::new(p.cwd.as_deref().ok_or("not-a-repo")?);
+    let repo = repo_of(cwd).ok_or("not-a-repo")?;
+    let project = std::env::var_os("CLAUDE_PROJECT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&repo));
+    let bypass = p.permission_mode.as_deref() == Some("bypassPermissions");
+    if !bypass
+        && !permissions::own_allow(&parsed, cwd, &project, &permissions::Rules::load(&project))
+    {
+        return Err("no-rewrite");
+    }
+    let mut input = p.tool_input.clone();
+    input["command"] = Value::String(wrap_line(&ctx.rma_bin, p, cmd, &points));
+    let mut hso = serde_json::json!({
+        "hookEventName": "PreToolUse",
+        "permissionDecisionReason": "rma: read-only command allowed by your settings, served through the shared cache",
+        "updatedInput": input,
+    });
+    if !bypass {
+        hso["permissionDecision"] = Value::String("allow".into());
+    }
+    serde_json::to_vec(&serde_json::json!({ "hookSpecificOutput": hso })).map_err(|_| "no-rewrite")
+}
+
 fn pre_bash(stdin: &[u8], p: &HookPayload, ctx: &Ctx) -> HookOutput {
     let (mut out, _ran) = passthrough(stdin, ctx.cfg);
     let original = p.command().unwrap_or_default().to_string();
@@ -406,6 +445,11 @@ fn pre_bash(stdin: &[u8], p: &HookPayload, ctx: &Ctx) -> HookOutput {
 
     let (wrapped, note) = match try_wrap(p, &out, ctx) {
         Ok(w) => (Some(w), None),
+        // RTK left the command alone: decide ourselves, from the user's allow rules.
+        Err("no-rewrite") if out.code == 0 => match own_wrap(p, ctx) {
+            Ok(w) => (Some(w), Some("own-allow".to_string())),
+            Err(why) => (None, Some(why.to_string())),
+        },
         Err(why) => (None, Some(why.to_string())),
     };
     if wrapped.is_none() {

@@ -71,6 +71,9 @@ impl Harness {
             .env("RMA_CONFIG", self.home().join("config.toml"))
             // Keep a real rtk's own tracking away from the user's history.db.
             .env("RTK_DB_PATH", self.dir.path().join("rtk-history.db"))
+            // And the user's own Claude settings away from permission checks.
+            .env("CLAUDE_CONFIG_DIR", self.dir.path().join("claude-config"))
+            .env_remove("CLAUDE_PROJECT_DIR")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -957,4 +960,57 @@ fn test_runners_passing_runs_shared_failures_and_writers_rerun() {
         5,
         "a run that changes the working tree is not stored"
     );
+}
+
+#[test]
+fn commands_rtk_does_not_rewrite_are_wrapped_only_when_settings_allow_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let fake = fake_rtk(tmp.path(), ""); // RTK: no rewrite, no decision
+    let h = Harness::with_config(&fake, "");
+    let payload = |cmd: &str, t: &str| {
+        let mut v: serde_json::Value = serde_json::from_str(&pre(cmd, None, t)).unwrap();
+        v["cwd"] = r.display().to_string().into();
+        v.to_string()
+    };
+    // No settings: left to Claude Code, untouched.
+    let o = h.hook(&payload("wc -l file_with_a_longish_name_00.txt", "t1"));
+    assert!(
+        o.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+
+    std::fs::create_dir_all(r.join(".claude")).unwrap();
+    std::fs::write(
+        r.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash(wc:*)","Bash(sed:*)"],"deny":["Bash(sed -i:*)"]}}"#,
+    )
+    .unwrap();
+    let o = h.hook(&payload("wc -l file_with_a_longish_name_00.txt", "t2"));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let hso = &v["hookSpecificOutput"];
+    assert_eq!(hso["permissionDecision"], "allow");
+    assert_eq!(
+        hso["updatedInput"]["description"], "d",
+        "other input fields kept"
+    );
+    let cmd = hso["updatedInput"]["command"].as_str().unwrap();
+    assert!(
+        cmd.contains(" exec --session sess-1 --agent main --tool-use t2 -- wc -l"),
+        "{cmd}"
+    );
+    let first = h.sh(cmd, &r, None);
+    assert!(text(&first).contains("file_with_a_longish_name_00.txt"));
+    let second = h.sh(&cmd.replace("--agent main", "--agent b"), &r, None);
+    assert!(text(&second).starts_with("[rma cache hit:"));
+
+    // A deny rule naming the program, or a path outside the project: not ours to allow.
+    let o = h.hook(&payload(
+        "sed -n 1,2p file_with_a_longish_name_00.txt",
+        "t3",
+    ));
+    assert!(o.stdout.is_empty());
+    let o = h.hook(&payload("wc -l /etc/hostname", "t4"));
+    assert!(o.stdout.is_empty());
 }

@@ -1,0 +1,263 @@
+//! Own permission check for read-only commands RTK leaves alone (`no-rewrite`).
+//!
+//! rma never asks the user to approve `rma exec … -- <cmd>`: it wraps a command only when
+//! the user's settings already allow the original. RTK makes that call for the commands
+//! it rewrites; for the ones it doesn't (`sed -n`, `npm test`, `wc`, …) we make the same
+//! call ourselves, more conservatively:
+//!
+//! - every segment of the line is read-only (checked by the caller) and matched by an
+//!   `allow` rule (`Bash`, `Bash(*)`, `Bash(cmd:*)`, `Bash(cmd *)`, `Bash(exact)`) from
+//!   managed, user, project or local settings;
+//! - no `deny` or `ask` Bash rule names the same program as any segment, and no bare
+//!   `Bash` deny/ask rule exists (we don't try to evaluate those patterns: any doubt and
+//!   the call is left to Claude Code);
+//! - the cwd is inside the project, and no argument is an absolute path, starts with `~`
+//!   or climbs out with `..` (Claude Code may prompt for paths outside the project even
+//!   with an allow rule).
+//!
+//! Rules given only on the command line (`--allowedTools`) are invisible to hooks; such
+//! calls simply aren't wrapped.
+
+use rma_core::cmdline::{self, Parsed};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Rules {
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+    pub ask: Vec<String>,
+}
+
+impl Rules {
+    fn add(&mut self, settings: &Value) {
+        let perms = &settings["permissions"];
+        for (key, list) in [
+            ("allow", &mut self.allow),
+            ("deny", &mut self.deny),
+            ("ask", &mut self.ask),
+        ] {
+            if let Some(a) = perms[key].as_array() {
+                list.extend(a.iter().filter_map(Value::as_str).map(String::from));
+            }
+        }
+    }
+
+    /// Rules from every settings file Claude Code reads for `project`.
+    pub fn load(project: &Path) -> Self {
+        let mut r = Rules::default();
+        let user = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")));
+        let mut files = vec![
+            PathBuf::from("/etc/claude-code/managed-settings.json"),
+            PathBuf::from("/Library/Application Support/ClaudeCode/managed-settings.json"),
+            PathBuf::from(r"C:\ProgramData\ClaudeCode\managed-settings.json"),
+            project.join(".claude/settings.json"),
+            project.join(".claude/settings.local.json"),
+        ];
+        if let Some(u) = user {
+            files.push(u.join("settings.json"));
+            files.push(u.join("settings.local.json"));
+        }
+        for f in files {
+            if let Ok(text) = std::fs::read_to_string(&f) {
+                if let Ok(v) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+                    r.add(&v);
+                }
+            }
+        }
+        r
+    }
+}
+
+/// The content of a `Bash(...)` rule; `Some("")` for a bare `Bash`.
+fn bash_rule(rule: &str) -> Option<&str> {
+    let r = rule.trim();
+    if r == "Bash" {
+        return Some("");
+    }
+    r.strip_prefix("Bash(")?.strip_suffix(')')
+}
+
+fn glob_match(pat: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pat.split('*').collect();
+    if parts.len() == 1 {
+        return pat == text;
+    }
+    let mut rest = text;
+    for (i, p) in parts.iter().enumerate() {
+        if i == 0 {
+            let Some(r) = rest.strip_prefix(p) else {
+                return false;
+            };
+            rest = r;
+        } else if i == parts.len() - 1 {
+            return rest.ends_with(p);
+        } else {
+            let Some(at) = rest.find(p) else {
+                return false;
+            };
+            rest = &rest[at + p.len()..];
+        }
+    }
+    true
+}
+
+/// Does an allow rule's content match one command (words joined by spaces)?
+fn allow_matches(content: &str, cmd: &str) -> bool {
+    if content.is_empty() || content == "*" {
+        return true;
+    }
+    if let Some(prefix) = content.strip_suffix(":*") {
+        return cmd == prefix || cmd.starts_with(&format!("{prefix} "));
+    }
+    if content.contains('*') {
+        // `git diff *` also matches plain `git diff`, as Claude Code does.
+        return glob_match(content, cmd)
+            || content
+                .strip_suffix(" *")
+                .is_some_and(|p| !p.contains('*') && cmd == p);
+    }
+    content == cmd
+}
+
+/// First word of a rule's content (the program it is about).
+fn rule_program(content: &str) -> &str {
+    let w = content.split_whitespace().next().unwrap_or("");
+    let w = w.split(':').next().unwrap_or(w);
+    cmdline::basename(w)
+}
+
+fn path_ok(arg: &str) -> bool {
+    !(arg.starts_with('/')
+        || arg.starts_with('~')
+        || arg.contains('\\')
+        || Path::new(arg)
+            .components()
+            .any(|c| c == std::path::Component::ParentDir))
+}
+
+/// May rma itself allow (and wrap) this read-only line? `cwd` must be inside `project`.
+pub fn own_allow(parsed: &Parsed, cwd: &Path, project: &Path, rules: &Rules) -> bool {
+    if parsed.unsupported.is_some() || parsed.segments.is_empty() {
+        return false;
+    }
+    let (Ok(cwd), Ok(project)) = (cwd.canonicalize(), project.canonicalize()) else {
+        return false;
+    };
+    if !cwd.starts_with(&project) {
+        return false;
+    }
+    let blocking: Vec<&str> = rules
+        .deny
+        .iter()
+        .chain(&rules.ask)
+        .filter_map(|r| bash_rule(r))
+        .collect();
+    if blocking.iter().any(|c| c.is_empty() || *c == "*") {
+        return false;
+    }
+    for seg in &parsed.segments {
+        if !seg.env.is_empty() {
+            return false;
+        }
+        let words = &seg.words;
+        let Some(prog) = words.first().map(|w| cmdline::basename(w)) else {
+            return false;
+        };
+        if words
+            .iter()
+            .skip(1)
+            .any(|a| !a.starts_with('-') && !path_ok(a))
+        {
+            return false;
+        }
+        if blocking.iter().any(|c| rule_program(c) == prog) {
+            return false;
+        }
+        let text = words.join(" ");
+        let allowed = rules
+            .allow
+            .iter()
+            .filter_map(|r| bash_rule(r))
+            .any(|c| allow_matches(c, &text));
+        if !allowed {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rules(allow: &[&str], deny: &[&str]) -> Rules {
+        Rules {
+            allow: allow.iter().map(|s| s.to_string()).collect(),
+            deny: deny.iter().map(|s| s.to_string()).collect(),
+            ask: vec![],
+        }
+    }
+
+    #[test]
+    fn rule_matching() {
+        assert!(allow_matches("sed:*", "sed -n 1,5p a.rs"));
+        assert!(allow_matches("sed:*", "sed"));
+        assert!(!allow_matches("sed:*", "sedx -n"));
+        assert!(allow_matches("git diff *", "git diff HEAD"));
+        assert!(allow_matches("git diff *", "git diff"));
+        assert!(!allow_matches("git diff *", "git push"));
+        assert!(allow_matches("npm test", "npm test"));
+        assert!(!allow_matches("npm test", "npm test -- -u"));
+        assert!(allow_matches("", "anything"));
+        assert_eq!(bash_rule("Read"), None);
+        assert_eq!(bash_rule("Bash(wc:*)"), Some("wc:*"));
+    }
+
+    #[test]
+    fn own_allow_is_conservative() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        let r = rules(
+            &["Bash(sed:*)", "Bash(wc:*)", "Bash(git:*)"],
+            &["Bash(rm:*)"],
+        );
+        let ok = |line: &str, r: &Rules| own_allow(&cmdline::parse(line), p, p, r);
+        assert!(ok("sed -n 1,20p src/lib.rs", &r));
+        assert!(ok("wc -l a b && git status", &r));
+        assert!(!ok("head -5 a", &r), "no allow rule for head");
+        assert!(!ok("sed -n 1p /etc/passwd", &r), "absolute path");
+        assert!(!ok("wc -l ../other/x", &r), "outside the project");
+        assert!(!ok("wc -l ~/x", &r));
+        assert!(!ok("FOO=1 wc -l a", &r), "env prefix");
+        let denied = rules(&["Bash(sed:*)"], &["Bash(sed -n 1p secret)"]);
+        assert!(!ok("sed -n 1,2p a", &denied), "any deny on the program");
+        let bare = rules(&["Bash(sed:*)"], &["Bash"]);
+        assert!(!ok("sed -n 1,2p a", &bare));
+        // cwd outside the project
+        let other = tempfile::tempdir().unwrap();
+        assert!(!own_allow(&cmdline::parse("wc -l a"), other.path(), p, &r));
+    }
+
+    #[test]
+    fn loads_project_and_local_settings() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join(".claude")).unwrap();
+        std::fs::write(
+            d.path().join(".claude/settings.json"),
+            r#"{"permissions":{"allow":["Bash(wc:*)"],"deny":["Edit"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join(".claude/settings.local.json"),
+            r#"{"permissions":{"ask":["Bash(sed:*)"]}}"#,
+        )
+        .unwrap();
+        let r = Rules::load(d.path());
+        assert!(r.allow.contains(&"Bash(wc:*)".to_string()));
+        assert!(r.ask.contains(&"Bash(sed:*)".to_string()));
+    }
+}
