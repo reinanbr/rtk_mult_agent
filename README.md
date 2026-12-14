@@ -8,10 +8,47 @@ parallel subagents, or several sessions on the same repo. It sits in front of
 > maintained by rtk-ai. It uses RTK only by running the `rtk` (or `rtk-oss`) binary as a
 > subprocess. It contains no RTK code.
 
-> **Status: early development (milestones M0–M7 done).** Shared command cache, per-agent
-> and global budgets, handoff compression, repo map, MCP server, multi-session and
-> cross-repo caching are implemented and benchmarked; see [Roadmap](#roadmap) and the
-> limitations below. Not yet published to crates.io. Linux and macOS only.
+> **Status: v0.2.0 (milestones M0–M8).** Shared command cache (including test runners
+> and linters), per-agent and global budgets, handoff compression, repo map, MCP server,
+> multi-session and cross-repo caching, an optional API proxy with real per-agent usage,
+> and Linux, macOS and Windows builds. Measured against RTK on short Haiku tasks, rma is a
+> statistical tie on cost: see [Benchmark (v0.2.0)](#benchmark-v020-rma-vs-rtk) and the
+> limitations below.
+
+## ⭐ The configuration that ranked first against RTK
+
+In the final interleaved benchmark (8 rounds × 3 workloads, Haiku), **rma with its
+default configuration ranked 1st** on mean rank over 8 metrics (1.46 vs RTK's 1.50), with
+fewer tokens over all agents in multi (−3.8%), lower mean context in sessions (−2.8%), less
+tool output in context, and more complete answers (+4.3% keywords in single and sessions).
+The cost difference is within noise (|t| < 0.3), so read it as "at least as cheap as RTK,
+with the multi-agent extras". Details: [Benchmark (v0.2.0)](#benchmark-v020-rma-vs-rtk).
+
+That configuration is what `rma init` installs; nothing to set. Spelled out:
+
+```toml
+# ~/.config/rtk_mult_agent/config.toml (or $RMA_CONFIG): the winning defaults
+[cache]
+enabled = true          # shared read-only command cache across agents and sessions
+repeat = "pointer"      # same agent, unchanged output: one short line instead of a repeat
+
+[guidance]
+enabled = true          # note for SUBAGENTS: report only what the caller needs, batch commands
+main = false            # no note for the main agent (it hurt independent sessions in the A/B)
+orientation = true      # one line: branch, working-tree state, top-level layout
+
+[map]
+inject = "off"          # the full map in every agent cost more than it saved
+```
+
+Plus, always on: RTK's rewrites, `git ls-files` grouped by directory when it goes to the
+agent, short cache-hit headers, own allow-rule check for read-only commands RTK leaves
+alone.
+
+What the A/B showed matters most: **the subagent note**. Without it, multi cost **7.3%
+more than RTK** (t +2.11, the one significant result). Opt-in extras, measured as neutral
+on Haiku (they target larger orchestrator models): `[proxy] subagent_effort = "low"`
+(multi: +4.0% → +2.2% vs RTK) and `[proxy] subagent_model`.
 
 ## Why multi-agent runs waste tokens
 
@@ -42,14 +79,24 @@ the single Bash hook and calls RTK itself. The details, with evidence, are in
 
 ## Install
 
-Requirements: Rust (stable), and [RTK](https://github.com/rtk-ai/rtk) on `PATH`, either
-edition: `rtk` (Apache-2.0 + BUSL-1.1) or `rtk-oss` (Apache-2.0 only). Without RTK the hook
-still works, but commands run unfiltered.
+Requirements: [RTK](https://github.com/rtk-ai/rtk) on `PATH`, either edition: `rtk`
+(Apache-2.0 + BUSL-1.1) or `rtk-oss` (Apache-2.0 only). Without RTK the hook still works,
+but commands run unfiltered.
+
+Prebuilt binaries (`rma`, `rmad`, `rma-proxy`, `rtk_mult_agent`) for Linux (x86_64,
+aarch64), macOS (arm64, x86_64) and Windows (x86_64) are attached to each
+[GitHub release](https://github.com/reinanbr/rtk_mult_agent/releases), with `SHA256SUMS`.
+
+From source (Rust stable):
 
 ```bash
-cargo install --path crates/rma-cli      # installs `rtk_mult_agent` and `rma`
-cargo install --path crates/rma-daemon   # installs `rmad`
+cargo install --git https://github.com/reinanbr/rtk_mult_agent rtk-mult-agent
+# or, in a clone:
+cargo install --path crates/rma-cli      # rma, rmad, rma-proxy, rtk_mult_agent
 ```
+
+The crates are packaged as `rtk-mult-agent` (CLI) and `rtk-mult-agent-{core,daemon,hook,
+handoff,map,mcp,proxy}`; they are not on crates.io yet.
 
 ## Quick start
 
@@ -66,6 +113,9 @@ rma map                     # shared repo map
 rma sessions / rma restore  # session checkpoints, if [checkpoint] is enabled
 rma uninstall               # restore the settings file
 claude mcp add rma -- rma mcp   # optional MCP tools: map, dependency API maps, findings board, handoff, recall, cached bulk-read
+rma proxy start             # optional API proxy (see [proxy] in config.toml.example), then:
+export ANTHROPIC_BASE_URL=$(rma proxy env | cut -d= -f2)
+rma gain --usage            # real API usage per session and agent, from the proxy
 ```
 
 `rma init --global` installs in `~/.claude/settings.json` instead. If RTK's own hook is
@@ -79,40 +129,99 @@ The daemon starts on demand and exits after 30 idle minutes. See
 
 ## Honest limitations
 
-- **Numbers are estimates.** Token counts are bytes / 4, the same heuristic RTK uses, with no
-  tokenizer. Real `usage` figures need the planned API proxy (phase 2).
-- **The cache only wraps calls RTK allowed** (your allow rules cover them) or sessions that
-  bypass permissions: Claude Code checks permissions against the rewritten command, and rma
-  never grants `allow` itself.
-- **We only see tool output.** The ledger counts what Bash and Read calls return to each agent, not
-  the model's own input and output tokens.
+- **Against RTK alone, savings are within noise on short tasks.** rma runs RTK and adds
+  caching and context hygiene on top; on the benchmark's short Haiku tasks the cost
+  difference from RTK is ±2–5% and never statistically significant (see Benchmark v0.2.0).
+  RTK itself is also a statistical tie with no tool at all on these tasks.
 - **A shared cache saves time across agents, not tokens.** When agent B gets agent A's
-  cached output, B still reads it. Token savings come from same-agent repeats, the shared
-  map, handoffs and the findings board ([STRATEGY.md §2](docs/STRATEGY.md)).
-- **Only calls RTK allows can be cached.** Chains are cached segment by segment when the
-  whole line is read-only (M6), but RTK emits no decision for commands it doesn't rewrite
-  (plain `sed`), nor `allow` for a chain with any command outside your allow rules; those
-  calls run uncached (the ledger says why: `no-rewrite`, `not-allowed`).
+  cached output, B still reads it. Token savings come from same-agent repeats, compacted
+  listings, the orientation line, the subagent note, handoffs and the findings board.
+- **Hook numbers are estimates.** The ledger counts tool output as bytes / 4 (RTK's
+  heuristic). Exact per-agent API usage needs the optional proxy (`rma gain --usage`).
+- **Caching needs permission to run the command.** rma wraps calls RTK allowed, or
+  read-only commands your own allow rules already cover (managed, user, project and
+  local settings; deny/ask win; paths outside the project never). Everything else runs
+  uncached; the ledger says why (`no-rewrite`, `not-allowed`, …).
 - **Several terminals share one daemon**, but each needs the hook: install per project, or
   `rma init --global` (opt-in, see Install).
 - **Handoff compression does not apply to independent sessions**: they don't report to a
   parent. Only Claude Code is supported; Codex and Cursor are not.
-- **Different repos share little.** Command results are keyed by repo state; across
-  repos only dependency-store reads, `--version`/`--help` and opt-in external queries
-  (`docker ps`, `gh pr list`, …) are shared. RTK doesn't rewrite `--version`, `--help`
-  or `npm view`, so those run uncached under normal permissions. After a `cd` out of the
-  project (e.g. into `~/.cargo/registry`), RTK finds no allow rules and those calls run
-  uncached too (measured: 3% hit rate, see Benchmark M7).
-- **API maps are line-based**, not parsed: first line of each public declaration; `pub`
-  items in private modules are listed, macro-generated ones missed.
-- **Gaps against the original brief:** the repo map lists files per directory and key
-  files, without sizes or exported symbols (symbols exist only in the API maps of
-  dependency repos); test runners, linters and `tsc --noEmit` are never cached (they
-  write build artifacts).
+- **Different repos share little.** Command results are keyed by repo state; across repos
+  only dependency-store reads, `--version`/`--help` and opt-in external queries are shared.
+- **The proxy transforms change behaviour.** `subagent_model` and `subagent_effort` trade
+  quality for cost and are off by default; measure them on your own tasks.
+- **API maps and public symbols are line-based**, not parsed.
 - Hooks don't see `@file` mentions or commands injected by skills.
-- A project-level install next to a global RTK hook races (see above). Use `--global` for
+- A project-level install next to a global RTK hook races. Use `--global` for
   deterministic behaviour.
-- Windows is out of scope for now: the daemon uses Unix sockets.
+- **Windows:** the daemon uses loopback TCP with a per-start token; content-keyed sharing
+  between worktrees and dependency stores is Unix-only.
+
+## Benchmark (v0.2.0): rma vs RTK
+
+Setup: `scripts/bench.sh`, Claude Code 2.1.346, model Haiku, `claude -p` on a fixed
+commit of this repo. Each configuration runs the same prompts in a fresh clone; all
+configurations are interleaved within each round (8 rounds) so they share the environment.
+Workloads: **single** (one agent), **multi** (an orchestrator and three parallel
+subagents), **sessions** (three independent sessions on the same repo). Token figures
+come from the session transcripts of every agent (main and subagents); cost from
+Claude Code's `total_cost_usd`. Significance: Welch's t on cost per run (|t| ≥ 2 means a
+real difference at roughly 95%). Raw runs are not committed (they hold local paths); the
+summaries are in `bench/results/2026-12-14-*`.
+
+### Final ranking (shipped defaults, `bench/results/2026-12-14-haiku-final`)
+
+Mean rank over cost, tokens of all agents, input tokens, output tokens, peak context,
+mean context, tool output in context and answer keywords (1 = best):
+
+| rank | config | score |
+|---|---|---|
+| 1 | **rma** | 1.46 |
+| 2 | RTK | 1.50 |
+
+rma relative to RTK (negative = rma spends less):
+
+| metric | single | multi | sessions |
+|---|---|---|---|
+| cost | +1.4% (t +0.10) | −0.4% (t −0.12) | −2.3% (t −0.24) |
+| tokens, all agents | +4.6% | **−3.8%** | −0.6% |
+| output tokens | +0.7% | **−3.0%** | +3.0% |
+| peak context | +0.6% | +1.9% | **−3.0%** |
+| mean context | +0.9% | +0.2% | **−2.8%** |
+| tool output in context | **−1.4%** | +0.6% | **−4.8%** |
+| answer keywords | **+4.3%** | equal | **+4.3%** |
+| requests per run | 3 vs 3 | 12 vs 13 | 11 vs 11 |
+
+**Reading:** rma ranks first on mean rank, but **no cost difference is significant**: on
+these short tasks rma and RTK are a statistical tie. In 83 paired rounds across all
+clean benchmarks, rma beat RTK on cost in about half. The deciding factor was the model,
+not rma's mechanics: when rma won, the agents made 1–3 fewer tool calls and wrote
+150–1,160 fewer output tokens; when it lost, the opposite. Tool output in context was
+lower with rma in both cases.
+
+### What each change did (A/B, 8 rounds each, cost vs RTK)
+
+| experiment | single | multi | sessions | kept? |
+|---|---|---|---|---|
+| start-of-agent note for every agent | −5.0% (t −0.84) | −0.3% (t −0.08) | +3.3% (t +1.13) | subagents only |
+| no note at all | −2.1% | **+7.3% (t +2.11)** | −1.7% | no |
+| subagent note + "search with `rg -C 6`" | | **+7.6% (t +4.05)**: tool output +25% | | reverted |
+| proxy, subagent effort `low` (P6) | | +2.2% (t +0.69), was +4.0% without | | opt-in |
+| full repo map injected into every agent | | +8–12% mean context | | off by default |
+
+The only significant results were negative: **without the subagent note, multi cost 7.3%
+more than RTK**, and the `rg -C` advice made subagents read far more. Both shaped the
+defaults: the note goes to subagents only, without search advice.
+
+### Where the tokens go
+
+Per multi run (~250K tokens over all agents): ~85% is the system prompt, tool definitions
+and history re-sent on every request (subagents: ~11 of 13 requests). Tool output is ~6K
+tokens. About 65% of output tokens are hidden reasoning (`thinking: adaptive`,
+`effort: medium` in every request). So the levers are the number of requests, what stays
+in context, and generated tokens, not output filtering alone. The proxy's per-subagent
+model (P5b) and effort (P6) target the last; they were not yet measured with a larger
+main model (planned: Sonnet orchestrator, Haiku subagents).
 
 ## Benchmark (M5): no measurable savings yet
 
@@ -288,9 +397,33 @@ injected maps). Two consequences for rma:
   rides along in every request. It is now off by default. Instead, rma injects a one-line
   orientation (branch, working-tree state, top-level layout) that saves the first
   `git status`/`ls` call.
-- rma now injects a short note at agent start: batch independent read-only commands into
-  one call, and keep subagent reports to what the caller needs (`[guidance]`, on by
-  default).
+- rma injects a short note into subagents: keep the report to what the caller needs and
+  batch independent read-only commands (`[guidance]`, on by default; the main agent's
+  note is off by default, `[guidance] main`).
+
+### 5. Small prompt changes can backfire, and only an A/B shows it
+
+Advice that sounds efficient ("search with context, `rg -n -C 6`, so a match needs no
+separate read") made subagents pull 25% more tool output and cost 7.6% more (t +4.05).
+Removing the subagent note altogether cost 7.3% more (t +2.11). Every behavioural change
+now goes through an interleaved A/B before it becomes a default, and a change that
+doesn't clear noise doesn't ship as "a win".
+
+### 6. A leftover process silently invalidated a variant
+
+A benchmark interrupted mid-run left an `rma-proxy` (older binary, another data dir)
+listening on the bench port. `rma proxy start` saw a healthy proxy and reused it, so a
+later variant ran through the old proxy and recorded its usage elsewhere: no error, just
+wrong data. The proxy's health endpoint now reports an instance id (config + data dir);
+`start` reuses only its own and otherwise fails, and the bench aborts if the proxy
+doesn't start.
+
+### 7. Usage limits produce plausible-looking failures
+
+When the account hit its usage limit, `claude -p` still exited 0 and wrote a result
+("You've hit your … limit") with `is_error: true` and tiny costs. 50 of 72 runs of one
+benchmark were such results. The report and the watcher now flag them; they are removed
+before any summary.
 
 ## Roadmap
 
@@ -304,6 +437,8 @@ injected maps). Two consequences for rma:
 | M5 | Reproducible benchmark (no tools / RTK / RTK + rma), docs, proxy design | done |
 | M6 | Independent sessions on the same repo: global/daily budgets, cross-session invalidation test, shared map cache, opt-in content-keyed worktree cache, chained-command caching, N-session benchmark | done |
 | M7 | Sessions on different repos: dependency-store content cache, cross-repo map, repo-independent allowlisted cache, `gain --by-repo`, N-repo benchmark | done |
+| M8 | v0.2.0: test-runner/linter cache, own permission check, richer map + orientation line, subagent note, `git ls-files` compaction, API proxy (usage, dedup, routing, per-subagent model and effort), Windows, CI on Linux/macOS/Windows, releases, benchmark vs RTK | done |
+| next | Sonnet-orchestrator benchmark of per-subagent model/effort; crates.io publish; RTK upstream contribution (`rtk read --range`, issue #4111). Ready-to-paste prompt and state: [docs/NEXT_STEPS.md](docs/NEXT_STEPS.md) | planned |
 
 ## Licence
 

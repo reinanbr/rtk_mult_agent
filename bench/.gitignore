@@ -1,3 +1,7 @@
 # Raw benchmark runs hold local paths and session ids: only summaries are committed.
 results/*/*/
 competitors/
+# Local logs and discarded runs (environment polluted, or superseded).
+results/compare-run.log
+results/2026-12-14-haiku-compare/
+results/2026-12-14-haiku-rma-v1-vs-rtk/

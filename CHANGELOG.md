@@ -34,7 +34,25 @@ Versions follow [SemVer](https://semver.org/).
   tokenade) installed per clone from a throwaway HOME (`scripts/bench-competitors.sh`),
   `rmaproxy` config, all-agent token totals and context sizes from transcripts, rankings.
 
+- `git ls-files` (pathspecs only) printed straight to the agent is grouped by directory:
+  lossless, only when shorter, never inside a pipe.
+- Start-of-agent note for subagents (`[guidance]`; main agent opt-in with `main = true`)
+  and a one-line orientation (branch, working-tree state, top-level layout).
+- Proxy P5b `subagent_model` (every subagent request, from the first, by Claude Code's
+  `x-claude-code-agent-id` header) and P6 `subagent_effort` (lowers `output_config.effort`
+  for subagents only); subagent usage attributed from the header.
+- Benchmark: `rma` variants (`rmamap`, `rmafull`, `rmanoguide`, `rmaproxy`, `rmaeffort`,
+  `rmaroute`), `scripts/bench-watch.sh`, Welch-t comparisons; results vs RTK in README.
+- `docs/NEXT_STEPS.md`: state and a prompt to continue.
+
+### Changed
+- Cache-hit header shortened to `[rma cache hit: agent a512a536, 3s ago]`.
+- Repo map injection stays off by default (measured: costs more than it saves).
+
 ### Fixed
+- `rma proxy start` reused any rma-proxy answering on the port, including a stale one
+  from another data dir running an older binary; the health endpoint now carries an
+  instance id and only our own proxy is reused.
 - A finished wrapped command chain (`rma exec … -- a && rma exec … -- b`) was taken for a
   write: its PostToolUse bumped the repo epoch and discarded the cache, so other agents
   never got a hit from chained calls (found by the benchmark: 0 of 31 segments served).
