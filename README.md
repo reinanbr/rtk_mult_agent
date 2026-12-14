@@ -8,9 +8,10 @@ parallel subagents, or several sessions on the same repo. It sits in front of
 > maintained by rtk-ai. It uses RTK only by running the `rtk` (or `rtk-oss`) binary as a
 > subprocess. It contains no RTK code.
 
-> **Status: early development (milestone M1).** Today it records a per-agent ledger and
-> passes every call through to RTK unchanged. The shared cache, budgets, handoff
-> compression and repo map are planned (see [Roadmap](#roadmap)). Linux and macOS only.
+> **Status: early development (milestones M0–M7 done).** Shared command cache, per-agent
+> and global budgets, handoff compression, repo map, MCP server, multi-session and
+> cross-repo caching are implemented and benchmarked; see [Roadmap](#roadmap) and the
+> limitations below. Not yet published to crates.io. Linux and macOS only.
 
 ## Why multi-agent runs waste tokens
 
