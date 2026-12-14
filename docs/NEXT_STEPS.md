@@ -16,8 +16,7 @@ for environment drift and drop runs whose result is a usage-limit error. Then do
 order:
 1. Sonnet benchmark of per-subagent routing: multi workload, MODEL=sonnet,
    CONFIGS="rtk rma rmaroute" (rmaroute = proxy with subagent_model = Haiku), 8 rounds.
-   First make scripts/bench.sh save usage.json for rmaroute too (it does for rmaproxy
-   and rmaeffort). Report cost, tokens, answer keywords and t per workload; update the
+   Report cost, tokens, answer keywords and t per workload; update the
    README benchmark section and the winning-config section only if the result is
    significant.
 2. If (1) wins, consider rmaeffort + rmaroute together, same protocol.
