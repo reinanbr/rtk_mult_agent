@@ -53,10 +53,36 @@ def transcripts(result_files):
     return out
 
 
+# List prices, $/MTok (Anthropic first-party, 2026-11). Cache writes: 1.25x input (5 min),
+# 2x input (1 h). Used to price each request by the model that actually served it: when
+# the rma proxy routes a subagent to another model, Claude Code still prices it at the
+# model it asked for, so its total_cost_usd is wrong for routed runs.
+PRICES = {
+    "opus": {"inp": 4.0, "out": 20.0, "cr": 0.20},
+    "sonnet": {"inp": 2.0, "out": 10.0, "cr": 0.10},
+    "haiku": {"inp": 0.10, "out": 0.50, "cr": 0.01},
+}
+
+
+def request_cost(model, u):
+    fam = next((k for k in PRICES if k in (model or "")), None)
+    if fam is None:
+        return None
+    p = PRICES[fam]
+    cc = u.get("cache_creation") or {}
+    w5, w1 = cc.get("ephemeral_5m_input_tokens"), cc.get("ephemeral_1h_input_tokens")
+    if w5 is None and w1 is None:
+        w5, w1 = u.get("cache_creation_input_tokens") or 0, 0
+    return ((u.get("input_tokens") or 0) * p["inp"] + (w5 or 0) * p["inp"] * 1.25
+            + (w1 or 0) * p["inp"] * 2 + (u.get("cache_read_input_tokens") or 0) * p["cr"]
+            + (u.get("output_tokens") or 0) * p["out"]) / 1e6
+
+
 def context_metrics(paths):
     """Per model request: context size = input + cache write + cache read tokens.
     Tool results: bytes of tool output that entered the context."""
     sizes, tool_bytes, main_peak, out_tokens = [], 0, 0, 0
+    real_cost, priced = 0.0, True
     for p in paths:
         seen = set()
         for line in open(p, errors="replace"):
@@ -74,6 +100,11 @@ def context_metrics(paths):
                 ctx = sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
                 sizes.append(ctx)
                 out_tokens += u.get("output_tokens") or 0
+                c = request_cost(msg.get("model"), u)
+                if c is None:
+                    priced = False
+                else:
+                    real_cost += c
                 if "/subagents/" not in p:
                     main_peak = max(main_peak, ctx)
             elif e.get("type") == "user" and isinstance(msg.get("content"), list):
@@ -94,6 +125,8 @@ def context_metrics(paths):
         "tool_result_bytes": tool_bytes,
         # Every request of every agent (main + subagents): context read + output.
         "all_agent_tokens": sum(sizes) + out_tokens,
+        # Priced per serving model (None if a model wasn't in PRICES).
+        "real_cost_usd": real_cost if priced else None,
         "agents": len(paths),
     }
 
@@ -116,6 +149,11 @@ def main(out):
         d = os.path.dirname(f)
         runs = sorted(glob.glob(f"{d}/session-*.json")) or [f]
         row.update(context_metrics(transcripts(runs)))
+        # Report the cost of the models that actually served the requests.
+        real = row.pop("real_cost_usd", None)
+        if real is not None:
+            row["claude_code_cost_usd"] = row["cost_usd"]
+            row["cost_usd"] = real
         kws = KEYWORDS[workload]
         answer = row.pop("answer")
         row["keywords_found"] = sum(k in answer for k in kws) / len(kws)
