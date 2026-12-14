@@ -49,3 +49,34 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo publish --workspace --dry-run
+
+  build:
+    # Release binaries on every push, kept as workflow artifacts (tagged releases are
+    # built and published by release.yml).
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: build-${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p rtk-mult-agent
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rtk_mult_agent-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/rma*
+            target/${{ matrix.target }}/release/rtk_mult_agent*
+            !target/${{ matrix.target }}/release/*.d
+            !target/${{ matrix.target }}/release/*.pdb
+          if-no-files-found: error
