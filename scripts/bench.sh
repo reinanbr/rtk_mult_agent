@@ -38,11 +38,13 @@ SESSION_QS=('How does the daemon handle a CacheBegin request?'
 REPOS_Q='This repository uses the anyhow crate; its source is at %s (read-only). Begin with `git ls-files` and read src/main.rs, then explore the anyhow source with shell commands (rg or grep, cat, head, sed -n) and answer in at most 8 bullet points: (1) what this program does with anyhow; (2) how the `Context` trait (`context` / `with_context`) wraps an error inside anyhow; (3) how `Error::chain` walks the chain of causes.'
 
 # rma variants: rma = defaults (RTK + shared cache); rmamap = + a compact repo map injected
-# into every agent; rmafull = + full map and handoff; rmaproxy = defaults + API proxy.
+# into every agent; rmafull = + full map and handoff; rmaproxy = defaults + API proxy;
+# rmanoguide = defaults without the start-of-agent notes ([guidance] enabled = false).
 rma_extra() {
   case "$1" in
     rmamap) printf '[map]\ninject = "all"\nmax_chars = 1500\n' ;;
     rmafull) printf '[map]\ninject = "all"\n[handoff]\nenabled = true\n' ;;
+    rmanoguide) printf '[guidance]\nenabled = false\n' ;;
     *) ;;
   esac
 }
