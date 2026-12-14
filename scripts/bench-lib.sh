@@ -28,7 +28,7 @@ project_settings() {
   mkdir -p "$repo/.claude"
   case "$config" in
     rtk) hooks='{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rtk hook claude"}]}]}' ;;
-    none|rma|rmaproxy) ;;
+    none|rma*) ;;
     *)
       local c="$COMP_DIR/$config"
       [ -d "$c" ] || { echo "unknown config $config (no $c)" >&2; return 1; }
@@ -52,7 +52,7 @@ new_run() {
   project_settings "$dir/repo" "$config"
   printf '[daemon]\nidle_timeout_secs = 600\n%s\n' "$extra" > "$dir/home/config.toml"
   export RMA_HOME="$dir/home" RMA_CONFIG="$dir/home/config.toml" RTK_DB_PATH="$dir/rtk-history.db"
-  if [ "$config" = rma ] || [ "$config" = rmaproxy ]; then
+  if [[ "$config" == rma* ]]; then
     (cd "$dir/repo" && "$RMA_BIN" init >/dev/null)
   fi
   start_proxy "$config"
@@ -129,7 +129,7 @@ new_repos_run() {
   done
   printf '[daemon]\nidle_timeout_secs = 600\n%s\n' "$extra" > "$dir/home/config.toml"
   export RMA_HOME="$dir/home" RMA_CONFIG="$dir/home/config.toml" RTK_DB_PATH="$dir/rtk-history.db"
-  if [ "$config" = rma ] || [ "$config" = rmaproxy ]; then
+  if [[ "$config" == rma* ]]; then
     for i in $(seq 1 "$n"); do (cd "$dir/repo-$i" && "$RMA_BIN" init >/dev/null); done
   fi
   start_proxy "$config"

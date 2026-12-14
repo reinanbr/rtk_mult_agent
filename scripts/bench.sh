@@ -37,8 +37,15 @@ SESSION_QS=('How does the daemon handle a CacheBegin request?'
 
 REPOS_Q='This repository uses the anyhow crate; its source is at %s (read-only). Begin with `git ls-files` and read src/main.rs, then explore the anyhow source with shell commands (rg or grep, cat, head, sed -n) and answer in at most 8 bullet points: (1) what this program does with anyhow; (2) how the `Context` trait (`context` / `with_context`) wraps an error inside anyhow; (3) how `Error::chain` walks the chain of causes.'
 
-# rma settings for the benchmark: defaults + map injection (main agent and subagents) + handoff.
-RMA_EXTRA=$'[map]\ninject = "all"\n[handoff]\nenabled = true'
+# rma variants: rma = defaults (RTK + shared cache); rmamap = + a compact repo map injected
+# into every agent; rmafull = + full map and handoff; rmaproxy = defaults + API proxy.
+rma_extra() {
+  case "$1" in
+    rmamap) printf '[map]\ninject = "all"\nmax_chars = 1500\n' ;;
+    rmafull) printf '[map]\ninject = "all"\n[handoff]\nenabled = true\n' ;;
+    *) ;;
+  esac
+}
 
 spent() {
   python3 - "$OUT" <<'EOF'
@@ -63,7 +70,7 @@ for n in $(seq 1 "$RUNS"); do
         echo "stop: spent \$$total, next run could pass TOTAL_BUDGET_USD=$TOTAL_BUDGET_USD" >&2
         break 3
       fi
-      extra=""; { [ "$c" = rma ] || [ "$c" = rmaproxy ]; } && extra="$RMA_EXTRA"
+      extra="$(rma_extra "$c")"
       export BENCH_CONFIG="$c"
       if [ "$w" = repos ]; then new_repos_run "$d" "$c" "$extra" 3; else new_run "$d" "$c" "$extra"; fi
       start=$(date +%s)
@@ -81,7 +88,7 @@ for n in $(seq 1 "$RUNS"); do
         "$RMA_BIN" daemon start >/dev/null 2>&1 || true
         "$RMA_BIN" gain --usage --format json > "$d/usage.json" 2>/dev/null || true
       fi
-      if [ "$c" = rma ] || [ "$c" = rmaproxy ]; then
+      if [[ "$c" == rma* ]]; then
         sleep 6   # let RTK rows settle before correlation
         "$RMA_BIN" gain --by-agent --format json > "$d/gain.json" 2>/dev/null || true
         "$RMA_BIN" gain --by-repo --format json > "$d/gain-repos.json" 2>/dev/null || true
