@@ -62,6 +62,7 @@ new_run() {
 PROXY_PORT="${PROXY_PORT:-18799}"
 # rmaeffort: rma + proxy lowering subagent effort (P6) only.
 # rmaroute: rma + proxy running every subagent on Haiku (P5b) only.
+# rmaroutelow: both, subagents on Haiku at effort "low" (P5b + P6).
 start_proxy() {
   unset BENCH_BASE_URL
   local opt
@@ -69,6 +70,7 @@ start_proxy() {
     rmaproxy) opt='dedup_tool_results = true' ;;
     rmaeffort) opt='subagent_effort = "low"' ;;
     rmaroute) opt='subagent_model = "claude-haiku-5-5"' ;;
+    rmaroutelow) opt=$'subagent_model = "claude-haiku-5-5"\nsubagent_effort = "low"' ;;
     *) return 0 ;;
   esac
   printf '[proxy]\nlisten = "127.0.0.1:%s"\n%s\n' "$PROXY_PORT" "$opt" >> "$RMA_CONFIG"
