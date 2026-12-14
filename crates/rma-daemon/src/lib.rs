@@ -13,14 +13,12 @@ use rma_core::protocol::{
     now_ms, unb64, CacheBegin, CacheReply, Op, Request, Response, PROTOCOL_VERSION,
 };
 use std::fs::{DirBuilder, File};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use store::Store;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::Notify;
 
 #[derive(Debug, Clone)]
@@ -85,11 +83,14 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Run the daemon until a `Shutdown` request, SIGINT/SIGTERM or the idle timeout.
 pub async fn serve(opts: DaemonOptions) -> Result<ServeOutcome> {
     if let Some(dir) = opts.socket.parent() {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .with_context(|| dir.display().to_string())?;
+        let mut b = DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            b.mode(0o700);
+        }
+        b.create(dir).with_context(|| dir.display().to_string())?;
     }
     if rma_core::paths::is_shortened(&opts.socket)
         && !rma_core::paths::socket_dir_is_private(&opts.socket)
@@ -104,11 +105,9 @@ pub async fn serve(opts: DaemonOptions) -> Result<ServeOutcome> {
         return Ok(ServeOutcome::AlreadyRunning);
     }
 
-    // We hold the lock, so any existing socket file is stale.
+    // We hold the lock, so any existing socket/endpoint file is stale.
     let _ = std::fs::remove_file(&opts.socket);
-    let listener = UnixListener::bind(&opts.socket)
-        .with_context(|| format!("bind {}", opts.socket.display()))?;
-    std::fs::set_permissions(&opts.socket, std::fs::Permissions::from_mode(0o600))?;
+    let listener = Listener::bind(&opts.socket).await?;
 
     let store = Store::open(&opts.db)?;
     // Epochs and in-flight state live in memory: entries from a previous run are unusable.
@@ -158,14 +157,34 @@ pub async fn serve(opts: DaemonOptions) -> Result<ServeOutcome> {
         });
     }
 
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let terminate = terminate_signal()?;
+    tokio::pin!(terminate);
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
+                Ok(conn) => {
                     let st = state.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = handle_conn(stream, st).await {
+                        let r = match conn {
+                            #[cfg(unix)]
+                            Accepted::Unix(s) => {
+                                let (r, w) = s.into_split();
+                                handle_conn(r, w, st).await
+                            }
+                            #[cfg(windows)]
+                            Accepted::Tcp(s, token) => {
+                                let (r, w) = s.into_split();
+                                let mut r = BufReader::new(r);
+                                let mut first = String::new();
+                                match r.read_line(&mut first).await {
+                                    Ok(_) if first.trim_end() == token.as_str() => {
+                                        handle_conn(r, w, st).await
+                                    }
+                                    _ => Ok(()), // wrong or missing token: drop it
+                                }
+                            }
+                        };
+                        if let Err(e) = r {
                             tracing::debug!(error = %e, "connection error");
                         }
                     });
@@ -174,7 +193,7 @@ pub async fn serve(opts: DaemonOptions) -> Result<ServeOutcome> {
             },
             _ = state.shutdown.notified() => break,
             _ = tokio::signal::ctrl_c() => break,
-            _ = sigterm.recv() => break,
+            _ = &mut terminate => break,
         }
     }
     let _ = std::fs::remove_file(&opts.socket);
@@ -189,12 +208,81 @@ struct Conn {
     lead: Option<(String, String)>,
 }
 
-async fn handle_conn(stream: UnixStream, state: Arc<State>) -> Result<()> {
+/// SIGTERM on Unix; never fires on Windows (ctrl-c and Shutdown still work).
+fn terminate_signal() -> Result<impl std::future::Future<Output = ()>> {
+    #[cfg(unix)]
+    {
+        let mut s = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        Ok(async move {
+            s.recv().await;
+        })
+    }
+    #[cfg(windows)]
+    {
+        Ok(std::future::pending::<()>())
+    }
+}
+
+enum Accepted {
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
+    #[cfg(windows)]
+    Tcp(tokio::net::TcpStream, Arc<String>),
+}
+
+/// Unix socket (mode 0600), or on Windows loopback TCP plus an endpoint file
+/// (see `rma_core::transport`).
+enum Listener {
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+    #[cfg(windows)]
+    Tcp(tokio::net::TcpListener, Arc<String>),
+}
+
+impl Listener {
+    async fn bind(path: &std::path::Path) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let l = tokio::net::UnixListener::bind(path)
+                .with_context(|| format!("bind {}", path.display()))?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            Ok(Self::Unix(l))
+        }
+        #[cfg(windows)]
+        {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let token = rma_core::transport::new_token();
+            let port = l.local_addr()?.port();
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, format!("{port} {token}\n"))?;
+            std::fs::rename(&tmp, path)?;
+            Ok(Self::Tcp(l, Arc::new(token)))
+        }
+    }
+
+    async fn accept(&self) -> std::io::Result<Accepted> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(l) => l.accept().await.map(|(s, _)| Accepted::Unix(s)),
+            #[cfg(windows)]
+            Self::Tcp(l, t) => l.accept().await.map(|(s, _)| {
+                let _ = s.set_nodelay(true);
+                Accepted::Tcp(s, t.clone())
+            }),
+        }
+    }
+}
+
+async fn handle_conn<R, W>(read: R, mut write: W, state: Arc<State>) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let mut conn = Conn {
         id: state.next_conn.fetch_add(1, Ordering::Relaxed),
         lead: None,
     };
-    let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
     let result = async {
         while let Some(line) = lines.next_line().await? {
@@ -418,4 +506,48 @@ async fn dispatch(op: Op, state: &Arc<State>, conn: &mut Conn) -> (Response, boo
         }
     };
     (resp, false)
+}
+
+/// The `rmad` program (binary in the `rtk-mult-agent` package). Normally started on demand
+/// by the hook or by `rtk_mult_agent daemon start`; logs to `<data dir>/rmad.log`
+/// (filter with `RMA_LOG`).
+pub fn main_entry() -> Result<()> {
+    if std::env::args().any(|a| a == "--version" || a == "-V") {
+        println!("rmad {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let cfg = rma_core::Config::load_or_default();
+    let log_path = rma_core::paths::log_file();
+    if let Some(dir) = log_path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)?;
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("RMA_LOG")
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .with_ansi(false)
+        .with_writer(Mutex::new(log))
+        .init();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    // Started detached, so stderr goes nowhere: fatal errors must reach the log.
+    match rt.block_on(serve(DaemonOptions::from_config(&cfg))) {
+        Ok(ServeOutcome::Stopped) => Ok(()),
+        Ok(ServeOutcome::AlreadyRunning) => {
+            tracing::debug!("another rmad is running");
+            Ok(())
+        }
+        Err(e) => {
+            tracing::error!("rmad failed: {e:#}");
+            Err(e)
+        }
+    }
 }

@@ -313,9 +313,12 @@ fn dirty_paths(status: &[u8]) -> Vec<String> {
 }
 
 fn store_map(dir: &Path, file: &Path, m: &RepoMap) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
     let tmp = dir.join(format!(".tmp-{}", std::process::id()));
     std::fs::write(&tmp, format!("{} {}\n{}", m.files, m.level, m.text))?;
     std::fs::rename(&tmp, file)?;

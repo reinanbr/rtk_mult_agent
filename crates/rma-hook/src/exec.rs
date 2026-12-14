@@ -109,10 +109,17 @@ fn storable_exit(argv: &[String], code: i32) -> bool {
 }
 
 fn exit_code(status: std::process::ExitStatus) -> i32 {
-    use std::os::unix::process::ExitStatusExt;
-    status
-        .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or(1))
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1))
+    }
+    #[cfg(windows)]
+    {
+        status.code().unwrap_or(1)
+    }
 }
 
 fn spawn_error(cmd: &str, e: &std::io::Error) -> i32 {

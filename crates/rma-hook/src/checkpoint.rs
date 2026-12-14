@@ -84,11 +84,14 @@ fn git_head(project: &Path) -> Option<String> {
 }
 
 fn ensure_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
+    let mut b = fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)?;
     // Ignore everything under the checkpoint root (it holds transcripts).
     let root = dir
         .ancestors()

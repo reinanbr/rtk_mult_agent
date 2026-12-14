@@ -28,7 +28,6 @@
 use crate::cmdline::InputClass;
 use crate::config::KeyMode;
 use std::fmt::Write as _;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -497,7 +496,9 @@ pub fn find_repo_root_fast(start: &Path) -> Option<PathBuf> {
 }
 
 /// Stat signature of a path: mode, size, mtime, ctime, inode, device (or `missing`).
+#[cfg(unix)]
 pub fn stat_sig(path: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
     match std::fs::symlink_metadata(path) {
         Ok(m) => format!(
             "{}:{}:{}.{}:{}.{}:{}:{}",
@@ -511,6 +512,40 @@ pub fn stat_sig(path: &Path) -> String {
             m.dev()
         ),
         Err(_) => "missing".into(),
+    }
+}
+
+/// Windows: size, modification and creation times, read-only flag (no inode or ctime).
+#[cfg(windows)]
+pub fn stat_sig(path: &Path) -> String {
+    let t = |r: std::io::Result<std::time::SystemTime>| {
+        r.ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos())
+    };
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => format!(
+            "{}:{}:{}:{}:{}",
+            m.is_dir(),
+            m.len(),
+            t(m.modified()),
+            t(m.created()),
+            m.permissions().readonly()
+        ),
+        Err(_) => "missing".into(),
+    }
+}
+
+/// Permission bits (Unix) or the read-only flag (Windows), for content keys.
+fn mode_bits(m: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        m.mode() & 0o7777
+    }
+    #[cfg(windows)]
+    {
+        u32::from(m.permissions().readonly())
     }
 }
 
@@ -549,9 +584,14 @@ fn which(cmd: &str) -> Option<PathBuf> {
         return Some(PathBuf::from(cmd));
     }
     std::env::var_os("PATH").and_then(|p| {
-        std::env::split_paths(&p)
-            .map(|d| d.join(cmd))
+        std::env::split_paths(&p).find_map(|d| {
+            [
+                d.join(cmd),
+                d.join(format!("{cmd}{}", std::env::consts::EXE_SUFFIX)),
+            ]
+            .into_iter()
             .find(|f| f.is_file())
+        })
     })
 }
 
@@ -640,7 +680,7 @@ fn content_sig(p: &Path, budget: &mut u64) -> Result<String, KeyError> {
         return Ok(format!("l {}", t.display()));
     }
     if ft.is_dir() {
-        return Ok(format!("d {:o}", m.mode() & 0o7777));
+        return Ok(format!("d {:o}", mode_bits(&m)));
     }
     if !ft.is_file() {
         return Err(KeyError::Io(format!(
@@ -654,7 +694,7 @@ fn content_sig(p: &Path, budget: &mut u64) -> Result<String, KeyError> {
     let bytes = std::fs::read(p).map_err(|e| KeyError::Io(e.to_string()))?;
     Ok(format!(
         "f {:o} {}",
-        m.mode() & 0o7777,
+        mode_bits(&m),
         blake3::hash(&bytes).to_hex()
     ))
 }

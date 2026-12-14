@@ -12,20 +12,22 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"
-repository = "https://github.com/OWNER/rtk_mult_agent"
-publish = false
+repository = "https://github.com/reinanbr/rtk_mult_agent"
+keywords = ["claude", "agents", "llm", "tokens", "cache"]
+categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
-rma-core = { path = "crates/rma-core" }
-rma-daemon = { path = "crates/rma-daemon" }
-rma-hook = { path = "crates/rma-hook" }
-rma-handoff = { path = "crates/rma-handoff" }
-rma-map = { path = "crates/rma-map" }
-rma-mcp = { path = "crates/rma-mcp" }
+rma-core = { path = "crates/rma-core", package = "rtk-mult-agent-core", version = "0.2.0" }
+rma-daemon = { path = "crates/rma-daemon", package = "rtk-mult-agent-daemon", version = "0.2.0" }
+rma-hook = { path = "crates/rma-hook", package = "rtk-mult-agent-hook", version = "0.2.0" }
+rma-handoff = { path = "crates/rma-handoff", package = "rtk-mult-agent-handoff", version = "0.2.0" }
+rma-map = { path = "crates/rma-map", package = "rtk-mult-agent-map", version = "0.2.0" }
+rma-proxy = { path = "crates/rma-proxy", package = "rtk-mult-agent-proxy", version = "0.2.0" }
+rma-mcp = { path = "crates/rma-mcp", package = "rtk-mult-agent-mcp", version = "0.2.0" }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http-body-util = "0.1"

@@ -1,12 +1,18 @@
 [package]
-name = "rma-map"
-description = "Compact shared repo map (F5)"
+name = "rtk-mult-agent-map"
+description = "Compact shared repo map and dependency API maps for rtk_mult_agent"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[lib]
+name = "rma_map"
+path = "src/lib.rs"
 
 [dependencies]
 anyhow.workspace = true

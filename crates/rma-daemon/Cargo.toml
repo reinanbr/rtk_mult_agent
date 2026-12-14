@@ -1,16 +1,19 @@
 [package]
-name = "rma-daemon"
-description = "rtk_mult_agent daemon: Unix-socket server, SQLite ledger and cache store"
+name = "rtk-mult-agent-daemon"
+description = "rtk_mult_agent daemon library: local socket server, SQLite ledger and cache store"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
 
-[[bin]]
-name = "rmad"
-path = "src/main.rs"
+[lib]
+name = "rma_daemon"
+path = "src/lib.rs"
+
 
 [dependencies]
 blake3.workspace = true

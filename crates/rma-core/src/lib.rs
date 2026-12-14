@@ -14,6 +14,7 @@ pub mod paths;
 pub mod payload;
 pub mod protocol;
 pub mod redact;
+pub mod transport;
 
 pub use agent::AgentId;
 pub use config::Config;

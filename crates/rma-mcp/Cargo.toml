@@ -1,12 +1,18 @@
 [package]
-name = "rma-mcp"
+name = "rtk-mult-agent-mcp"
 description = "Stdio MCP server for rtk_mult_agent: repo map, findings board, handoff, recall, budget, cached bulk-read"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[lib]
+name = "rma_mcp"
+path = "src/lib.rs"
 
 [dependencies]
 rma-core.workspace = true

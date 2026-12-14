@@ -103,11 +103,7 @@ pub fn run(action: ProxyAction) -> Result<i32> {
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::from(logf));
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                cmd.process_group(0);
-            }
+            rma_hook::daemon::detach(&mut cmd);
             let child = cmd
                 .spawn()
                 .with_context(|| format!("start {}", proxy_path().display()))?;

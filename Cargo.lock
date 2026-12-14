@@ -986,16 +986,26 @@ dependencies = [
 ]
 
 [[package]]
-name = "rma-cli"
-version = "0.1.0"
+name = "rsqlite-vfs"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "rtk-mult-agent"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
- "rma-core",
- "rma-daemon",
- "rma-hook",
- "rma-map",
- "rma-mcp",
+ "rtk-mult-agent-core",
+ "rtk-mult-agent-daemon",
+ "rtk-mult-agent-hook",
+ "rtk-mult-agent-map",
+ "rtk-mult-agent-mcp",
+ "rtk-mult-agent-proxy",
  "serde",
  "serde_json",
  "tempfile",
@@ -1003,8 +1013,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "rma-core"
-version = "0.1.0"
+name = "rtk-mult-agent-core"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1017,12 +1027,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "rma-daemon"
-version = "0.1.0"
+name = "rtk-mult-agent-daemon"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
- "rma-core",
+ "rtk-mult-agent-core",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1033,21 +1043,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "rma-handoff"
-version = "0.1.0"
+name = "rtk-mult-agent-handoff"
+version = "0.2.0"
 dependencies = [
- "rma-core",
+ "rtk-mult-agent-core",
  "serde",
 ]
 
 [[package]]
-name = "rma-hook"
-version = "0.1.0"
+name = "rtk-mult-agent-hook"
+version = "0.2.0"
 dependencies = [
  "anyhow",
- "rma-core",
- "rma-handoff",
- "rma-map",
+ "rtk-mult-agent-core",
+ "rtk-mult-agent-handoff",
+ "rtk-mult-agent-map",
  "serde",
  "serde_json",
  "tempfile",
@@ -1055,8 +1065,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "rma-map"
-version = "0.1.0"
+name = "rtk-mult-agent-map"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1067,24 +1077,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "rma-mcp"
-version = "0.1.0"
+name = "rtk-mult-agent-mcp"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
- "rma-core",
- "rma-daemon",
- "rma-handoff",
- "rma-hook",
- "rma-map",
+ "rtk-mult-agent-core",
+ "rtk-mult-agent-daemon",
+ "rtk-mult-agent-handoff",
+ "rtk-mult-agent-hook",
+ "rtk-mult-agent-map",
  "serde",
  "serde_json",
  "tempfile",
 ]
 
 [[package]]
-name = "rma-proxy"
-version = "0.1.0"
+name = "rtk-mult-agent-proxy"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1094,24 +1104,15 @@ dependencies = [
  "hyper",
  "hyper-util",
  "reqwest",
- "rma-core",
- "rma-daemon",
- "rma-hook",
+ "rtk-mult-agent-core",
+ "rtk-mult-agent-daemon",
+ "rtk-mult-agent-hook",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "rsqlite-vfs"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
-dependencies = [
- "thiserror",
 ]
 
 [[package]]

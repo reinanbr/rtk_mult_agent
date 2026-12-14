@@ -1,12 +1,18 @@
 [package]
-name = "rma-hook"
+name = "rtk-mult-agent-hook"
 description = "Claude Code hook handling for rtk_mult_agent (calls rtk, talks to rmad)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[lib]
+name = "rma_hook"
+path = "src/lib.rs"
 
 [dependencies]
 rma-core.workspace = true

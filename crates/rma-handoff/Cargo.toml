@@ -1,12 +1,18 @@
 [package]
-name = "rma-handoff"
-description = "Subagent handoff report schema and enforcement (M4)"
+name = "rtk-mult-agent-handoff"
+description = "Subagent handoff report schema and enforcement for rtk_mult_agent"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[lib]
+name = "rma_handoff"
+path = "src/lib.rs"
 
 [dependencies]
 rma-core.workspace = true

@@ -583,5 +583,5 @@ fn pre_read(p: &HookPayload, ctx: &Ctx) -> HookOutput {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

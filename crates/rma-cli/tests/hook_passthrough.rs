@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! End-to-end: the real `rma` binary handling recorded hook payloads, talking to a real
 //! daemon (in-process, on a temp socket), calling a fake or the real `rtk`.
 

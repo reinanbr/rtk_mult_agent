@@ -5,7 +5,6 @@ use rma_core::protocol::PROTOCOL_VERSION;
 use rma_core::protocol::{Op, Response};
 use rma_core::Config;
 use std::cell::RefCell;
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -19,7 +18,8 @@ pub fn rmad_path() -> PathBuf {
         return PathBuf::from(p);
     }
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(sibling) = exe.parent().map(|d| d.join("rmad")) {
+        let name = format!("rmad{}", std::env::consts::EXE_SUFFIX);
+        if let Some(sibling) = exe.parent().map(|d| d.join(name)) {
             if sibling.is_file() {
                 return sibling;
             }
@@ -31,13 +31,30 @@ pub fn rmad_path() -> PathBuf {
 /// Start `rmad` detached (own process group, no inherited stdio), so it outlives the hook
 /// and isn't killed with Claude Code's hook process group.
 pub fn spawn_detached() -> std::io::Result<()> {
-    Command::new(rmad_path())
-        .stdin(Stdio::null())
+    let mut cmd = Command::new(rmad_path());
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map(|_| ())
+        .stderr(Stdio::null());
+    detach(&mut cmd);
+    cmd.spawn().map(|_| ())
+}
+
+/// Own process group (Unix) / no console and a new process group (Windows), so the child
+/// outlives the hook and isn't killed with the agent's process group.
+pub fn detach(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
 }
 
 pub fn client(cfg: &Config) -> Client {

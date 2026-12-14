@@ -12,7 +12,9 @@ fn env_path(var: &str) -> Option<PathBuf> {
 }
 
 fn home() -> PathBuf {
-    env_path("HOME").unwrap_or_else(|| PathBuf::from("/tmp"))
+    env_path("HOME")
+        .or_else(|| env_path("USERPROFILE"))
+        .unwrap_or_else(std::env::temp_dir)
 }
 
 /// `$RMA_HOME` puts everything (config, data, socket) under one directory.
@@ -23,6 +25,11 @@ fn rma_home() -> Option<PathBuf> {
 pub fn config_dir() -> PathBuf {
     rma_home()
         .or_else(|| env_path("XDG_CONFIG_HOME").map(|p| p.join(APP)))
+        .or_else(|| {
+            cfg!(windows)
+                .then(|| env_path("APPDATA").map(|p| p.join(APP)))
+                .flatten()
+        })
         .unwrap_or_else(|| home().join(".config").join(APP))
 }
 
@@ -33,6 +40,11 @@ pub fn config_file() -> PathBuf {
 pub fn data_dir() -> PathBuf {
     rma_home()
         .or_else(|| env_path("XDG_DATA_HOME").map(|p| p.join(APP)))
+        .or_else(|| {
+            cfg!(windows)
+                .then(|| env_path("LOCALAPPDATA").map(|p| p.join(APP)))
+                .flatten()
+        })
         .unwrap_or_else(|| home().join(".local").join("share").join(APP))
 }
 
@@ -50,6 +62,7 @@ pub fn runtime_dir() -> PathBuf {
 /// Unix socket paths are limited (`sun_path`: 108 bytes on Linux, 104 on macOS).
 pub const MAX_SOCKET_PATH: usize = 100;
 
+/// The daemon's Unix socket, or on Windows its endpoint file (see [`crate::transport`]).
 pub fn socket_file() -> PathBuf {
     shorten_socket(env_path("RMA_SOCKET").unwrap_or_else(|| runtime_dir().join("rmad.sock")))
 }
@@ -59,7 +72,7 @@ pub fn socket_file() -> PathBuf {
 /// That directory sits in a shared temp dir, so both sides check it with
 /// [`socket_dir_is_private`] before trusting it.
 pub fn shorten_socket(p: PathBuf) -> PathBuf {
-    if p.as_os_str().len() <= MAX_SOCKET_PATH {
+    if cfg!(windows) || p.as_os_str().len() <= MAX_SOCKET_PATH {
         return p;
     }
     let h = blake3::hash(p.as_os_str().as_encoded_bytes()).to_hex();
@@ -81,6 +94,13 @@ pub fn is_shortened(sock: &Path) -> bool {
 /// The socket's directory is owned by the same user as `$HOME` and not accessible to
 /// others. Guards the shortened path in a shared temp dir against another user
 /// pre-creating it.
+#[cfg(windows)]
+pub fn socket_dir_is_private(_sock: &Path) -> bool {
+    false
+}
+
+/// See the Unix version.
+#[cfg(unix)]
 pub fn socket_dir_is_private(sock: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let (Some(dir), Some(home)) = (sock.parent(), std::env::var_os("HOME")) else {
@@ -114,6 +134,7 @@ pub fn backups_dir() -> PathBuf {
 mod socket_tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn long_socket_paths_are_shortened_deterministically() {
         let short = PathBuf::from("/run/user/1000/rtk_mult_agent/rmad.sock");
@@ -126,6 +147,7 @@ mod socket_tests {
         assert!(!is_shortened(&short));
     }
 
+    #[cfg(unix)]
     #[test]
     fn private_dir_check() {
         use std::os::unix::fs::PermissionsExt;

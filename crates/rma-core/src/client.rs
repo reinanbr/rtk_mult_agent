@@ -4,8 +4,8 @@
 use crate::protocol::{Op, Request, Response, PROTOCOL_VERSION};
 use anyhow::{bail, Context, Result};
 
+use crate::transport::{self, Stream};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -37,7 +37,7 @@ impl Client {
                 self.socket.display()
             );
         }
-        let stream = UnixStream::connect(&self.socket)
+        let stream = transport::connect(&self.socket)
             .with_context(|| format!("connect {}", self.socket.display()))?;
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
@@ -57,8 +57,8 @@ impl Client {
 
 /// One open connection to the daemon.
 pub struct Conn {
-    stream: UnixStream,
-    reader: BufReader<UnixStream>,
+    stream: Stream,
+    reader: BufReader<Stream>,
 }
 
 impl Conn {
