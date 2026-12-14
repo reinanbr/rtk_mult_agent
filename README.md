@@ -11,11 +11,52 @@ parallel subagents, or several sessions on the same repo. It sits in front of
 > **Status: v0.2.0 (milestones M0–M8).** Shared command cache (including test runners
 > and linters), per-agent and global budgets, handoff compression, repo map, MCP server,
 > multi-session and cross-repo caching, an optional API proxy with real per-agent usage,
-> and Linux, macOS and Windows builds. Measured against RTK on short Haiku tasks, rma is a
-> statistical tie on cost: see [Benchmark (v0.2.0)](#benchmark-v020-rma-vs-rtk) and the
+> and Linux, macOS and Windows builds. Against RTK: with a Sonnet orchestrator and the
+> proxy sending subagents to Haiku, **67.8% cheaper and first on every metric**; on
+> same-model Haiku runs, a statistical tie on cost. See
+> [the configurations that beat RTK](#-the-configurations-that-beat-rtk) and the
 > limitations below.
 
-## ⭐ The configuration that ranked first against RTK
+## ⭐ The configurations that beat RTK
+
+**With a larger orchestrator, rma wins on every metric.** Multi-agent run with the
+main agent on Sonnet, 8 interleaved rounds:
+
+| | RTK (all Sonnet) | rma defaults | **rma + proxy, subagents on Haiku** |
+|---|---|---|---|
+| cost per run (real, per serving model) | $0.260 | $0.233 (−10.6%, t −1.27) | **$0.084 (−67.8%, t −25.8)** |
+| tokens, all agents | — | −3.9% | **−12.6%** |
+| tool output in context | — | −7.2% | **−25.1%** |
+| peak / mean context | — | +1.6% / −0.6% | **−7.3% / −4.0%** |
+| output tokens | — | +5.4% | **−2.2%** |
+| answer keywords | 100% | 100% | **100%** |
+| rank over 8 metrics | 3rd (2.38) | 2nd (2.25) | **1st in all 8 (1.00)** |
+
+The routed configuration is RTK's output filtering plus rma's shared cache and
+subagent note, with every subagent request sent to Haiku by the rma proxy (the main
+agent stays on Sonnet):
+
+```toml
+[proxy]
+subagent_model = "claude-haiku-5-5"   # every subagent request, from its first one
+```
+
+```bash
+rma proxy start && export ANTHROPIC_BASE_URL=http://127.0.0.1:8788
+```
+
+Caveats:
+- **Quality:** the answer check is a keyword match (all configurations scored 100%),
+  not a quality score. Haiku subagents are fine for exploration and reading; check
+  your own tasks before routing work that needs the larger model.
+- **Measuring cost:** Claude Code prices a routed request at the model it asked
+  for, so its `total_cost_usd` overstates routed runs ($0.31 reported vs $0.12 real
+  in one run). The report reprices every request by the model that served it; that
+  price matches Claude Code's own figure exactly on unrouted runs.
+- **Prompt cache:** routed subagents can't reuse the main agent's prompt cache
+  (caches are per model), and the saving already includes that cost.
+
+### Same-model runs: rma defaults vs RTK
 
 In the final interleaved benchmark (8 rounds × 3 workloads, Haiku), **rma with its
 default configuration ranked 1st** on mean rank over 8 metrics (1.46 vs RTK's 1.50), with
@@ -129,10 +170,11 @@ The daemon starts on demand and exits after 30 idle minutes. See
 
 ## Honest limitations
 
-- **Against RTK alone, savings are within noise on short tasks.** rma runs RTK and adds
-  caching and context hygiene on top; on the benchmark's short Haiku tasks the cost
-  difference from RTK is ±2–5% and never statistically significant (see Benchmark v0.2.0).
-  RTK itself is also a statistical tie with no tool at all on these tasks.
+- **With one model for every agent, savings against RTK are within noise.** rma runs RTK
+  and adds caching and context hygiene on top; on the benchmark's short Haiku tasks the
+  cost difference is ±2–5% and never significant. RTK itself is also a statistical tie
+  with no tool at all on these tasks. The large saving (−67.8%) needs a larger
+  orchestrator and the proxy's `subagent_model`.
 - **A shared cache saves time across agents, not tokens.** When agent B gets agent A's
   cached output, B still reads it. Token savings come from same-agent repeats, compacted
   listings, the orientation line, the subagent note, handoffs and the findings board.
@@ -220,8 +262,9 @@ and history re-sent on every request (subagents: ~11 of 13 requests). Tool outpu
 tokens. About 65% of output tokens are hidden reasoning (`thinking: adaptive`,
 `effort: medium` in every request). So the levers are the number of requests, what stays
 in context, and generated tokens, not output filtering alone. The proxy's per-subagent
-model (P5b) and effort (P6) target the last; they were not yet measured with a larger
-main model (planned: Sonnet orchestrator, Haiku subagents).
+model (P5b) targets the price of those tokens: with a Sonnet orchestrator and Haiku
+subagents it cut cost by 67.8% (see the top of this README,
+`bench/results/2026-12-14-sonnet-route`).
 
 ## Benchmark (M5): no measurable savings yet
 
@@ -438,7 +481,7 @@ before any summary.
 | M6 | Independent sessions on the same repo: global/daily budgets, cross-session invalidation test, shared map cache, opt-in content-keyed worktree cache, chained-command caching, N-session benchmark | done |
 | M7 | Sessions on different repos: dependency-store content cache, cross-repo map, repo-independent allowlisted cache, `gain --by-repo`, N-repo benchmark | done |
 | M8 | v0.2.0: test-runner/linter cache, own permission check, richer map + orientation line, subagent note, `git ls-files` compaction, API proxy (usage, dedup, routing, per-subagent model and effort), Windows, CI on Linux/macOS/Windows, releases, benchmark vs RTK | done |
-| next | Sonnet-orchestrator benchmark of per-subagent model/effort; crates.io publish; RTK upstream contribution (`rtk read --range`, issue #4111). Ready-to-paste prompt and state: [docs/NEXT_STEPS.md](docs/NEXT_STEPS.md) | planned |
+| next | crates.io publish; routed effort (`subagent_effort` + `subagent_model`) A/B; RTK upstream PR [rtk-ai/rtk#5498](https://github.com/rtk-ai/rtk/pull/5498) (`rtk read --range`, issue #4111) in review. Prompt and state: [docs/NEXT_STEPS.md](docs/NEXT_STEPS.md) | planned |
 
 ## Licence
 

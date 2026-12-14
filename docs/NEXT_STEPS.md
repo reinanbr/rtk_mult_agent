@@ -14,19 +14,13 @@ never claim savings that weren't measured; never run squeez, tokenade or lean-ct
 machine (they write into the real HOME); check first-request context size per run
 for environment drift and drop runs whose result is a usage-limit error. Then do, in
 order:
-1. Sonnet benchmark of per-subagent routing: multi workload, MODEL=sonnet,
-   CONFIGS="rtk rma rmaroute" (rmaroute = proxy with subagent_model = Haiku), 8 rounds.
-   Report cost, tokens, answer keywords and t per workload; update the
-   README benchmark section and the winning-config section only if the result is
-   significant.
-2. If (1) wins, consider rmaeffort + rmaroute together, same protocol.
+1. (Done: Sonnet orchestrator + Haiku subagents via `subagent_model` cost 67.8% less than
+   RTK, t −25.8, 8 rounds, `bench/results/2026-12-14-sonnet-route`.) Next: A/B
+   `subagent_model` + `subagent_effort` together, and a quality check beyond keywords
+   (e.g. graded answers) before recommending routing for non-exploration subagents.
+2. Follow RTK PR rtk-ai/rtk#5498 (`rtk read --range`, issue #4111): answer reviews as
+   the same author; I sign the CLA myself.
 3. Ask me before publishing to crates.io (`cargo publish --workspace`, irreversible).
-4. Upstream contribution to rtk-ai/rtk (only after I confirm): issue #4111,
-   `rtk read FILE --range A,B` + rewrite of the strict read-only `sed -n 'A,Bp' FILE`,
-   branch feat/read-line-range on develop, Conventional Commits, author
-   Reinan Bezerra (GitHub reinanbr; email from my git config / local memory); I sign their
-   CLA myself; show me the exact
-   commit and PR text before forking or pushing anything.
 ```
 
 ## State
@@ -49,7 +43,7 @@ order:
 
 | item | notes |
 |---|---|
-| Sonnet orchestrator benchmark | where per-subagent model and effort should pay off; not measured yet |
+| Sonnet orchestrator benchmark | done: −67.8% cost with Haiku subagents (P5b) |
 | crates.io | `cargo publish --workspace --dry-run` passes in CI; publishing needs explicit approval |
-| RTK #4111 contribution | paused by the user until rma work is done; previous partial clone was in a temporary dir and may be gone |
+| RTK #4111 contribution | PR rtk-ai/rtk#5498 open (fork reinanbr/rtk, branch feat/read-line-range); CLA to be signed by the user |
 | Larger workloads | many subagents reading the same files, long sessions: where cache and pointers should show token savings |
