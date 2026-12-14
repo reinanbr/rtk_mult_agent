@@ -898,3 +898,62 @@ fn external_queries_are_shared_across_repos_with_the_same_remote() {
     let runs = std::fs::read_to_string(tmp.path().join("runs")).unwrap();
     assert_eq!(runs.lines().count(), 2);
 }
+
+/// A fake test runner on PATH that counts its real runs in a file outside the repo.
+fn fake_runner(bin: &Path, name: &str, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(bin).unwrap();
+    let p = bin.join(name);
+    std::fs::write(&p, format!("#!/bin/sh\necho run >> \"$COUNT\"\n{script}\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn test_runners_passing_runs_shared_failures_and_writers_rerun() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let bin = tmp.path().join("bin");
+    let count = tmp.path().join("count");
+    fake_runner(&bin, "pytest", "echo '3 passed in 0.01s'");
+    fake_runner(&bin, "jest", "echo 'FAIL a.test.js'; exit 1");
+    fake_runner(&bin, "mypy", "echo x >> generated.txt; echo 'Success'");
+    let h = Harness::with_config("/nonexistent", "");
+    let runs = || {
+        std::fs::read_to_string(&count)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let line = |agent: &str, t: &str, cmd: &str| {
+        format!(
+            "PATH={}:$PATH COUNT={} {}",
+            bin.display(),
+            count.display(),
+            exec_line(agent, t, cmd)
+        )
+    };
+
+    let a = h.sh(&line("a", "t1", "pytest -q"), &r, None);
+    assert!(text(&a).contains("3 passed"));
+    let b = h.sh(&line("b", "t2", "pytest -q"), &r, None);
+    assert!(text(&b).starts_with("[rma cache hit:"), "{}", text(&b));
+    assert!(text(&b).contains("3 passed"));
+    assert_eq!(runs(), 1, "a passing run is shared");
+
+    for (ag, t) in [("a", "t3"), ("b", "t4")] {
+        let o = h.sh(&line(ag, t, "jest"), &r, None);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(!text(&o).contains("[rma"));
+    }
+    assert_eq!(runs(), 3, "failing runs are never served from the cache");
+
+    for (ag, t) in [("a", "t5"), ("b", "t6")] {
+        let o = h.sh(&line(ag, t, "mypy src"), &r, None);
+        assert!(!text(&o).contains("[rma"), "{}", text(&o));
+    }
+    assert_eq!(
+        runs(),
+        5,
+        "a run that changes the working tree is not stored"
+    );
+}

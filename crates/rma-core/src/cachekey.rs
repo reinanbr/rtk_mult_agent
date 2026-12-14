@@ -16,7 +16,10 @@
 //!    - Files: stat of each argument that exists, a marker for those that don't;
 //!    - Listing: stat of every entry of each listed directory;
 //!    - Recursive: refuses scopes that contain `.git` or gitignored entries, then stat of
-//!      every directory under the scope (catches empty dirs, renames, deletions).
+//!      every directory under the scope (catches empty dirs, renames, deletions);
+//!    - Build (test runners, linters, type checkers): build-related environment
+//!      variables, stat of dependency-install markers (`node_modules/.package-lock.json`,
+//!      `.venv/pyvenv.cfg`, …), `.env*` files and toolchain binaries.
 //!
 //! Any failure (not a git repo, too many dirty paths, ignored files in scope, git error)
 //! returns [`KeyError`] and the command runs uncached. Known blind spots are listed in
@@ -816,6 +819,7 @@ fn compute_path(input: &KeyInput) -> Result<CacheKey, KeyError> {
         InputClass::Version | InputClass::External => {
             unreachable!("compute dispatches these to compute_external")
         }
+        InputClass::Build => build_inputs(&root, &mut s),
         InputClass::GitState => {
             let refs = git(
                 &root,
@@ -910,6 +914,65 @@ fn compute_path(input: &KeyInput) -> Result<CacheKey, KeyError> {
         digest: blake3::hash(s.as_bytes()).to_hex().to_string(),
         repo_root: root,
     })
+}
+
+/// Environment prefixes that change how test runners, linters and compilers behave.
+const BUILD_ENV_PREFIXES: &[&str] = &[
+    "CARGO",
+    "RUST",
+    "NODE_",
+    "NPM_CONFIG_",
+    "PYTHON",
+    "PYTEST_",
+    "VIRTUAL_ENV",
+    "CONDA_",
+    "GO",
+    "CGO_",
+    "JAVA_",
+    "CI",
+    "DATABASE_URL",
+    "TZ",
+];
+
+/// Toolchains whose binary identifies the compiler/interpreter version.
+const BUILD_TOOLCHAINS: &[&str] = &["rustc", "cargo", "node", "python3", "python", "go", "tsc"];
+
+/// Inputs of a test/lint run that git doesn't see: installed dependencies (gitignored),
+/// local env files, toolchain binaries and build-related environment variables. Paths in
+/// git status are already covered by the common part of the key.
+fn build_inputs(root: &Path, s: &mut String) {
+    let mut env: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| BUILD_ENV_PREFIXES.iter().any(|p| k.starts_with(p)))
+        .collect();
+    env.sort();
+    for (k, v) in env {
+        let _ = writeln!(s, "e {k}={v}");
+    }
+    for marker in [
+        "node_modules/.package-lock.json",
+        "node_modules/.modules.yaml",
+        "node_modules/.yarn-state.yml",
+        ".pnp.cjs",
+        ".venv/pyvenv.cfg",
+        "venv/pyvenv.cfg",
+        ".venv/lib",
+        ".env",
+        ".env.local",
+        ".env.test",
+        "rust-toolchain",
+        "rust-toolchain.toml",
+        ".tool-versions",
+        ".nvmrc",
+        ".python-version",
+    ] {
+        let _ = writeln!(s, "m {marker} {}", stat_sig(&root.join(marker)));
+    }
+    for t in BUILD_TOOLCHAINS {
+        if let Some(bin) = which(t) {
+            let real = bin.canonicalize().unwrap_or(bin);
+            let _ = writeln!(s, "t {t} {} {}", real.display(), stat_sig(&real));
+        }
+    }
 }
 
 fn check_not_ignored(root: &Path, argv: &[String], cwd: &Path) -> Result<(), KeyError> {

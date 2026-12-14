@@ -379,7 +379,7 @@ pub fn read_only_argv(argv: &[String]) -> bool {
     let Some(cmd) = argv.first() else {
         return false;
     };
-    if version_form(argv) || external_read_only(argv) {
+    if version_form(argv) || external_read_only(argv) || build_check(argv) {
         return true;
     }
     let args = &argv[1..];
@@ -465,6 +465,112 @@ pub fn version_form(argv: &[String]) -> bool {
         }
         [p, v, c] if basename(p) == "kubectl" && v == "version" => c == "--client",
         [p, sub, f] if tool(p) => f == "--help" && !sub.starts_with('-'),
+        _ => false,
+    }
+}
+
+/// Flags that make a check tool write sources, watch forever, or depend on state outside
+/// the repo (last-failed caches, interactive debuggers).
+const BUILD_REFUSED: &[&str] = &[
+    "--fix",
+    "--fix-dry-run",
+    "--unsafe-fixes",
+    "--allow-dirty",
+    "--allow-staged",
+    "--write",
+    "-w",
+    "--watch",
+    "--watchAll",
+    "-u",
+    "--update",
+    "--updateSnapshot",
+    "--update-snapshots",
+    "--snapshot-update",
+    "--lf",
+    "--last-failed",
+    "--ff",
+    "--failed-first",
+    "--sw",
+    "--stepwise",
+    "--nf",
+    "--new-first",
+    "--pdb",
+    "--trace",
+    "--ui",
+    "--open",
+    "-o",
+    "--output",
+    "--output-file",
+    "-coverprofile",
+    "-cpuprofile",
+    "-memprofile",
+    "-blockprofile",
+    "-mutexprofile",
+    "-outputdir",
+    "-trace",
+    "--bless",
+    "--accept",
+];
+
+/// Test runners, linters and type checkers in check-only form (brief F1: "test runners in
+/// read mode, linters, tsc --noEmit"). They may write build artifacts and caches, which
+/// live in gitignored directories; a run that changes anything git sees is not stored
+/// (the key after the run differs). `rtk lint`/`rtk vitest` are RTK's names for eslint
+/// and `vitest run`. Runners started via `npx`, `pnpm exec`, `bunx`, `uv run`,
+/// `poetry run` or `python -m` are unwrapped first.
+pub fn build_check(argv: &[String]) -> bool {
+    let Some(cmd) = argv.first() else {
+        return false;
+    };
+    let args = &argv[1..];
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    let tool = basename(cmd);
+    // Runners that just start another tool.
+    match (tool, a.as_slice()) {
+        ("npx" | "bunx", [_, ..]) if !a[0].starts_with('-') => return build_check(args),
+        ("pnpm" | "uv" | "poetry", ["exec" | "run", _, ..]) => return build_check(&args[1..]),
+        (
+            "python" | "python3",
+            ["-m", "pytest" | "mypy" | "ruff" | "black" | "pylint" | "flake8", ..],
+        ) => return build_check(&args[1..]),
+        _ => {}
+    }
+    let refused = |x: &str| {
+        BUILD_REFUSED
+            .iter()
+            .any(|f| x == *f || x.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
+    };
+    if a.iter().any(|x| refused(x)) {
+        return false;
+    }
+    let sub = a.first().copied().unwrap_or("");
+    match tool {
+        "cargo" => match sub {
+            "test" | "check" | "clippy" => true,
+            "nextest" => a.get(1) == Some(&"run"),
+            "fmt" => a.contains(&"--check"),
+            _ => false,
+        },
+        "go" => matches!(sub, "test" | "vet"),
+        "gofmt" => a.iter().any(|x| *x == "-l" || *x == "-d"),
+        "golangci-lint" => sub == "run",
+        "pytest" | "py.test" | "mypy" | "pyright" | "flake8" | "pylint" | "jest" | "vitest"
+        | "lint" | "eslint" => !(tool == "vitest" && sub == "watch"),
+        "ruff" => match sub {
+            "check" => true,
+            "format" => a.iter().any(|x| *x == "--check" || *x == "--diff"),
+            _ => false,
+        },
+        "black" => a.iter().any(|x| *x == "--check" || *x == "--diff"),
+        "prettier" => a
+            .iter()
+            .any(|x| matches!(*x, "--check" | "-c" | "--list-different" | "-l")),
+        "tsc" => {
+            a.contains(&"--noEmit") && !a.iter().any(|x| matches!(*x, "-b" | "--build" | "--watch"))
+        }
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            sub == "test" || (matches!(sub, "run" | "run-script") && a.get(1) == Some(&"test"))
+        }
         _ => false,
     }
 }
@@ -581,6 +687,9 @@ pub enum InputClass {
     /// Repo-independent queries (`docker ps`, `kubectl get`, `gh pr list`, …), opt-in,
     /// short TTL (M7).
     External,
+    /// Test runners, linters, type checkers ([`build_check`]): the whole working tree,
+    /// plus toolchain and dependency-install markers that git doesn't see.
+    Build,
 }
 
 /// Is this logical command cacheable, and how is its key built?
@@ -607,6 +716,9 @@ pub fn cacheable(argv: &[String], allow: &[String]) -> Option<InputClass> {
                     && fs.iter().any(|f| f.len() == 2 && a.contains(&f[1..])))
         })
     };
+    if build_check(argv) {
+        return Some(InputClass::Build);
+    }
     Some(match cmd {
         // `tail -f` was excluded above; time-relative `find` predicates are not cacheable.
         "find"
@@ -747,7 +859,7 @@ mod tests {
         }
         for w in [
             "cargo build",
-            "rtk cargo test",
+            "rtk cargo build",
             "git commit -m x",
             "git branch new-feature",
             "git diff --output=x.patch",
@@ -762,7 +874,7 @@ mod tests {
             "rg --pre ./script foo",
             "sed -i s/a/b/ f",
             "tail -f log",
-            "npm test",
+            "npm install",
             "rm -rf target",
             "touch x",
             "echo hi > f",
@@ -787,7 +899,8 @@ mod tests {
             Some(InputClass::Recursive)
         );
         assert_eq!(class("rtk find . -mmin -5"), None, "time-relative");
-        assert_eq!(class("rtk cargo test"), None, "not read-only");
+        assert_eq!(class("rtk cargo test"), Some(InputClass::Build));
+        assert_eq!(class("rtk cargo build"), None, "not read-only");
         assert_eq!(class("rtk git push"), None);
         assert_eq!(
             class("rtk git rev-parse HEAD"),
@@ -968,5 +1081,65 @@ mod external_tests {
         assert_eq!(classify(&v("kubectl get pods"), &c), None, "not listed");
         c.versions = false;
         assert_eq!(classify(&v("cargo --version"), &c), None);
+    }
+    #[test]
+    fn test_runners_linters_and_type_checkers_in_check_form() {
+        let c = CacheConfig::default();
+        for yes in [
+            "cargo test",
+            "cargo test -p rma-core -- --nocapture",
+            "cargo clippy --all-targets -- -D warnings",
+            "cargo check",
+            "cargo nextest run",
+            "cargo fmt --check",
+            "go test ./...",
+            "go vet ./...",
+            "pytest -q tests/",
+            "python -m pytest -x",
+            "uv run pytest",
+            "mypy src",
+            "ruff check .",
+            "ruff format --check",
+            "black --check .",
+            "tsc --noEmit",
+            "npx tsc --noEmit -p .",
+            "lint src",
+            "eslint .",
+            "prettier --check .",
+            "jest",
+            "vitest",
+            "npm test",
+            "npm run test",
+            "pnpm test",
+        ] {
+            assert_eq!(classify(&v(yes), &c), Some(InputClass::Build), "{yes}");
+            assert!(read_only_argv(&v(yes)), "{yes}");
+        }
+        for no in [
+            "cargo build",
+            "cargo clippy --fix",
+            "cargo clippy --fix --allow-dirty",
+            "cargo fmt",
+            "go test -coverprofile=c.out ./...",
+            "go test -o t.bin",
+            "go build",
+            "pytest --lf",
+            "pytest --snapshot-update",
+            "ruff check --fix .",
+            "ruff format .",
+            "black .",
+            "eslint --fix .",
+            "prettier --write .",
+            "tsc",
+            "tsc -b --noEmit",
+            "jest -u",
+            "jest --watch",
+            "vitest watch",
+            "vitest -u",
+            "npm run build",
+            "npx cowsay hi",
+        ] {
+            assert_ne!(classify(&v(no), &c), Some(InputClass::Build), "{no}");
+        }
     }
 }

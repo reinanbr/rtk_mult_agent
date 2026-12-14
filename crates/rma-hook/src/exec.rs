@@ -93,6 +93,8 @@ pub fn render_hit(
     (out, unb64(&e.stderr_b64))
 }
 
+/// Exit codes whose output may be stored. Test runners and linters: only passing runs,
+/// so a flaky failure is always re-run.
 fn storable_exit(argv: &[String], code: i32) -> bool {
     let seg = Segment {
         words: argv.to_vec(),
@@ -402,6 +404,11 @@ mod tests {
         assert!(!storable_exit(&v("rtk git status"), 1));
         assert!(storable_exit(&v("rtk grep foo a"), 1), "grep: no match");
         assert!(!storable_exit(&v("rtk grep foo a"), 2));
+        assert!(storable_exit(&v("rtk cargo test"), 0));
+        assert!(
+            !storable_exit(&v("rtk cargo test"), 101),
+            "failing tests re-run"
+        );
     }
 
     #[test]
