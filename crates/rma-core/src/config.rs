@@ -27,9 +27,12 @@ pub struct Config {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct GuidanceConfig {
-    /// SessionStart (main agent) and SubagentStart (subagents): batch independent
-    /// read-only commands; subagents report only what the caller needs.
+    /// SubagentStart: subagents report only what the caller needs and batch independent
+    /// read-only commands.
     pub enabled: bool,
+    /// SessionStart: the same note (batch commands, answer directly) for the main agent.
+    /// Off by default: in the benchmark it helped subagents but not independent sessions.
+    pub main: bool,
     /// One line with branch, working-tree state and top-level layout (when no map is
     /// injected), so agents skip `git status` / `ls` to orient themselves.
     pub orientation: bool,
@@ -39,6 +42,7 @@ impl Default for GuidanceConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            main: false,
             orientation: true,
         }
     }

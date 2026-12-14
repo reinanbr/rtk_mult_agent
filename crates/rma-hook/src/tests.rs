@@ -594,7 +594,14 @@ fn map_injected_into_subagents_only_when_configured() {
 
     let session = serde_json::json!({"session_id": "s1", "hook_event_name": "SessionStart", "source": "startup", "cwd": r.path()}).to_string();
     let text = ctx_of(run(&session, &cfg, &Recorder::default()));
-    assert!(text.starts_with(crate::MAIN_GUIDANCE) && !text.contains("[rma repo map:"));
+    assert!(
+        text.starts_with("[rma] repo "),
+        "main agent: orientation only by default"
+    );
+    assert!(!text.contains(crate::MAIN_GUIDANCE) && !text.contains("[rma repo map:"));
+    cfg.guidance.main = true;
+    let text = ctx_of(run(&session, &cfg, &Recorder::default()));
+    assert!(text.starts_with(crate::MAIN_GUIDANCE));
     cfg.map.inject = rma_core::config::MapInject::All;
     assert!(ctx_of(run(&session, &cfg, &Recorder::default())).contains("[rma repo map:"));
 

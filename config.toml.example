@@ -144,9 +144,11 @@ max_body_bytes = 67108864
 # the two largest costs of multi-agent runs: turns (each re-sends the whole context) and
 # subagent reports (they stay in the caller's context).
 [guidance]
-# Main agent: batch independent read-only commands, answer directly.
-# Subagents: report only what the caller needs; batch commands.
+# Subagents: report only what the caller needs; batch independent read-only commands.
 enabled = true
+# The same kind of note for the main agent (batch commands, answer directly). Off by
+# default: in the benchmark it helped subagents but not independent sessions.
+main = false
 # One line with branch, working-tree state and top-level layout when no map is injected
 # (saves the `git status` / `ls` an agent would run to orient itself).
 orientation = true

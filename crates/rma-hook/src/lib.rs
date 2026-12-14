@@ -167,12 +167,11 @@ fn start_context(p: &HookPayload, ctx: &Ctx, event: &str, with_map: bool) -> Hoo
     let g = &ctx.cfg.guidance;
     let mut parts: Vec<String> = Vec::new();
     if g.enabled {
-        let note = if event == "SubagentStart" {
-            SUBAGENT_GUIDANCE
-        } else {
-            MAIN_GUIDANCE
-        };
-        parts.push(note.to_string());
+        if event == "SubagentStart" {
+            parts.push(SUBAGENT_GUIDANCE.to_string());
+        } else if g.main {
+            parts.push(MAIN_GUIDANCE.to_string());
+        }
     }
     let root = p
         .cwd
