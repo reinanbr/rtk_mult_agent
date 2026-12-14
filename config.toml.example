@@ -138,6 +138,9 @@ dedup_min_bytes = 1024
 # x-claude-code-agent-id header) to "low" / "medium" / "high". Only lowers what the client
 # sent, never adds or raises it. Changes quality as well as cost. "" = off.
 subagent_effort = ""
+# P5b: model for every subagent request, from its first one (e.g. "claude-haiku-5-5"
+# while the main agent runs a larger model). Changes quality as well as cost. "" = off.
+subagent_model = ""
 max_body_bytes = 67108864
 
 # P5: model per subagent type (opt-in; changes quality as well as cost).

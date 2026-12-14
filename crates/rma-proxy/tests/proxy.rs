@@ -234,6 +234,7 @@ fn proxy_forwards_records_usage_and_applies_opt_in_transforms() {
         cfg.daemon.autostart = false;
         cfg.proxy.upstream = upstream.clone();
         cfg.proxy.subagent_effort = "low".into();
+        cfg.proxy.subagent_model = "claude-haiku-5-5".into();
         rt.block_on(async {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = l.local_addr().unwrap();
@@ -256,16 +257,19 @@ fn proxy_forwards_records_usage_and_applies_opt_in_transforms() {
     };
     let mut medium = serde_json::json!({"model": "m", "stream": true, "max_tokens": 10,
         "messages": [{"role": "user", "content": "x"}], "output_config": {"effort": "medium"}});
+    let got = send_as(Some("sub1"), &medium);
+    assert_eq!(got["output_config"]["effort"], "low");
     assert_eq!(
-        send_as(Some("sub1"), &medium)["output_config"]["effort"],
-        "low"
+        got["model"], "claude-haiku-5-5",
+        "P5b: subagents routed from request one"
     );
     assert_eq!(send_as(None, &medium), medium, "main agent untouched");
     medium["output_config"]["effort"] = "low".into();
+    medium["model"] = "claude-haiku-5-5".into();
     assert_eq!(
         send_as(Some("sub1"), &medium),
         medium,
-        "already low: untouched"
+        "already low and haiku: untouched"
     );
     wait_requests(5);
     assert!(

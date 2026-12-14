@@ -161,6 +161,16 @@ impl Proxy {
                 changed = true;
             }
         }
+        let sub_model = &self.pcfg().subagent_model;
+        if subagent && info.routed_from.is_none() && !sub_model.is_empty() {
+            let current = v.get("model").and_then(|m| m.as_str()).map(String::from);
+            if let Some(cur) = current.filter(|c| c != sub_model) {
+                v["model"] = serde_json::Value::String(sub_model.clone());
+                info.model = Some(sub_model.clone());
+                info.routed_from = Some(cur);
+                changed = true;
+            }
+        }
         let effort = &self.pcfg().subagent_effort;
         if subagent && !effort.is_empty() {
             if let Some(from) = transform::lower_effort(&mut v, effort) {

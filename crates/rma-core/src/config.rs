@@ -72,6 +72,10 @@ pub struct ProxyConfig {
     /// an `output_config.effort` the client already sent; never raises it, never adds it.
     /// Empty = off.
     pub subagent_effort: String,
+    /// P5b: model for every subagent request (Claude Code's `x-claude-code-agent-id`
+    /// header), from the subagent's first request on, so one conversation never switches
+    /// model. `route` (by agent type) wins when it applies. Empty = off.
+    pub subagent_model: String,
     /// Larger request bodies are refused with 413.
     pub max_body_bytes: usize,
 }
@@ -85,6 +89,7 @@ impl Default for ProxyConfig {
             dedup_min_bytes: 1024,
             route: Default::default(),
             subagent_effort: String::new(),
+            subagent_model: String::new(),
             max_body_bytes: 64 << 20,
         }
     }
