@@ -158,6 +158,27 @@ pub fn route(
     Some(current)
 }
 
+/// Effort levels from least to most reasoning.
+const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// P6: lower `output_config.effort` to `target` when the request asks for more. Returns
+/// the level the client asked for when it changed. Never adds the field (a model without
+/// effort support would reject it) and never raises it.
+pub fn lower_effort(body: &mut Value, target: &str) -> Option<String> {
+    let want = EFFORTS.iter().position(|e| *e == target)?;
+    let current = body
+        .get("output_config")?
+        .get("effort")?
+        .as_str()?
+        .to_string();
+    let have = EFFORTS.iter().position(|e| *e == current)?;
+    if have <= want {
+        return None;
+    }
+    body["output_config"]["effort"] = Value::String(target.to_string());
+    Some(current)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +274,30 @@ mod tests {
         );
         assert_eq!(body["model"], "claude-haiku-5-5");
         assert_eq!(route(&mut body, Some("Explore"), &t), None, "already");
+    }
+
+    #[test]
+    fn effort_is_only_lowered() {
+        let mut b = json!({"model": "m", "output_config": {"effort": "medium"}});
+        assert_eq!(lower_effort(&mut b, "low").as_deref(), Some("medium"));
+        assert_eq!(b["output_config"]["effort"], "low");
+        let mut b = json!({"output_config": {"effort": "low"}});
+        assert_eq!(lower_effort(&mut b, "medium"), None, "never raised");
+        assert_eq!(b["output_config"]["effort"], "low");
+        let mut b = json!({"model": "m"});
+        assert_eq!(lower_effort(&mut b, "low"), None, "never added");
+        assert!(b.get("output_config").is_none());
+        let mut b = json!({"output_config": {"effort": "weird"}});
+        assert_eq!(
+            lower_effort(&mut b, "low"),
+            None,
+            "unknown level left alone"
+        );
+        let mut b = json!({"output_config": {"effort": "high"}});
+        assert_eq!(
+            lower_effort(&mut b, "bogus"),
+            None,
+            "unknown target ignored"
+        );
     }
 }

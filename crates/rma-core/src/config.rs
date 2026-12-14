@@ -67,6 +67,11 @@ pub struct ProxyConfig {
     /// P5: model per agent type, e.g. `Explore = "claude-haiku-5-5"`. Applied only to
     /// requests attributed to a subagent of that type. Empty = off.
     pub route: std::collections::BTreeMap<String, String>,
+    /// P6: lower the reasoning effort of subagent requests (those carrying Claude Code's
+    /// `x-claude-code-agent-id` header) to this level: `low`, `medium`, `high`. Only lowers
+    /// an `output_config.effort` the client already sent; never raises it, never adds it.
+    /// Empty = off.
+    pub subagent_effort: String,
     /// Larger request bodies are refused with 413.
     pub max_body_bytes: usize,
 }
@@ -79,6 +84,7 @@ impl Default for ProxyConfig {
             dedup_tool_results: false,
             dedup_min_bytes: 1024,
             route: Default::default(),
+            subagent_effort: String::new(),
             max_body_bytes: 64 << 20,
         }
     }

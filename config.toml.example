@@ -134,6 +134,10 @@ listen = "127.0.0.1:8788"              # loopback only
 upstream = "https://api.anthropic.com" # or another proxy (e.g. RTK's)
 dedup_tool_results = false             # P2: replace repeated identical tool results
 dedup_min_bytes = 1024
+# P6: lower the reasoning effort of subagent requests (Claude Code marks them with an
+# x-claude-code-agent-id header) to "low" / "medium" / "high". Only lowers what the client
+# sent, never adds or raises it. Changes quality as well as cost. "" = off.
+subagent_effort = ""
 max_body_bytes = 67108864
 
 # P5: model per subagent type (opt-in; changes quality as well as cost).

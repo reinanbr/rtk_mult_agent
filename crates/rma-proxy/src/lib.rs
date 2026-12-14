@@ -99,6 +99,8 @@ struct RequestInfo {
     attribution: Option<Attribution>,
     model: Option<String>,
     routed_from: Option<String>,
+    /// P6: the effort level the client asked for, when it was lowered.
+    effort_from: Option<String>,
     dedup: transform::DedupStats,
 }
 
@@ -120,8 +122,9 @@ impl Proxy {
         &self.cfg.proxy
     }
 
-    /// Inspect (and, if enabled, transform) a Messages request body.
-    async fn prepare(&self, body: Bytes) -> (Bytes, RequestInfo) {
+    /// Inspect (and, if enabled, transform) a Messages request body. `subagent`: the
+    /// request carries Claude Code's `x-claude-code-agent-id` header.
+    async fn prepare(&self, body: Bytes, subagent: bool) -> (Bytes, RequestInfo) {
         let mut info = RequestInfo::default();
         let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&body) else {
             return (body, info);
@@ -145,6 +148,14 @@ impl Proxy {
             if let Some(from) = transform::route(&mut v, ty.as_deref(), &self.pcfg().route) {
                 info.model = v.get("model").and_then(|m| m.as_str()).map(String::from);
                 info.routed_from = Some(from);
+                changed = true;
+            }
+        }
+        let effort = &self.pcfg().subagent_effort;
+        if subagent && !effort.is_empty() {
+            if let Some(from) = transform::lower_effort(&mut v, effort) {
+                tracing::debug!("subagent effort {from} -> {effort}");
+                info.effort_from = Some(from);
                 changed = true;
             }
         }
@@ -207,8 +218,16 @@ impl Proxy {
             .and_then(|v| v.to_str().ok())
             .map(String::from);
         let original_len = body.len();
+        // Subagent requests also carry the agent id (verified with Claude Code 2.1.346);
+        // the main agent's don't.
+        let header_agent = parts
+            .headers
+            .get("x-claude-code-agent-id")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let subagent = header_agent.is_some();
         let (body, info) = if is_messages {
-            self.prepare(body).await
+            self.prepare(body, subagent).await
         } else {
             (body, RequestInfo::default())
         };
@@ -261,7 +280,11 @@ impl Proxy {
                     .as_ref()
                     .map(|a| a.session_id.clone())
                     .or(header_session),
-                agent: info.attribution.as_ref().map(|a| a.agent.clone()),
+                agent: info
+                    .attribution
+                    .as_ref()
+                    .map(|a| a.agent.clone())
+                    .or(header_agent),
                 agent_type: info.attribution.as_ref().and_then(|a| a.agent_type.clone()),
                 repo: info.attribution.as_ref().and_then(|a| a.repo.clone()),
                 path: parts.uri.path().to_string(),

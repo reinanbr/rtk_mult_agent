@@ -227,5 +227,51 @@ fn proxy_forwards_records_usage_and_applies_opt_in_transforms() {
     assert_eq!(total(|x| x.dedup_blocks), 1);
     assert!(total(|x| x.dedup_saved_bytes) > 2000);
 
+    // P6: subagent requests (x-claude-code-agent-id) get a lower effort; the main
+    // agent's, and an effort already at or below the target, pass byte for byte.
+    let effort_proxy = {
+        let mut cfg = rma_core::Config::default();
+        cfg.daemon.autostart = false;
+        cfg.proxy.upstream = upstream.clone();
+        cfg.proxy.subagent_effort = "low".into();
+        rt.block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            tokio::spawn(rma_proxy::serve(l, cfg));
+            format!("http://{addr}")
+        })
+    };
+    let send_as = |agent: Option<&str>, body: &serde_json::Value| -> serde_json::Value {
+        rt.block_on(async {
+            let mut r = reqwest::Client::new()
+                .post(format!("{effort_proxy}/v1/messages"))
+                .header("x-api-key", "sk-test")
+                .body(serde_json::to_vec(body).unwrap());
+            if let Some(a) = agent {
+                r = r.header("x-claude-code-agent-id", a);
+            }
+            assert_eq!(r.send().await.unwrap().status(), 200);
+        });
+        serde_json::from_slice(&seen.lock().unwrap().body).unwrap()
+    };
+    let mut medium = serde_json::json!({"model": "m", "stream": true, "max_tokens": 10,
+        "messages": [{"role": "user", "content": "x"}], "output_config": {"effort": "medium"}});
+    assert_eq!(
+        send_as(Some("sub1"), &medium)["output_config"]["effort"],
+        "low"
+    );
+    assert_eq!(send_as(None, &medium), medium, "main agent untouched");
+    medium["output_config"]["effort"] = "low".into();
+    assert_eq!(
+        send_as(Some("sub1"), &medium),
+        medium,
+        "already low: untouched"
+    );
+    wait_requests(5);
+    assert!(
+        usage().iter().any(|u| u.agent.as_deref() == Some("sub1")),
+        "subagent usage attributed from the header"
+    );
+
     let _ = client.call(Op::Shutdown);
 }
