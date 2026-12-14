@@ -130,7 +130,7 @@ pub fn backups_dir() -> PathBuf {
     data_dir().join("backups")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod socket_tests {
     use super::*;
 

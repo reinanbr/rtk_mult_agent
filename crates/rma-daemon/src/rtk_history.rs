@@ -164,7 +164,16 @@ pub fn read_rows(path: &Path, cwds: &[String], from_ms: i64, to_ms: i64) -> Resu
          FROM commands WHERE project_path = ?1 AND timestamp >= ?2 AND timestamp <= ?3",
     )?;
     let mut out = Vec::new();
-    for cwd in cwds {
+    // RTK records its process cwd, which is canonical (macOS: /var → /private/var).
+    let mut all: Vec<String> = Vec::new();
+    for c in cwds {
+        for v in [c.clone(), canonical(c)] {
+            if !all.contains(&v) {
+                all.push(v);
+            }
+        }
+    }
+    for cwd in &all {
         let rows = stmt.query_map(params![cwd, lo, hi], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -218,10 +227,17 @@ fn has_words(haystack: &str, words: &[&str]) -> bool {
     words.iter().all(|w| tokens.contains(w))
 }
 
+/// `p` with symlinks resolved, or unchanged if that fails.
+fn canonical(p: &str) -> String {
+    std::fs::canonicalize(p)
+        .map(|c| c.display().to_string())
+        .unwrap_or_else(|_| p.to_string())
+}
+
 fn candidate(c: &Call, r: &RtkRow, now_ms: i64) -> bool {
     let end = c.post_ts_ms.unwrap_or(now_ms);
     let words = key_words(r.original_cmd.trim());
-    c.cwd == r.project_path
+    (c.cwd == r.project_path || canonical(&c.cwd) == r.project_path)
         && r.ts_ms >= c.pre_ts_ms - SLACK_BEFORE_MS
         && r.ts_ms <= end + SLACK_AFTER_MS
         && (c.cmds.is_empty() || words.is_empty() || c.cmds.iter().any(|x| has_words(x, &words)))
