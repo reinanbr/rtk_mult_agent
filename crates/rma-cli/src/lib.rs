@@ -1,6 +1,7 @@
 //! `rtk_mult_agent` / `rma` command line.
 
 pub mod install;
+pub mod proxy_cmd;
 pub mod settings;
 
 use anyhow::{Context, Result};
@@ -86,8 +87,16 @@ enum Cmd {
         /// Only this session.
         #[arg(long)]
         session: Option<String>,
+        /// Exact token usage per agent recorded by the proxy (`rma proxy`).
+        #[arg(long)]
+        usage: bool,
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
+    },
+    /// Phase-2 API proxy: real token usage per agent, opt-in transforms.
+    Proxy {
+        #[arg(value_enum)]
+        action: proxy_cmd::ProxyAction,
     },
     /// List session checkpoints saved in this project (F7, `checkpoint.enabled`).
     Sessions {
@@ -222,11 +231,25 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Doctor => doctor(),
         Cmd::Status => status(),
         Cmd::Gain {
+            usage: true,
+            by_repo,
+            session,
+            format,
+            ..
+        } => proxy_cmd::usage(
+            &Config::load_or_default(),
+            session,
+            by_repo,
+            format == Format::Json,
+        ),
+        Cmd::Gain {
             by_agent,
             by_repo,
             session,
             format,
+            ..
         } => gain(session, by_agent, by_repo, format),
+        Cmd::Proxy { action } => proxy_cmd::run(action),
         Cmd::Budget { session, format } => budget(session, format),
         Cmd::Map {
             max_chars,
@@ -322,7 +345,7 @@ fn hook_claude() -> Result<i32> {
     Ok(out.code)
 }
 
-fn client(cfg: &Config) -> rma_core::client::Client {
+pub(crate) fn client(cfg: &Config) -> rma_core::client::Client {
     rma_core::client::Client::new(
         rma_core::paths::socket_file(),
         std::time::Duration::from_millis(cfg.daemon.request_timeout_ms.max(1000)),
@@ -417,7 +440,7 @@ fn load_gain_q(q: GainQuery) -> Result<Vec<AgentGain>> {
     store.gain(&q)
 }
 
-fn short(s: &str, n: usize) -> String {
+pub(crate) fn short(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 

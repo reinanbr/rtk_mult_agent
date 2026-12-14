@@ -1,6 +1,8 @@
-# Phase 2: API proxy (design only)
+# Phase 2: API proxy
 
-Status: **design, not implemented.** Nothing in this repository listens on an HTTP port.
+Status: **P1, P2 and P5 implemented** (`crates/rma-proxy`, binary `rma-proxy`, managed with
+`rma proxy start|stop|status|env`, read with `rma gain --usage`). P3 and P4 remain design.
+P2 and P5 are off by default. See §8 for what was verified.
 Written from scratch; RTK's own proxy (`rtk-proxy`, `rtk llm-proxy`) is BUSL-1.1 and is
 neither used nor consulted beyond its documented behaviour (see
 [VERIFIED_ASSUMPTIONS.md §5](VERIFIED_ASSUMPTIONS.md)).
@@ -100,3 +102,32 @@ Requests carry no agent id. Options, in order of preference:
 `scripts/bench.sh` gets a fourth configuration (RTK + rma + proxy P1) once P1 exists; P2 is
 enabled only if the benchmark shows a net reduction in **billed** tokens (cache reads and
 writes weighted by price), not just in raw input tokens.
+
+## 8. Implementation notes (verified 2026-12-14, Claude Code 2.1.x)
+
+- **Transport.** hyper (HTTP/1.1 server) on a loopback address only (`proxy.listen`,
+  default `127.0.0.1:8788`; anything else is refused), reqwest + rustls upstream. Request
+  bodies are read whole (capped by `proxy.max_body_bytes`), responses stream through chunk
+  by chunk. Hop-by-hop headers are dropped; `accept-encoding: identity` is sent upstream so
+  `usage` can be read from the stream. Everything else, credentials included, is forwarded
+  untouched and never logged (`RMA_LOG=rma_proxy=debug` logs header **names** only).
+- **OAuth works.** A Claude Code session logged in with a subscription (Authorization
+  header, not `x-api-key`) worked through the proxy; the lean-ctx report in §5 did not
+  reproduce here.
+- **Attribution.** Claude Code sends `x-claude-code-session-id` on every Messages request;
+  it equals the hook payload's `session_id` (checked against the ledger). Agent-level
+  attribution uses the newest `tool_result` whose `tool_use_id` is in the ledger, so the
+  first request of each agent is session-only. Rows say which method applied
+  (`tool_use`, `header`, `none`).
+- **P2 dedup** (`proxy.dedup_tool_results`): a tool result whose text equals an earlier
+  one in the same request (≥ `dedup_min_bytes`) becomes `[rma proxy: same output as the
+  earlier <tool> "<arg>" result above (N bytes); not repeated]`. Errors and non-text
+  results are left alone. The transform is a pure function of the conversation prefix, so
+  what was sent on turn N is sent identically on turn N+1 (unit-tested); the JSON is
+  re-serialized only when something changed.
+- **P5 routing** (`[proxy.route]`, e.g. `Explore = "claude-haiku-5-5"`): applies only to
+  requests attributed (via tool results) to a subagent of that type, so a subagent's first
+  request keeps the requested model. Routed rows keep `routed_from`.
+- **RTK's proxy.** rma-proxy doesn't start or stop RTK's. To chain them, point
+  `proxy.upstream` at RTK's proxy URL.
+- Not done: P3, P4; HTTP/2 from the client; Windows service management.

@@ -125,3 +125,17 @@ related = []
 enabled = true
 stores = []
 vendor_dirs = ["vendor", "node_modules", "third_party"]
+
+# Phase 2 API proxy (docs/PROXY_DESIGN.md). Start with `rma proxy start`, then run Claude
+# Code with ANTHROPIC_BASE_URL=http://127.0.0.1:8788. Exact token usage per agent:
+# `rma gain --usage`. Transforms are off by default.
+[proxy]
+listen = "127.0.0.1:8788"              # loopback only
+upstream = "https://api.anthropic.com" # or another proxy (e.g. RTK's)
+dedup_tool_results = false             # P2: replace repeated identical tool results
+dedup_min_bytes = 1024
+max_body_bytes = 67108864
+
+# P5: model per subagent type (opt-in; changes quality as well as cost).
+# [proxy.route]
+# Explore = "claude-haiku-5-5"

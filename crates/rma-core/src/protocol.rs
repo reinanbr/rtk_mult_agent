@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Request {
@@ -59,7 +59,68 @@ pub enum Op {
     Once {
         key: String,
     },
+    /// Proxy (phase 2): who sent a model request, found from the `tool_use_id`s of the
+    /// tool results it carries (newest first). Reply data: `Option<`[`Attribution`]`>`.
+    ProxyAttribute {
+        tool_use_ids: Vec<String>,
+    },
+    /// Proxy: real token usage of one model request.
+    ProxyUsage(ProxyUsage),
+    /// Real usage per agent (`gain --usage`). Reply data: `Vec<`[`UsageGain`]`>`.
+    ProxyGain(GainQuery),
     Shutdown,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Attribution {
+    pub session_id: String,
+    pub agent: String,
+    pub agent_type: Option<String>,
+    pub repo: Option<String>,
+}
+
+/// One request through the proxy. Token counts are the API's own `usage` figures.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ProxyUsage {
+    pub ts_ms: i64,
+    /// `tool_use` (from tool result ids), `header` (session header only) or `none`.
+    pub attribution: String,
+    pub session_id: Option<String>,
+    pub agent: Option<String>,
+    pub agent_type: Option<String>,
+    pub repo: Option<String>,
+    pub path: String,
+    pub model: Option<String>,
+    /// The model the client asked for when routing (P5) changed it.
+    pub routed_from: Option<String>,
+    pub status: u16,
+    pub input_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    /// Bytes of request body removed by tool-result dedup (P2).
+    pub dedup_saved_bytes: u64,
+    pub dedup_blocks: u64,
+    pub request_bytes: u64,
+    pub duration_ms: u64,
+}
+
+/// Real usage grouped per agent (and repo with `by_repo`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct UsageGain {
+    pub session_id: Option<String>,
+    pub agent: Option<String>,
+    pub agent_type: Option<String>,
+    pub repo: Option<String>,
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    pub dedup_saved_bytes: u64,
+    pub dedup_blocks: u64,
+    pub routed: u64,
+    pub errors: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -346,7 +407,7 @@ mod tests {
     fn request_round_trip_is_flat_json() {
         let req = Request::new(Op::Ping);
         let line = serde_json::to_string(&req).unwrap();
-        assert_eq!(line, r#"{"v":3,"op":"ping"}"#);
+        assert_eq!(line, r#"{"v":4,"op":"ping"}"#);
         assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), req);
     }
 

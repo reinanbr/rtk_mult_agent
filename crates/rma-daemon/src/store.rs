@@ -4,7 +4,9 @@
 
 use anyhow::{Context, Result};
 use rma_core::budget::Spent;
-use rma_core::protocol::{AgentGain, GainQuery, LedgerPost, LedgerPre};
+use rma_core::protocol::{
+    AgentGain, Attribution, GainQuery, LedgerPost, LedgerPre, ProxyUsage, UsageGain,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
@@ -19,7 +21,7 @@ fn repo_of(cwd: Option<&str>) -> Option<String> {
     Some(root.canonicalize().unwrap_or(root).display().to_string())
 }
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 pub struct Store {
     conn: Connection,
@@ -164,6 +166,35 @@ impl Store {
                     params![cwd, repo_of(Some(&cwd))],
                 )?;
             }
+        }
+        if version < 7 {
+            // Phase 2 proxy: real `usage` per model request.
+            self.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS proxy_usage (
+                    id                    INTEGER PRIMARY KEY,
+                    ts_ms                 INTEGER NOT NULL,
+                    attribution           TEXT    NOT NULL,
+                    session_id            TEXT,
+                    agent                 TEXT,
+                    agent_type            TEXT,
+                    repo                  TEXT,
+                    path                  TEXT    NOT NULL,
+                    model                 TEXT,
+                    routed_from           TEXT,
+                    status                INTEGER NOT NULL,
+                    input_tokens          INTEGER NOT NULL,
+                    cache_creation_tokens INTEGER NOT NULL,
+                    cache_read_tokens     INTEGER NOT NULL,
+                    output_tokens         INTEGER NOT NULL,
+                    dedup_saved_bytes     INTEGER NOT NULL,
+                    dedup_blocks          INTEGER NOT NULL,
+                    request_bytes         INTEGER NOT NULL,
+                    duration_ms           INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS proxy_usage_ts ON proxy_usage (ts_ms);
+                CREATE INDEX IF NOT EXISTS ledger_tool_use ON ledger (tool_use_id);
+                PRAGMA user_version = 7;",
+            )?;
         }
         Ok(())
     }
@@ -547,6 +578,96 @@ impl Store {
         }
         tx.commit()?;
         Ok(pending.len() + cached)
+    }
+
+    /// The newest ledger row for any of these tool_use ids (proxy attribution).
+    pub fn attribute(&self, ids: &[String]) -> Result<Option<Attribution>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT session_id, agent, agent_type, repo FROM ledger
+             WHERE tool_use_id = ?1 ORDER BY id DESC LIMIT 1",
+        )?;
+        for id in ids.iter().take(64) {
+            let row = stmt
+                .query_row(params![id], |r| {
+                    Ok(Attribution {
+                        session_id: r.get(0)?,
+                        agent: r.get(1)?,
+                        agent_type: r.get(2)?,
+                        repo: r.get(3)?,
+                    })
+                })
+                .optional()?;
+            if row.is_some() {
+                return Ok(row);
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn proxy_usage(&self, u: &ProxyUsage) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO proxy_usage (ts_ms, attribution, session_id, agent, agent_type, repo,
+                path, model, routed_from, status, input_tokens, cache_creation_tokens,
+                cache_read_tokens, output_tokens, dedup_saved_bytes, dedup_blocks,
+                request_bytes, duration_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            params![
+                u.ts_ms,
+                u.attribution,
+                u.session_id,
+                u.agent,
+                u.agent_type,
+                u.repo,
+                u.path,
+                u.model,
+                u.routed_from,
+                u.status,
+                u.input_tokens as i64,
+                u.cache_creation_tokens as i64,
+                u.cache_read_tokens as i64,
+                u.output_tokens as i64,
+                u.dedup_saved_bytes as i64,
+                u.dedup_blocks as i64,
+                u.request_bytes as i64,
+                u.duration_ms as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn proxy_gain(&self, q: &GainQuery) -> Result<Vec<UsageGain>> {
+        let repo = if q.by_repo { "repo" } else { "NULL" };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT session_id, agent, MAX(agent_type), {repo}, COUNT(*), SUM(input_tokens),
+                    SUM(cache_creation_tokens), SUM(cache_read_tokens), SUM(output_tokens),
+                    SUM(dedup_saved_bytes), SUM(dedup_blocks), SUM(routed_from IS NOT NULL),
+                    SUM(status >= 400)
+             FROM proxy_usage
+             WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR ts_ms >= ?2)
+             GROUP BY session_id, agent, {repo}
+             ORDER BY MIN(ts_ms)"
+        ))?;
+        let rows = stmt
+            .query_map(params![q.session_id, q.since_ms], |r| {
+                let n = |i: usize| r.get::<_, Option<i64>>(i).map(|v| v.unwrap_or(0) as u64);
+                Ok(UsageGain {
+                    session_id: r.get(0)?,
+                    agent: r.get(1)?,
+                    agent_type: r.get(2)?,
+                    repo: r.get(3)?,
+                    requests: n(4)?,
+                    input_tokens: n(5)?,
+                    cache_creation_tokens: n(6)?,
+                    cache_read_tokens: n(7)?,
+                    output_tokens: n(8)?,
+                    dedup_saved_bytes: n(9)?,
+                    dedup_blocks: n(10)?,
+                    routed: n(11)?,
+                    errors: n(12)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 
     pub fn gain(&self, q: &GainQuery) -> Result<Vec<AgentGain>> {

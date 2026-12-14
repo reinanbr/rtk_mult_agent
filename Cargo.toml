@@ -7,6 +7,7 @@ members = [
     "crates/rma-handoff",
     "crates/rma-map",
     "crates/rma-mcp",
+    "crates/rma-proxy",
     "crates/rma-cli",
 ]
 
@@ -25,6 +26,12 @@ rma-hook = { path = "crates/rma-hook" }
 rma-handoff = { path = "crates/rma-handoff" }
 rma-map = { path = "crates/rma-map" }
 rma-mcp = { path = "crates/rma-mcp" }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2"] }
 anyhow = "1"
 base64 = "0.22"
 blake3 = "1"

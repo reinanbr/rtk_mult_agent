@@ -17,6 +17,43 @@ pub struct Config {
     pub handoff: HandoffConfig,
     pub map: MapConfig,
     pub deps: DepsConfig,
+    pub proxy: ProxyConfig,
+}
+
+/// Phase 2: the opt-in API proxy (`rma-proxy`, docs/PROXY_DESIGN.md). Clients use it by
+/// pointing `ANTHROPIC_BASE_URL` at `listen`. Observation (real `usage` per agent) is
+/// always on; every transform is off by default.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProxyConfig {
+    /// Loopback address to listen on.
+    pub listen: String,
+    /// Where requests go (the API, or another proxy such as RTK's).
+    pub upstream: String,
+    /// P2: replace a tool result identical to an earlier one in the same conversation
+    /// with a one-line reference. Deterministic over the conversation, so the prompt
+    /// cache prefix stays stable from turn to turn.
+    pub dedup_tool_results: bool,
+    /// Only tool results at least this long are replaced.
+    pub dedup_min_bytes: usize,
+    /// P5: model per agent type, e.g. `Explore = "claude-haiku-5-5"`. Applied only to
+    /// requests attributed to a subagent of that type. Empty = off.
+    pub route: std::collections::BTreeMap<String, String>,
+    /// Larger request bodies are refused with 413.
+    pub max_body_bytes: usize,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:8788".into(),
+            upstream: "https://api.anthropic.com".into(),
+            dedup_tool_results: false,
+            dedup_min_bytes: 1024,
+            route: Default::default(),
+            max_body_bytes: 64 << 20,
+        }
+    }
 }
 
 /// M7: reads inside dependency stores are keyed by the content of the files read, not by

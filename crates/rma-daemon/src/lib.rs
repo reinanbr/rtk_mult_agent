@@ -406,6 +406,11 @@ async fn dispatch(op: Op, state: &Arc<State>, conn: &mut Conn) -> (Response, boo
             .await,
         ),
         Op::Once { key } => respond(Ok(lock(&st.once).insert(key))),
+        Op::ProxyAttribute { tool_use_ids } => {
+            respond(blocking(move || lock(&st.store).attribute(&tool_use_ids)).await)
+        }
+        Op::ProxyUsage(u) => respond(blocking(move || lock(&st.store).proxy_usage(&u)).await),
+        Op::ProxyGain(q) => respond(blocking(move || lock(&st.store).proxy_gain(&q)).await),
         Op::ReadCheck(r) => respond(Ok(lock(&st.cache).read_check(&r))),
         Op::ReadDelivered(r) => {
             lock(&st.cache).read_delivered(&r, now_ms());
