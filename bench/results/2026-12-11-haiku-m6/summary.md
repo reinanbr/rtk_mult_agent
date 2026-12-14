@@ -15,3 +15,59 @@
 | multi/rma | 8.7 (7.0–10.0) | 8.7 (7.0–10.0) | 21.0 (17.0–28.0) | 0.3 (0.0–1.0) | 2% (0%–6%) | 0 (0–0) | 33 (0–100) |
 | sessions/rma | 9.7 (7.0–12.0) | 9.0 (7.0–11.0) | 13.3 (12.0–14.0) | 2.0 (0.0–4.0) | 15% (0%–29%) | 0 (0–0) | 13 (0–39) |
 | single/rma | 2.7 (2.0–4.0) | 2.4 (2.0–3.0) | 1.7 (1.0–3.0) | 0.0 (0.0–0.0) | 0% (0%–0%) | 0 (0–0) | 40 (0–124) |
+
+### multi: change vs `none` (and vs `rtk`), means
+
+| config | cost | input tokens | output tokens | peak context | mean context | tool output in context | keywords |
+|---|---|---|---|---|---|---|---|
+| none | baseline | baseline | baseline | baseline | baseline | baseline | baseline |
+| rma | +3.9% (+7.8%) | +1.0% (+0.6%) | +3.8% (+3.9%) | +3.2% (+4.8%) | +1.6% (+3.2%) | -2.8% (+1.0%) | +0.0% (+0.0%) |
+| rtk | -3.6% (+0.0%) | +0.4% (+0.0%) | -0.1% (+0.0%) | -1.5% (+0.0%) | -1.5% (+0.0%) | -3.8% (+0.0%) | +0.0% (+0.0%) |
+
+### multi: rank (1 = best; mean rank over the metrics above)
+
+| rank | config | mean rank | cost | input tokens | output tokens | peak context | mean context | tool output in context | answer keywords |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | rtk | 1.14 | 1 | 2 | 1 | 1 | 1 | 1 | 1 |
+| 2 | none | 1.86 | 2 | 1 | 2 | 2 | 2 | 3 | 1 |
+| 3 | rma | 2.57 | 3 | 3 | 3 | 3 | 3 | 2 | 1 |
+
+### sessions: change vs `none` (and vs `rtk`), means
+
+| config | cost | input tokens | output tokens | peak context | mean context | tool output in context | keywords |
+|---|---|---|---|---|---|---|---|
+| none | baseline | baseline | baseline | baseline | baseline | baseline | baseline |
+| rma | -3.3% (-0.3%) | -9.3% (-2.1%) | +0.3% (-2.6%) | -6.4% (-0.6%) | -3.7% (+0.7%) | -13.5% (+1.7%) | +0.0% (+0.0%) |
+| rtk | -3.0% (+0.0%) | -7.3% (+0.0%) | +2.9% (+0.0%) | -5.8% (+0.0%) | -4.4% (+0.0%) | -14.9% (+0.0%) | +0.0% (+0.0%) |
+
+### sessions: rank (1 = best; mean rank over the metrics above)
+
+| rank | config | mean rank | cost | input tokens | output tokens | peak context | mean context | tool output in context | answer keywords |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | rma | 1.43 | 1 | 1 | 2 | 1 | 2 | 2 | 1 |
+| 2 | rtk | 1.71 | 2 | 2 | 3 | 2 | 1 | 1 | 1 |
+| 3 | none | 2.43 | 3 | 3 | 1 | 3 | 3 | 3 | 1 |
+
+### single: change vs `none` (and vs `rtk`), means
+
+| config | cost | input tokens | output tokens | peak context | mean context | tool output in context | keywords |
+|---|---|---|---|---|---|---|---|
+| none | baseline | baseline | baseline | baseline | baseline | baseline | baseline |
+| rma | +11.9% (+4.4%) | +30.2% (+14.6%) | +20.9% (+9.0%) | +3.3% (+0.4%) | +4.0% (+2.0%) | +8.6% (-2.1%) | +4.0% (-3.7%) |
+| rtk | +7.2% (+0.0%) | +13.7% (+0.0%) | +11.0% (+0.0%) | +2.9% (+0.0%) | +2.0% (+0.0%) | +11.0% (+0.0%) | +8.0% (+0.0%) |
+
+### single: rank (1 = best; mean rank over the metrics above)
+
+| rank | config | mean rank | cost | input tokens | output tokens | peak context | mean context | tool output in context | answer keywords |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | none | 1.29 | 1 | 1 | 1 | 1 | 1 | 1 | 3 |
+| 2 | rtk | 2.00 | 2 | 2 | 2 | 2 | 2 | 3 | 1 |
+| 3 | rma | 2.71 | 3 | 3 | 3 | 3 | 3 | 2 | 2 |
+
+### Overall rank (mean of the per-workload mean ranks)
+
+| rank | config | score | workloads |
+|---|---|---|---|
+| 1 | rtk | 1.62 | 3 |
+| 2 | none | 1.86 | 3 |
+| 3 | rma | 2.24 | 3 |

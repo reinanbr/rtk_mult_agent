@@ -1371,6 +1371,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn content_mode_follows_contents_not_mtimes() {
         let (r, wt, _keep) = worktrees();
@@ -1396,6 +1397,7 @@ mod tests {
         assert!(same("rg x"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn content_mode_keeps_metadata_and_absolute_commands_path_keyed() {
         let (r, wt, _keep) = worktrees();
@@ -1415,6 +1417,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn content_mode_git_output_depends_on_branch() {
         let (r, wt, _keep) = worktrees();
@@ -1506,6 +1509,7 @@ mod tests {
         assert!(!k.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn vendored_files_share_by_content_but_not_vendored_trees() {
         let (_store, st, a, b) = store_and_repos();
