@@ -1,0 +1,304 @@
+{
+  "multi/rmaroute": {
+    "runs": 8,
+    "errors": 0,
+    "agents": {
+      "mean": 4,
+      "min": 4,
+      "max": 4
+    },
+    "all_agent_tokens": {
+      "mean": 280915.5,
+      "min": 257444,
+      "max": 312432
+    },
+    "bash_calls": {
+      "mean": 9.5,
+      "min": 8,
+      "max": 11
+    },
+    "cache_segments": {
+      "mean": 30.375,
+      "min": 24,
+      "max": 37
+    },
+    "chained_calls": {
+      "mean": 9.5,
+      "min": 8,
+      "max": 11
+    },
+    "claude_code_cost_usd": {
+      "mean": 0.2608495625,
+      "min": 0.22828330000000002,
+      "max": 0.3320944
+    },
+    "cost_usd": {
+      "mean": 0.08425114,
+      "min": 0.0769536,
+      "max": 0.12026264500000003
+    },
+    "duration_s": {
+      "mean": 26.37775,
+      "min": 23.317,
+      "max": 29.904
+    },
+    "hit_rate": {
+      "mean": 0.11516117822944649,
+      "min": 0.08108108108108109,
+      "max": 0.16666666666666666
+    },
+    "input_tokens": {
+      "mean": 39522.625,
+      "min": 39213,
+      "max": 39812
+    },
+    "keywords_found": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "main_peak_context": {
+      "mean": 21703.625,
+      "min": 21394,
+      "max": 21993
+    },
+    "mean_context": {
+      "mean": 19849.635164835167,
+      "min": 19279.615384615383,
+      "max": 21037.0
+    },
+    "output_tokens": {
+      "mean": 1920,
+      "min": 1814,
+      "max": 2122
+    },
+    "peak_context": {
+      "mean": 28320.375,
+      "min": 26084,
+      "max": 30674
+    },
+    "requests": {
+      "mean": 13.75,
+      "min": 13,
+      "max": 15
+    },
+    "rma_cache_served": {
+      "mean": 2,
+      "min": 2,
+      "max": 2
+    },
+    "rma_pointer_tokens": {
+      "mean": 0,
+      "min": 0,
+      "max": 0
+    },
+    "rtk_saved_tokens": {
+      "mean": 543.375,
+      "min": 0,
+      "max": 1405
+    },
+    "served_segments": {
+      "mean": 3.375,
+      "min": 3,
+      "max": 4
+    },
+    "tool_result_bytes": {
+      "mean": 61085.375,
+      "min": 54589,
+      "max": 73513
+    },
+    "turns": {
+      "mean": 4,
+      "min": 4,
+      "max": 4
+    }
+  },
+  "multi/rmaroutelow": {
+    "runs": 8,
+    "errors": 0,
+    "agents": {
+      "mean": 4,
+      "min": 4,
+      "max": 4
+    },
+    "all_agent_tokens": {
+      "mean": 270821.625,
+      "min": 261512,
+      "max": 294363
+    },
+    "bash_calls": {
+      "mean": 8.875,
+      "min": 8,
+      "max": 11
+    },
+    "cache_segments": {
+      "mean": 29,
+      "min": 24,
+      "max": 32
+    },
+    "chained_calls": {
+      "mean": 8.75,
+      "min": 8,
+      "max": 11
+    },
+    "claude_code_cost_usd": {
+      "mean": 0.2560620625,
+      "min": 0.24304750000000003,
+      "max": 0.3069469
+    },
+    "cost_usd": {
+      "mean": 0.07803085500000001,
+      "min": 0.076304725,
+      "max": 0.08157522000000002
+    },
+    "duration_s": {
+      "mean": 25.777,
+      "min": 22.983,
+      "max": 34.664
+    },
+    "hit_rate": {
+      "mean": 0.12560364782886335,
+      "min": 0.09375,
+      "max": 0.14814814814814814
+    },
+    "input_tokens": {
+      "mean": 39521.25,
+      "min": 39276,
+      "max": 39685
+    },
+    "keywords_found": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "main_peak_context": {
+      "mean": 21698.25,
+      "min": 21453,
+      "max": 21862
+    },
+    "mean_context": {
+      "mean": 19835.382554945056,
+      "min": 18952.714285714286,
+      "max": 20746.69230769231
+    },
+    "output_tokens": {
+      "mean": 1781,
+      "min": 1664,
+      "max": 1868
+    },
+    "peak_context": {
+      "mean": 28039.375,
+      "min": 26271,
+      "max": 32258
+    },
+    "requests": {
+      "mean": 13.25,
+      "min": 13,
+      "max": 14
+    },
+    "rma_cache_served": {
+      "mean": 2,
+      "min": 2,
+      "max": 2
+    },
+    "rma_pointer_tokens": {
+      "mean": 0,
+      "min": 0,
+      "max": 0
+    },
+    "rtk_saved_tokens": {
+      "mean": 377.75,
+      "min": 0,
+      "max": 655
+    },
+    "served_segments": {
+      "mean": 3.625,
+      "min": 3,
+      "max": 4
+    },
+    "tool_result_bytes": {
+      "mean": 64080.625,
+      "min": 53087,
+      "max": 83424
+    },
+    "turns": {
+      "mean": 4,
+      "min": 4,
+      "max": 4
+    }
+  },
+  "multi/rtk": {
+    "runs": 8,
+    "errors": 0,
+    "agents": {
+      "mean": 4,
+      "min": 4,
+      "max": 4
+    },
+    "all_agent_tokens": {
+      "mean": 315584.75,
+      "min": 280363,
+      "max": 349676
+    },
+    "claude_code_cost_usd": {
+      "mean": 0.2764707625,
+      "min": 0.26081139999999997,
+      "max": 0.3001979
+    },
+    "cost_usd": {
+      "mean": 0.2764707625,
+      "min": 0.2608114,
+      "max": 0.3001979
+    },
+    "duration_s": {
+      "mean": 27.587125,
+      "min": 23.539,
+      "max": 30.17
+    },
+    "input_tokens": {
+      "mean": 39756.375,
+      "min": 39028,
+      "max": 40345
+    },
+    "keywords_found": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "main_peak_context": {
+      "mean": 21896.75,
+      "min": 21374,
+      "max": 22456
+    },
+    "mean_context": {
+      "mean": 20740.44962797619,
+      "min": 19621.35714285714,
+      "max": 21401.375
+    },
+    "output_tokens": {
+      "mean": 1920.5,
+      "min": 1720,
+      "max": 2113
+    },
+    "peak_context": {
+      "mean": 30969.75,
+      "min": 28048,
+      "max": 33969
+    },
+    "requests": {
+      "mean": 14.875,
+      "min": 14,
+      "max": 16
+    },
+    "tool_result_bytes": {
+      "mean": 79997.125,
+      "min": 71020,
+      "max": 87306
+    },
+    "turns": {
+      "mean": 4,
+      "min": 4,
+      "max": 4
+    }
+  }
+}

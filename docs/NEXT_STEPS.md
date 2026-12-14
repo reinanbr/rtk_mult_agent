@@ -15,9 +15,10 @@ machine (they write into the real HOME); check first-request context size per ru
 for environment drift and drop runs whose result is a usage-limit error. Then do, in
 order:
 1. (Done: Sonnet orchestrator + Haiku subagents via `subagent_model` cost 67.8% less than
-   RTK, t −25.8, 8 rounds, `bench/results/2026-12-14-sonnet-route`.) Next: A/B
-   `subagent_model` + `subagent_effort` together, and a quality check beyond keywords
-   (e.g. graded answers) before recommending routing for non-exploration subagents.
+   RTK, t −25.8, 8 rounds, `bench/results/2026-12-14-sonnet-route`.) Combined with
+   `subagent_effort = "low"`: −71.8% (t −41.4); low vs routing alone −7.4% (t −1.19, n.s.).
+   Next: a quality check beyond keywords (graded answers) before recommending routing
+   for non-exploration subagents.
 2. Follow RTK PR rtk-ai/rtk#5498 (`rtk read --range`, issue #4111): answer reviews as
    the same author; I sign the CLA myself.
 3. Ask me before publishing to crates.io (`cargo publish --workspace`, irreversible).

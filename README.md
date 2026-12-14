@@ -12,7 +12,7 @@ parallel subagents, or several sessions on the same repo. It sits in front of
 > and linters), per-agent and global budgets, handoff compression, repo map, MCP server,
 > multi-session and cross-repo caching, an optional API proxy with real per-agent usage,
 > and Linux, macOS and Windows builds. Against RTK: with a Sonnet orchestrator and the
-> proxy sending subagents to Haiku, **67.8% cheaper and first on every metric**; on
+> proxy sending subagents to Haiku, **68–72% cheaper and first on every metric**; on
 > same-model Haiku runs, a statistical tie on cost. See
 > [the configurations that beat RTK](#-the-configurations-that-beat-rtk) and the
 > limitations below.
@@ -32,13 +32,30 @@ main agent on Sonnet, 8 interleaved rounds:
 | answer keywords | 100% | 100% | **100%** |
 | rank over 8 metrics | 3rd (2.38) | 2nd (2.25) | **1st in all 8 (1.00)** |
 
-The routed configuration is RTK's output filtering plus rma's shared cache and
-subagent note, with every subagent request sent to Haiku by the rma proxy (the main
-agent stays on Sonnet):
+A second, independent run (8 more interleaved rounds,
+`bench/results/2026-12-14-sonnet-route-effort`) reproduced it and added effort:
+
+| | RTK | rma, subagents on Haiku | **rma, subagents on Haiku at effort `low`** |
+|---|---|---|---|
+| cost per run (real) | $0.277 | $0.084 (−69.5%, t −27.4) | **$0.078 (−71.8%, t −41.4)** |
+| tokens, all agents | — | −11.0% | **−14.2%** |
+| output tokens | — | 0.0% | **−7.3%** |
+| peak / mean context | — | −8.6% / −4.3% | **−9.5% / −4.4%** |
+| tool output in context | — | **−23.6%** | −19.9% |
+| answer keywords | 100% | 100% | 100% |
+| rank over 8 metrics | 3rd (2.75) | 2nd (1.75) | **1st (1.12)** |
+
+Lowering subagent effort saves another 7.4% over routing alone (t −1.19: a consistent
+direction, not yet a significant difference).
+
+**The best measured configuration** is RTK's output filtering, rma's shared cache and
+subagent note, and the rma proxy sending every subagent request to Haiku at low effort.
+The main agent stays on Sonnet at its own effort:
 
 ```toml
 [proxy]
 subagent_model = "claude-haiku-5-5"   # every subagent request, from its first one
+subagent_effort = "low"               # optional: another −7% (not yet significant)
 ```
 
 ```bash

@@ -46,7 +46,8 @@ Versions follow [SemVer](https://semver.org/).
 - `docs/NEXT_STEPS.md`: state and a prompt to continue.
 - Benchmark: Sonnet orchestrator with subagents on Haiku through the proxy
   (`subagent_model`) cost 67.8% less than RTK (t −25.8, 8 rounds) and ranked first on
-  every metric; the report prices each request by the model that served it.
+  every metric; adding `subagent_effort = "low"`: −71.8%. The report prices each
+  request by the model that served it.
 
 ### Changed
 - Cache-hit header shortened to `[rma cache hit: agent a512a536, 3s ago]`.
