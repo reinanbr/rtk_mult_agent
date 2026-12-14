@@ -56,7 +56,7 @@ def transcripts(result_files):
 def context_metrics(paths):
     """Per model request: context size = input + cache write + cache read tokens.
     Tool results: bytes of tool output that entered the context."""
-    sizes, tool_bytes, main_peak = [], 0, 0
+    sizes, tool_bytes, main_peak, out_tokens = [], 0, 0, 0
     for p in paths:
         seen = set()
         for line in open(p, errors="replace"):
@@ -73,6 +73,7 @@ def context_metrics(paths):
                 u = msg["usage"]
                 ctx = sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
                 sizes.append(ctx)
+                out_tokens += u.get("output_tokens") or 0
                 if "/subagents/" not in p:
                     main_peak = max(main_peak, ctx)
             elif e.get("type") == "user" and isinstance(msg.get("content"), list):
@@ -91,6 +92,9 @@ def context_metrics(paths):
         "main_peak_context": main_peak,
         "mean_context": sum(sizes) / len(sizes),
         "tool_result_bytes": tool_bytes,
+        # Every request of every agent (main + subagents): context read + output.
+        "all_agent_tokens": sum(sizes) + out_tokens,
+        "agents": len(paths),
     }
 
 
@@ -204,7 +208,8 @@ def main(out):
 # (metric, label, lower is better)
 RANKED = [
     ("cost_usd", "cost", True),
-    ("input_tokens", "input tokens", True),
+    ("all_agent_tokens", "tokens, all agents", True),
+    ("input_tokens", "input tokens (main)", True),
     ("output_tokens", "output tokens", True),
     ("peak_context", "peak context", True),
     ("mean_context", "mean context", True),
@@ -229,8 +234,8 @@ def ranking(summary):
     for w, cells in by_w.items():
         mean = lambda c, k: (cells[c].get(k) or {}).get("mean")
         lines += ["", f"### {w}: change vs `none` (and vs `rtk`), means", "",
-                  "| config | cost | input tokens | output tokens | peak context | mean context | tool output in context | keywords |",
-                  "|---|---|---|---|---|---|---|---|"]
+                  "| config | " + " | ".join(l for _, l, _ in RANKED) + " |",
+                  "|---|" + "---|" * len(RANKED)]
         for c in cells:
             row = [c]
             for k, _, _ in RANKED:

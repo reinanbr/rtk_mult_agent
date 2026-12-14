@@ -85,7 +85,11 @@ pub fn build(root: &Path, max_chars: usize) -> Result<RepoMap> {
     let head = git(root, &["rev-parse", "--short", "HEAD"])
         .ok()
         .map(|h| String::from_utf8_lossy(&h).trim().to_string())
-        .filter(|h| !h.is_empty());
+        .filter(|h| !h.is_empty())
+        .map(|h| match work_state(root) {
+            Some(st) => format!("{h} ({st})"),
+            None => h,
+        });
     let name = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -292,6 +296,54 @@ fn state_key(root: &Path, kind: &str, max_chars: usize) -> Option<String> {
 }
 
 /// Paths named in a `git status --porcelain=v2 -z` output (changed and untracked).
+/// Branch and working-tree state, so agents need no `git status` to orient themselves:
+/// `on main, working tree clean` / `on main, 2 changed: a.rs b.rs`.
+fn work_state(root: &Path) -> Option<String> {
+    let status = git(
+        root,
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--untracked-files=all",
+        ],
+    )
+    .ok()?;
+    Some(describe_state(&status))
+}
+
+fn describe_state(status: &[u8]) -> String {
+    let branch = status
+        .split(|b| *b == 0)
+        .filter_map(|i| {
+            String::from_utf8_lossy(i)
+                .strip_prefix("# branch.head ")
+                .map(str::to_owned)
+        })
+        .next()
+        .unwrap_or_else(|| "(detached)".into());
+    let dirty = dirty_paths(status);
+    if dirty.is_empty() {
+        return format!("on {branch}, working tree clean");
+    }
+    const SHOWN: usize = 8;
+    let mut s = format!(
+        "on {branch}, {} changed or untracked: {}",
+        dirty.len(),
+        dirty
+            .iter()
+            .take(SHOWN)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    if dirty.len() > SHOWN {
+        s.push_str(&format!(" +{}", dirty.len() - SHOWN));
+    }
+    s
+}
+
 fn dirty_paths(status: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     let mut items = status.split(|b| *b == 0).filter(|i| !i.is_empty());
@@ -403,10 +455,15 @@ fn header(name: &str, head: Option<&str>, files: &[FileInfo], level: u8) -> Stri
     let detail = ["file lists", "per-directory counts", "top-level counts"][level as usize];
     let total: u64 = files.iter().map(|f| f.bytes).sum();
     let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+    let usage = if level == 0 {
+        "This is the complete file list and git state: no need to run ls, find, tree, \
+         git ls-files or git status to explore; read or search the files you need."
+    } else {
+        "Use it to pick files to read instead of listing directories."
+    };
     let mut h = format!(
         "[rma repo map: {name}, {} files, {}{}; {detail}; ignored files excluded. \
-         Use it to pick files to read instead of listing directories. \
-         [NK] = file size when 16K or more.]\n",
+         {usage} [NK] = file size when 16K or more.]\n",
         files.len(),
         human_size(total),
         head.map(|h| format!(", HEAD {h}")).unwrap_or_default()
@@ -818,5 +875,17 @@ mod tests {
             "not related to tool"
         );
         assert!(deps_map(&c, &["../liba".into()], Some("liba"), 9_000, &cache).is_ok());
+    }
+
+    #[test]
+    fn work_state_names_branch_and_changes() {
+        let clean = b"# branch.oid abc\0# branch.head main\0";
+        assert_eq!(describe_state(clean), "on main, working tree clean");
+        let dirty =
+            b"# branch.head dev\x001 .M N... 100644 100644 100644 a b src/x.rs\0? new.txt\0";
+        assert_eq!(
+            describe_state(dirty),
+            "on dev, 2 changed or untracked: src/x.rs new.txt"
+        );
     }
 }

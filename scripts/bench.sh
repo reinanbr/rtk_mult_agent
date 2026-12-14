@@ -37,8 +37,8 @@ SESSION_QS=('How does the daemon handle a CacheBegin request?'
 
 REPOS_Q='This repository uses the anyhow crate; its source is at %s (read-only). Begin with `git ls-files` and read src/main.rs, then explore the anyhow source with shell commands (rg or grep, cat, head, sed -n) and answer in at most 8 bullet points: (1) what this program does with anyhow; (2) how the `Context` trait (`context` / `with_context`) wraps an error inside anyhow; (3) how `Error::chain` walks the chain of causes.'
 
-# rma settings for the benchmark: defaults + map injection into subagents + handoff.
-RMA_EXTRA=$'[map]\ninject = "subagents"\n[handoff]\nenabled = true'
+# rma settings for the benchmark: defaults + map injection (main agent and subagents) + handoff.
+RMA_EXTRA=$'[map]\ninject = "all"\n[handoff]\nenabled = true'
 
 spent() {
   python3 - "$OUT" <<'EOF'
