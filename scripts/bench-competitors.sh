@@ -21,7 +21,9 @@ capture() {
   python3 - "$fh" "$out" "$BIN" <<'EOF'
 import json, os, sys, shlex
 fh, out, bindir = sys.argv[1:4]
-prefix = f"env HOME={shlex.quote(fh)} PATH={shlex.quote(bindir)}:$PATH "
+q = shlex.quote
+prefix = (f"env HOME={q(fh)} XDG_CONFIG_HOME={q(fh + '/.config')} XDG_DATA_HOME={q(fh + '/.local/share')} "
+          f"XDG_STATE_HOME={q(fh + '/.local/state')} XDG_CACHE_HOME={q(fh + '/.cache')} PATH={q(bindir)}:$PATH ")
 def load(p):
     try:
         return json.load(open(p))
@@ -56,6 +58,14 @@ fresh_home() {
   echo "$fh"
 }
 
+# in_home <fake home> <cmd…>: run an installer with HOME, XDG dirs *and* the working
+# directory inside the fake home (some installers also write project files into the cwd).
+in_home() {
+  local fh="$1"; shift
+  (cd "$fh" && env HOME="$fh" XDG_CONFIG_HOME="$fh/.config" XDG_DATA_HOME="$fh/.local/share" \
+     XDG_STATE_HOME="$fh/.local/state" XDG_CACHE_HOME="$fh/.cache" PATH="$BIN:$PATH" "$@")
+}
+
 # claude-token-efficient: a project CLAUDE.md (MIT), nothing to run.
 mkdir -p "$COMP_DIR/cte"
 curl -fsSL https://raw.githubusercontent.com/drona23/claude-token-efficient/main/CLAUDE.md \
@@ -63,17 +73,17 @@ curl -fsSL https://raw.githubusercontent.com/drona23/claude-token-efficient/main
 
 if [ -x "$BIN/squeez" ]; then
   fh=$(fresh_home squeez)
-  HOME="$fh" PATH="$BIN:$PATH" "$BIN/squeez" setup --host=claude-code > "$COMP_DIR/squeez-setup.log" 2>&1 || true
+  in_home "$fh" "$BIN/squeez" setup --host=claude-code > "$COMP_DIR/squeez-setup.log" 2>&1 < /dev/null || true
   capture squeez "$fh"
 fi
 if [ -x "$BIN/lean-ctx" ]; then
   fh=$(fresh_home leanctx)
-  HOME="$fh" PATH="$BIN:$PATH" "$BIN/lean-ctx" init --agent claude > "$COMP_DIR/leanctx-setup.log" 2>&1 < /dev/null || true
+  in_home "$fh" "$BIN/lean-ctx" init --agent claude > "$COMP_DIR/leanctx-setup.log" 2>&1 < /dev/null || true
   capture leanctx "$fh"
 fi
 if [ -x "$BIN/tokenade" ]; then
   fh=$(fresh_home tokenade)
-  HOME="$fh" PATH="$BIN:$PATH" TOKENADE_NO_AUTO_UPDATE=1 "$BIN/tokenade" install --only claude \
+  in_home "$fh" env TOKENADE_NO_AUTO_UPDATE=1 "$BIN/tokenade" install --only claude-code \
     > "$COMP_DIR/tokenade-setup.log" 2>&1 < /dev/null || true
   capture tokenade "$fh"
   echo "TOKENADE_NO_AUTO_UPDATE=1" > "$COMP_DIR/tokenade/env"
