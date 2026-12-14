@@ -170,6 +170,10 @@ enum DepScope {
 
 /// Is this a read of dependency sources only? See [`crate::config::DepsConfig`].
 fn dep_scope(input: &KeyInput, stores: &DepStores) -> Option<DepScope> {
+    // Unix only for now (see `content_eligible`).
+    if cfg!(windows) {
+        return None;
+    }
     let seg = crate::cmdline::Segment {
         words: input.argv.to_vec(),
         ..Default::default()
@@ -431,11 +435,16 @@ fn content_eligible(input: &KeyInput) -> bool {
     let relative = |a: &String| {
         !a.starts_with('/')
             && !a.starts_with('~')
+            && !a.contains('\\')
+            && !a.contains(':')
+            && !Path::new(a).is_absolute()
             && !Path::new(a)
                 .components()
                 .any(|c| c == std::path::Component::ParentDir)
     };
-    input.mode == KeyMode::Content
+    // Unix only for now: on Windows these keys fall back to path keys (safe, no sharing).
+    cfg!(unix)
+        && input.mode == KeyMode::Content
         && CONTENT_PROGRAMS.contains(&prog)
         && matches!(input.class, InputClass::GitState | InputClass::Files)
         && logical.iter().skip(1).all(relative)
@@ -1329,6 +1338,7 @@ mod tests {
         (r, wt.canonicalize().unwrap(), parent)
     }
 
+    #[cfg(unix)]
     #[test]
     fn content_mode_shares_between_identical_worktrees() {
         let (r, wt, _keep) = worktrees();
@@ -1458,6 +1468,7 @@ mod tests {
         (store, stores, Repo::new(), Repo::new())
     }
 
+    #[cfg(unix)]
     #[test]
     fn dependency_reads_are_shared_across_repos_and_follow_content() {
         let (store, st, a, b) = store_and_repos();

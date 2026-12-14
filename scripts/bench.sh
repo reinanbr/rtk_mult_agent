@@ -4,7 +4,9 @@
 #
 # Usage: scripts/bench.sh <outdir> [runs per cell, default 3]
 # Env:   MODEL (haiku), RUN_BUDGET_USD (0.40), TOTAL_BUDGET_USD (6), BENCH_COMMIT,
-#        CONFIGS ("none rtk rma"), WORKLOADS ("single multi sessions repos")
+#        CONFIGS ("none rtk rma"; also rmaproxy and the comparison configs set up by
+#        scripts/bench-competitors.sh: cte squeez leanctx tokenade),
+#        WORKLOADS ("single multi sessions repos")
 # Workloads: single = one agent; multi = three subagents of one session;
 #            sessions = three independent `claude -p` sessions at once on the same repo
 #            (same questions and instructions as multi), served by one rma daemon;
@@ -61,7 +63,8 @@ for n in $(seq 1 "$RUNS"); do
         echo "stop: spent \$$total, next run could pass TOTAL_BUDGET_USD=$TOTAL_BUDGET_USD" >&2
         break 3
       fi
-      extra=""; [ "$c" = rma ] && extra="$RMA_EXTRA"
+      extra=""; { [ "$c" = rma ] || [ "$c" = rmaproxy ]; } && extra="$RMA_EXTRA"
+      export BENCH_CONFIG="$c"
       if [ "$w" = repos ]; then new_repos_run "$d" "$c" "$extra" 3; else new_run "$d" "$c" "$extra"; fi
       start=$(date +%s)
       case "$w" in
@@ -74,7 +77,11 @@ for n in $(seq 1 "$RUNS"); do
           q=$(printf "$REPOS_Q" "$DEP_SRC")
           ADD_DIR="$DEP_SRC" SESSION_REPOS=1 run_sessions "$d" "$RUN_BUDGET_USD" "$q" "$q" "$q" ;;
       esac
-      if [ "$c" = rma ]; then
+      if [ "$c" = rmaproxy ]; then
+        "$RMA_BIN" daemon start >/dev/null 2>&1 || true
+        "$RMA_BIN" gain --usage --format json > "$d/usage.json" 2>/dev/null || true
+      fi
+      if [ "$c" = rma ] || [ "$c" = rmaproxy ]; then
         sleep 6   # let RTK rows settle before correlation
         "$RMA_BIN" gain --by-agent --format json > "$d/gain.json" 2>/dev/null || true
         "$RMA_BIN" gain --by-repo --format json > "$d/gain-repos.json" 2>/dev/null || true

@@ -15,14 +15,29 @@ MODEL="${MODEL:-haiku}"
 ALLOW='["Bash(git:*)","Bash(rtk:*)","Bash(ls:*)","Bash(cat:*)","Bash(head:*)","Bash(tail:*)","Bash(sed:*)","Bash(echo:*)","Bash(cd:*)","Bash(pwd:*)","Bash(wc:*)","Bash(grep:*)","Bash(rg:*)","Bash(find:*)","Bash(tree:*)","Read","Grep","Glob","Agent","Task"]'
 DENY='["Bash(rm:*)","Edit","Write","NotebookEdit","WebFetch","WebSearch"]'
 
-# project_settings <repo dir> <config>: read-only allow rules (+ the RTK hook for rtk).
+# Other token-saving tools (comparison configs). Each one, if set up, has a directory
+# $COMP_DIR/<config>/ holding: hooks.json (the "hooks" object its own installer wrote,
+# captured from a throwaway HOME), optional mcp.json (passed with --mcp-config), optional
+# allow.json (extra allow rules, e.g. its MCP tools), optional env (KEY=VALUE lines) and
+# optional CLAUDE.md (copied to the repo root). See scripts/bench-competitors.sh.
+COMP_DIR="${COMP_DIR:-$ROOT/bench/competitors}"
+
+# project_settings <repo dir> <config>: read-only allow rules (+ the config's hooks).
 project_settings() {
-  local repo="$1" config="$2" hooks='{}'
+  local repo="$1" config="$2" hooks='{}' allow="$ALLOW"
   mkdir -p "$repo/.claude"
-  if [ "$config" = rtk ]; then
-    hooks='{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rtk hook claude"}]}]}'
-  fi
-  printf '{"permissions":{"allow":%s,"deny":%s},"hooks":%s}\n' "$ALLOW" "$DENY" "$hooks" \
+  case "$config" in
+    rtk) hooks='{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rtk hook claude"}]}]}' ;;
+    none|rma|rmaproxy) ;;
+    *)
+      local c="$COMP_DIR/$config"
+      [ -d "$c" ] || { echo "unknown config $config (no $c)" >&2; return 1; }
+      [ -s "$c/hooks.json" ] && hooks="$(cat "$c/hooks.json")"
+      [ -s "$c/allow.json" ] && allow="$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]) + json.load(open(sys.argv[2]))))' "$ALLOW" "$c/allow.json")"
+      [ -s "$c/CLAUDE.md" ] && cp "$c/CLAUDE.md" "$repo/CLAUDE.md"
+      ;;
+  esac
+  printf '{"permissions":{"allow":%s,"deny":%s},"hooks":%s}\n' "$allow" "$DENY" "$hooks" \
     > "$repo/.claude/settings.json"
 }
 
@@ -37,8 +52,30 @@ new_run() {
   project_settings "$dir/repo" "$config"
   printf '[daemon]\nidle_timeout_secs = 600\n%s\n' "$extra" > "$dir/home/config.toml"
   export RMA_HOME="$dir/home" RMA_CONFIG="$dir/home/config.toml" RTK_DB_PATH="$dir/rtk-history.db"
-  if [ "$config" = rma ]; then
+  if [ "$config" = rma ] || [ "$config" = rmaproxy ]; then
     (cd "$dir/repo" && "$RMA_BIN" init >/dev/null)
+  fi
+  start_proxy "$config"
+}
+
+# rmaproxy: rma + its API proxy (P1 usage + P2 dedup), one proxy per run.
+PROXY_PORT="${PROXY_PORT:-18799}"
+start_proxy() {
+  unset BENCH_BASE_URL
+  [ "$1" = rmaproxy ] || return 0
+  printf '[proxy]\nlisten = "127.0.0.1:%s"\ndedup_tool_results = true\n' "$PROXY_PORT" >> "$RMA_CONFIG"
+  "$RMA_BIN" proxy start >/dev/null
+  export BENCH_BASE_URL="http://127.0.0.1:$PROXY_PORT"
+}
+stop_proxy() {
+  [ -n "${BENCH_BASE_URL:-}" ] && "$RMA_BIN" proxy stop >/dev/null 2>&1 || true
+}
+
+# Extra arguments and environment of a comparison config (see COMP_DIR).
+comp_args() {
+  local c="$COMP_DIR/${BENCH_CONFIG:-}"
+  if [ -n "${BENCH_CONFIG:-}" ] && [ -s "$c/mcp.json" ]; then
+    printf '%s\n' --mcp-config "$c/mcp.json"
   fi
 }
 
@@ -92,9 +129,10 @@ new_repos_run() {
   done
   printf '[daemon]\nidle_timeout_secs = 600\n%s\n' "$extra" > "$dir/home/config.toml"
   export RMA_HOME="$dir/home" RMA_CONFIG="$dir/home/config.toml" RTK_DB_PATH="$dir/rtk-history.db"
-  if [ "$config" = rma ]; then
+  if [ "$config" = rma ] || [ "$config" = rmaproxy ]; then
     for i in $(seq 1 "$n"); do (cd "$dir/repo-$i" && "$RMA_BIN" init >/dev/null); done
   fi
+  start_proxy "$config"
 }
 
 # claude_once <dir> <budget-usd> <prompt> <name> [repo subdir, default repo]
@@ -104,10 +142,14 @@ claude_once() {
   local allow deny
   read -r -a allow <<< "$(cli_rules "$ALLOW")"
   read -r -a deny <<< "$(cli_rules "$DENY")"
-  local add=()
+  local add=() envs=() mcp=()
   [ -n "${ADD_DIR:-}" ] && add=(--add-dir "$ADD_DIR")
-  (cd "$dir/$repo" && timeout 900 claude -p "$prompt" \
-      "${add[@]}" \
+  [ -n "${BENCH_BASE_URL:-}" ] && envs+=("ANTHROPIC_BASE_URL=$BENCH_BASE_URL")
+  local cenv="$COMP_DIR/${BENCH_CONFIG:-none}/env"
+  if [ -s "$cenv" ]; then while IFS= read -r l; do [ -n "$l" ] && envs+=("$l"); done < "$cenv"; fi
+  mapfile -t mcp < <(comp_args)
+  (cd "$dir/$repo" && env "${envs[@]}" timeout 900 claude -p "$prompt" \
+      "${add[@]}" "${mcp[@]}" \
       --allowedTools "${allow[@]}" \
       --disallowedTools "${deny[@]}" \
       --model "$MODEL" \
@@ -121,6 +163,7 @@ claude_once() {
 # run_claude <dir> <budget-usd> <prompt>  → writes <dir>/result.json
 run_claude() {
   claude_once "$1" "$2" "$3" result
+  stop_proxy
   "$RMA_BIN" daemon stop >/dev/null 2>&1 || true
 }
 
@@ -138,6 +181,7 @@ run_sessions() {
     pids+=($!)
   done
   wait "${pids[@]}" || true
+  stop_proxy
   "$RMA_BIN" daemon stop >/dev/null 2>&1 || true
   python3 - "$dir" <<'EOF'
 import glob, json, sys
