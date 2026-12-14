@@ -1014,3 +1014,40 @@ fn commands_rtk_does_not_rewrite_are_wrapped_only_when_settings_allow_them() {
     let o = h.hook(&payload("wc -l /etc/hostname", "t4"));
     assert!(o.stdout.is_empty());
 }
+
+/// Regression (benchmark): a finished wrapped *chain* must not count as a write. Its
+/// PostToolUse used to bump the repo epoch, so no other agent ever got a hit.
+#[test]
+fn finished_wrapped_chain_keeps_the_cache_for_other_agents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let fake = fake_rtk(tmp.path(), "");
+    let h = Harness::with_config(&fake, "");
+    std::fs::create_dir_all(r.join(".claude")).unwrap();
+    std::fs::write(
+        r.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash(git:*)","Bash(wc:*)","Bash(echo:*)"]}}"#,
+    )
+    .unwrap();
+    let line = "git status && echo --- && wc -l file_with_a_longish_name_00.txt";
+    let run = |agent: &str, t: &str| {
+        let mut v: serde_json::Value = serde_json::from_str(&pre(line, Some(agent), t)).unwrap();
+        v["cwd"] = r.display().to_string().into();
+        let o = h.hook(&v.to_string());
+        let v2: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        let cmd = v2["hookSpecificOutput"]["updatedInput"]["command"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let out = h.sh(&cmd, &r, None);
+        let mut post: serde_json::Value =
+            serde_json::from_str(&post(&cmd, Some(agent), t, &text(&out))).unwrap();
+        post["cwd"] = r.display().to_string().into();
+        h.hook(&post.to_string());
+        text(&out)
+    };
+    let first = run("a", "t1");
+    assert!(!first.contains("[rma cache hit"), "{first}");
+    let second = run("b", "t2");
+    assert!(second.contains("[rma cache hit"), "{second}");
+}

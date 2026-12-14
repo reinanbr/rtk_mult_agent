@@ -252,9 +252,16 @@ impl CacheState {
     ) -> Result<bool> {
         let ik = (scope.to_string(), key.to_string());
         let Some(f) = self.inflight.remove(&ik) else {
+            tracing::debug!(key, conn, "cache: end without a lead in flight");
             return Ok(false);
         };
         if f.conn != conn {
+            tracing::debug!(
+                key,
+                conn,
+                lead = f.conn,
+                "cache: end from another connection"
+            );
             // Not ours (shouldn't happen): put it back untouched.
             self.inflight.insert(ik, f);
             return Ok(false);
@@ -268,6 +275,16 @@ impl CacheState {
             && repo.epoch == f.epoch
             && repo.busy(now).is_none()
             && stdout.len() + stderr.len() <= max_output;
+        if !ok {
+            tracing::debug!(
+                cmd = %f.begin.cmd,
+                storable = end.storable,
+                key_changed = end.key_after.as_deref() != Some(key),
+                epoch_changed = repo.epoch != f.epoch,
+                busy = ?repo.busy(now),
+                "cache: not stored"
+            );
+        }
         let mut stored = None;
         if ok {
             let private = rma_core::redact::contains_secret(&String::from_utf8_lossy(&stdout))

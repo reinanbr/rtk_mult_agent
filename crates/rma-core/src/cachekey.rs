@@ -1306,6 +1306,7 @@ mod tests {
         assert!(ignored);
     }
 
+    #[cfg(unix)]
     fn key_at(dir: &Path, line: &str, mode: KeyMode) -> Result<String, KeyError> {
         let argv: Vec<String> = crate::cmdline::parse(line).segments[0].words.clone();
         let seg = crate::cmdline::Segment {
@@ -1329,6 +1330,7 @@ mod tests {
     }
 
     /// Repo `r` plus a detached worktree of the same commit.
+    #[cfg(unix)]
     fn worktrees() -> (Repo, PathBuf, tempfile::TempDir) {
         let r = Repo::new();
         let parent = tempfile::tempdir().unwrap();

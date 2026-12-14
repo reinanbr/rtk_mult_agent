@@ -282,7 +282,7 @@ pub fn is_our_exec(cmd: &str) -> bool {
 fn bash_writer(p: &HookPayload, cmd: &str) -> Option<WriterEvent> {
     let cwd = p.cwd.as_deref()?;
     let agent = p.agent();
-    let read_only = is_our_exec(cmd) || cmdline::is_read_only(&cmdline::parse(cmd));
+    let read_only = cmdline::is_read_only_unwrapped(&cmdline::parse(cmd));
     Some(WriterEvent {
         repo: repo_of(Path::new(cwd))?,
         session_id: agent.session_id,

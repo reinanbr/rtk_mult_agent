@@ -346,6 +346,37 @@ pub fn is_read_only(p: &Parsed) -> bool {
         .all(|seg| seg.redirects.iter().all(harmless_redirect) && read_only_argv(logical_argv(seg)))
 }
 
+/// Like [`is_read_only`], for a line the hook produced: a segment
+/// `rma exec [options] -- <command…>` is judged by `<command…>`. Without this, every
+/// wrapped chain (`rma exec … -- git status && rma exec … -- rg x`) looked like a writer
+/// when it finished, and its end bumped the repo epoch, discarding the cache.
+pub fn is_read_only_unwrapped(p: &Parsed) -> bool {
+    if p.unsupported.is_some() {
+        return false;
+    }
+    p.segments.iter().all(|seg| {
+        let argv = logical_argv(seg);
+        seg.redirects.iter().all(harmless_redirect)
+            && read_only_argv(exec_inner(argv).unwrap_or(argv))
+    })
+}
+
+/// `<command…>` of `rma exec [options] -- <command…>`.
+pub fn exec_inner(argv: &[String]) -> Option<&[String]> {
+    let prog = basename(argv.first()?);
+    let prog = prog.strip_suffix(".exe").unwrap_or(prog);
+    if !matches!(prog, "rma" | "rtk_mult_agent") || argv.get(1).map(String::as_str) != Some("exec")
+    {
+        return None;
+    }
+    let i = argv.iter().position(|a| a == "--")?;
+    let inner = &argv[i + 1..];
+    Some(match inner.first() {
+        Some(first) if basename(first) == "rtk" => &inner[1..],
+        _ => inner,
+    })
+}
+
 fn has_flag(args: &[String], flags: &[&str]) -> bool {
     args.iter().any(|a| {
         flags
@@ -1141,5 +1172,19 @@ mod external_tests {
         ] {
             assert_ne!(classify(&v(no), &c), Some(InputClass::Build), "{no}");
         }
+    }
+
+    #[test]
+    fn wrapped_lines_are_judged_by_the_wrapped_commands() {
+        let ro = |l: &str| is_read_only_unwrapped(&parse(l));
+        assert!(ro(
+            "/x/rma exec --session s --agent a --tool-use t -- rtk git status \
+             && /x/rma exec --session s --agent a --tool-use t --piped -- git ls-files | head -100 \
+             && echo --- && rma exec --session s -- sed -n 1,5p a.rs"
+        ));
+        assert!(!ro("rma exec --session s -- git status && rm -rf x"));
+        assert!(!ro("rma exec --session s -- git commit -m x"));
+        assert!(!ro("rma exec --session s -- cat a > b"));
+        assert!(!ro("rma exec --session s git status"), "no `--`: not ours");
     }
 }
