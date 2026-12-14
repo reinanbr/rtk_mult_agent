@@ -39,7 +39,8 @@ REPOS_Q='This repository uses the anyhow crate; its source is at %s (read-only).
 
 # rma variants: rma = defaults (RTK + shared cache); rmamap = + a compact repo map injected
 # into every agent; rmafull = + full map and handoff; rmaproxy = defaults + API proxy;
-# rmanoguide = defaults without the start-of-agent notes ([guidance] enabled = false).
+# rmanoguide = defaults without the start-of-agent notes ([guidance] enabled = false);
+# rmaeffort = defaults + API proxy lowering subagent effort to "low" (P6).
 rma_extra() {
   case "$1" in
     rmamap) printf '[map]\ninject = "all"\nmax_chars = 1500\n' ;;
@@ -86,7 +87,7 @@ for n in $(seq 1 "$RUNS"); do
           q=$(printf "$REPOS_Q" "$DEP_SRC")
           ADD_DIR="$DEP_SRC" SESSION_REPOS=1 run_sessions "$d" "$RUN_BUDGET_USD" "$q" "$q" "$q" ;;
       esac
-      if [ "$c" = rmaproxy ]; then
+      if [ "$c" = rmaproxy ] || [ "$c" = rmaeffort ]; then
         "$RMA_BIN" daemon start >/dev/null 2>&1 || true
         "$RMA_BIN" gain --usage --format json > "$d/usage.json" 2>/dev/null || true
       fi

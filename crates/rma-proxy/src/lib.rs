@@ -104,6 +104,16 @@ struct RequestInfo {
     dedup: transform::DedupStats,
 }
 
+/// Identifies a running proxy: its full configuration and data directory. `rma proxy
+/// start` reuses a proxy on the port only if this matches, so a proxy started from
+/// another data dir or with another config is never mistaken for ours.
+pub fn instance_id(cfg: &Config) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(&serde_json::to_vec(cfg).unwrap_or_default());
+    h.update(rma_core::paths::data_dir().as_os_str().as_encoded_bytes());
+    h.finalize().to_hex()[..16].to_string()
+}
+
 impl Proxy {
     pub fn new(cfg: Config) -> anyhow::Result<Self> {
         let client = reqwest::Client::builder()
@@ -173,8 +183,12 @@ impl Proxy {
     pub async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Response<Body> {
         let start = Instant::now();
         if req.uri().path() == HEALTH_PATH {
-            let body = serde_json::json!({ "rma_proxy": env!("CARGO_PKG_VERSION"), "upstream": self.upstream })
-                .to_string();
+            let body = serde_json::json!({
+                "rma_proxy": env!("CARGO_PKG_VERSION"),
+                "upstream": self.upstream,
+                "id": instance_id(&self.cfg),
+            })
+            .to_string();
             return Response::builder()
                 .header("content-type", "application/json")
                 .body(

@@ -87,9 +87,18 @@ pub fn run(action: ProxyAction) -> Result<i32> {
             Ok(0)
         }
         ProxyAction::Start => {
-            if health(&listen).is_some() {
-                println!("rma-proxy already running at {}", base_url(&cfg));
-                return Ok(0);
+            if let Some(b) = health(&listen) {
+                let id = rma_proxy::instance_id(&cfg);
+                if b.contains(&format!("\"id\":\"{id}\"")) {
+                    println!("rma-proxy already running at {}", base_url(&cfg));
+                    return Ok(0);
+                }
+                eprintln!(
+                    "another rma-proxy (other data dir or config) is listening at {}: {b}\n\
+                     stop it (`rma proxy stop` with its RMA_HOME) or change [proxy] listen",
+                    base_url(&cfg)
+                );
+                return Ok(1);
             }
             let log = rma_core::paths::data_dir().join("rma-proxy.log");
             if let Some(d) = log.parent() {
