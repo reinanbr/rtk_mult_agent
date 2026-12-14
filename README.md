@@ -8,7 +8,19 @@ parallel subagents, or several sessions on the same repo. It sits in front of
 > maintained by rtk-ai. It uses RTK only by running the `rtk` (or `rtk-oss`) binary as a
 > subprocess. It contains no RTK code.
 
-> **Status: v0.2.0 (milestones M0–M8).** Shared command cache (including test runners
+> ### 🏆 Did rma beat RTK?
+> **Yes, in multi-agent runs with a larger orchestrator: 68–72% cheaper than RTK and
+> first on every metric**, in two independent 8-round benchmarks (Sonnet main agent,
+> Welch t between −27 and −41). The rma proxy sends subagents to Haiku, optionally at low
+> effort; RTK can't, because it doesn't know which agent made a request. With the same
+> model for every agent it is a statistical tie (rma ranks first on mean rank, cost
+> within ±5%). Details: [the configurations that beat RTK](#-the-configurations-that-beat-rtk).
+>
+> We also contributed back to RTK: [rtk-ai/rtk#5498](https://github.com/rtk-ai/rtk/pull/5498)
+> adds `rtk read --range A,B` and rewrites `sed -n 'A,Bp' file` to it (issue #4111). It is
+> open and in review.
+
+> **Status: v0.2.1 (milestones M0–M8).** Shared command cache (including test runners
 > and linters), per-agent and global budgets, handoff compression, repo map, MCP server,
 > multi-session and cross-repo caching, an optional API proxy with real per-agent usage,
 > and Linux, macOS and Windows builds. Against RTK: with a Sonnet orchestrator and the
@@ -137,24 +149,87 @@ the single Bash hook and calls RTK itself. The details, with evidence, are in
 
 ## Install
 
-Requirements: [RTK](https://github.com/rtk-ai/rtk) on `PATH`, either edition: `rtk`
-(Apache-2.0 + BUSL-1.1) or `rtk-oss` (Apache-2.0 only). Without RTK the hook still works,
-but commands run unfiltered.
+### 1. Prerequisite: RTK
 
-Prebuilt binaries (`rma`, `rmad`, `rma-proxy`, `rtk_mult_agent`) for Linux (x86_64,
-aarch64), macOS (arm64, x86_64) and Windows (x86_64) are attached to each
-[GitHub release](https://github.com/reinanbr/rtk_mult_agent/releases), with `SHA256SUMS`.
-
-From source (Rust stable):
+rma runs RTK for output filtering. Install either edition and check it is on `PATH`:
 
 ```bash
-cargo install --git https://github.com/reinanbr/rtk_mult_agent rtk-mult-agent
-# or, in a clone:
-cargo install --path crates/rma-cli      # rma, rmad, rma-proxy, rtk_mult_agent
+curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/develop/install.sh | sh   # rtk
+# or, Apache-2.0 only:
+curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/develop/install.sh | RTK_EDITION=oss sh
+rtk --version
 ```
 
-The crates are packaged as `rtk-mult-agent` (CLI) and `rtk-mult-agent-{core,daemon,hook,
-handoff,map,mcp,proxy}`; they are not on crates.io yet.
+Without RTK the hook still works, but commands run unfiltered.
+
+### 2. rma
+
+Pick one:
+
+```bash
+cargo install rtk-mult-agent          # crates.io: rma, rmad, rma-proxy, rtk_mult_agent
+```
+
+or download a prebuilt archive for Linux (x86_64, aarch64), macOS (arm64, x86_64) or
+Windows (x86_64) from the [releases page](https://github.com/reinanbr/rtk_mult_agent/releases),
+check it against `SHA256SUMS` and put the binaries on `PATH`. From source:
+`cargo install --git https://github.com/reinanbr/rtk_mult_agent rtk-mult-agent`.
+
+### 3. Hook it into Claude Code (per project)
+
+```bash
+cd your-project
+rma init --dry-run     # shows the change to .claude/settings.local.json
+rma init               # installs the hook (rma becomes the single Bash hook and calls RTK)
+rma doctor             # checks rtk, the daemon and every settings file
+```
+
+The daemon (`rmad`) starts on demand. That's the default configuration: shared cache,
+subagent note, orientation line, `git ls-files` compaction. On same-model runs it costs
+about the same as RTK alone.
+
+### 4. Optional: the proxy (the setup that beat RTK)
+
+With a larger main model (Sonnet, Opus), route subagents to Haiku through the proxy.
+Add to `~/.config/rtk_mult_agent/config.toml` (or `$RMA_CONFIG`):
+
+```toml
+[proxy]
+subagent_model = "claude-haiku-5-5"   # every subagent request, from its first one
+subagent_effort = "low"               # optional
+```
+
+Then:
+
+```bash
+rma proxy start
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8788   # same terminal as `claude`
+claude                                           # use Claude Code as usual
+rma gain --usage                                 # real API tokens per session and agent
+rma proxy stop
+```
+
+The main agent keeps its model and effort. The proxy only rewrites subagent requests,
+and only those two fields. Undo with `rma uninstall` and by unsetting `ANTHROPIC_BASE_URL`.
+
+## How rma saves, compared with RTK
+
+RTK shrinks what **one** command prints. rma runs RTK unchanged and works on what RTK
+can't see: several agents and sessions at once, and the API requests themselves.
+
+| what costs tokens | RTK | rma (on top of RTK) | measured effect |
+|---|---|---|---|
+| verbose command output | filters per command | the same (rma calls RTK) | equal |
+| `git ls-files`, `sed -n` reads RTK leaves alone | passes through | `git ls-files` grouped by directory (lossless); read-only commands your allow rules cover are cached too | tool output in context −2% to −25% |
+| several agents running the same commands | each runs them again | one shared cache across agents and sessions (segment by segment in chains) | time saved; same tokens for the reader |
+| turns: each one re-sends the whole context | — | subagent note: batch commands, keep reports short; one-line repo orientation | without it, multi cost +7.3% vs RTK (t +2.1) |
+| subagent tokens priced at the main model | — | proxy `subagent_model`: subagents on Haiku | **−68% to −70% cost** |
+| hidden reasoning (most output tokens) | — | proxy `subagent_effort`: subagents at low effort | another −7% (not yet significant) |
+| knowing who spent what | per command | per agent and repo (`rma gain --by-agent`), real API usage (`rma gain --usage`), budgets | — |
+
+Why the proxy matters: in a multi-agent run about 85% of the tokens are the context that
+every request re-sends, and most requests come from subagents. Output filtering can't
+change the price of those tokens; choosing the model and the effort per agent can.
 
 ## Quick start
 

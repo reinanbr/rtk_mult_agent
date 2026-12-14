@@ -5,6 +5,30 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-14
+
+### Added
+- Benchmark against RTK with a larger orchestrator (Sonnet main agent, multi workload,
+  two independent 8-round runs): subagents on Haiku through the proxy
+  (`[proxy] subagent_model`) cost 68–70% less than RTK (t −27); with
+  `subagent_effort = "low"` as well, 71.8% less (t −41.4). Both ranked first on every
+  metric, with the same answer keywords.
+- README: headline result, install tutorial (RTK, `cargo install rtk-mult-agent`,
+  release binaries, `rma init`, the proxy setup), "How rma saves, compared with RTK".
+- CI builds release binaries for Linux, macOS and Windows on every push (artifacts).
+- Benchmark: `rmaroutelow` variant; the report prices every request by the model that
+  served it (Claude Code prices routed requests at the model it asked for).
+- Upstream contribution to RTK: rtk-ai/rtk#5498 (`rtk read --range`, issue #4111),
+  open and in review.
+
+### Fixed
+- Release workflow: `x86_64-apple-darwin` is built on `macos-latest` (the `macos-13`
+  runners are retired and the job never started).
+
+### Published
+- 0.2.0 is on crates.io (`rtk-mult-agent` and `rtk-mult-agent-{core,daemon,hook,
+  handoff,map,mcp,proxy}`).
+
 ## [0.2.0] - 2026-12-14
 
 ### Added

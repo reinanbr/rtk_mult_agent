@@ -3,3 +3,4 @@ target/
 *.db-wal
 *.db-shm
 /prompt.md
+scripts/__pycache__/
