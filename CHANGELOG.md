@@ -5,11 +5,21 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-15
+
 ### Fixed
 - `rma gain`: a Read of an image was counted by the size of its base64 text, so one
   screenshot could show as ~100k tokens. It now counts what the model is billed,
   about width × height / 750 tokens, at most 1600. Rows already in the ledger keep
   the old count.
+- `rma gain`: the panel's % and `--by-agent`'s `RTK%` used different bases without saying
+  so (7% vs 48% on the same data). The panel now reads "of all tool output", its RTK line
+  shows its own % of the raw matched output, and the table footer defines `RTK%`.
+- Test `map_tool_and_errors_are_tool_errors` failed, and posted to the real board, on any
+  machine running `rmad`; it now checks the no-daemon path only when no daemon answers.
+
+### Added
+- `docs/relatory_hisory_version.md`: every bug fixed so far, by version.
 
 ## [0.2.3] - 2026-12-15
 
