@@ -62,10 +62,18 @@ pub fn settings_path(scope: Scope, project: &Path) -> PathBuf {
 /// The hook command we register: absolute path of `rma` next to this binary if present,
 /// else this binary. Absolute so hooks don't depend on Claude Code's PATH.
 pub fn our_hook_command() -> String {
+    format!("{} hook claude", our_bin().display())
+}
+
+/// The `rma` binary next to the running one (falls back to the running binary).
+pub fn our_bin() -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rma"));
-    let rma = exe.with_file_name("rma");
-    let bin = if rma.is_file() { rma } else { exe };
-    format!("{} hook claude", bin.display())
+    let rma = exe.with_file_name(format!("rma{}", std::env::consts::EXE_SUFFIX));
+    if rma.is_file() {
+        rma
+    } else {
+        exe
+    }
 }
 
 fn state_path(settings_path: &Path) -> PathBuf {

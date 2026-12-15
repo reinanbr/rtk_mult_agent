@@ -29,56 +29,43 @@ parallel subagents, or several sessions on the same repo. It sits in front of
 > [the configurations that beat RTK](#-the-configurations-that-beat-rtk) and the
 > limitations below.
 
-## 🚀 Get started in 5 minutes
+## 🚀 Get started in 3 commands
 
-Four steps, copy and paste. You need Rust (`cargo`) and Claude Code.
-
-**1. Install RTK and rma**
+You need Rust (`cargo`) and Claude Code. Install RTK and rma:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/develop/install.sh | sh
 cargo install rtk-mult-agent
 ```
 
-**2. Plug rma into Claude Code, once for every project**
+Then, once per machine:
 
 ```bash
-rma init --global    # rma becomes the Bash hook and calls RTK itself (backup kept)
-rma doctor           # every line should be a green ✓
+rma setup
 ```
 
-**3. Send subagents to Haiku** (the setup that beat RTK by 68–72%; skip it if your main
-agent already runs on Haiku)
+That's all. Open a new terminal and run `claude` in any project as usual; `rma gain`
+shows what you saved. `rma setup` does three things, all global, nothing per repo:
+
+1. **Hook**: puts rma in `~/.claude/settings.json` as the single Bash hook (it calls RTK
+   itself), with a backup. Same as `rma init --global`.
+2. **Cheaper subagents**: adds `[proxy] subagent_model = "claude-haiku-5-5"` and
+   `subagent_effort = "low"` to the rma config. This is the setup that beat RTK by 68–72%
+   with a Sonnet main agent. Keys you already set are left alone.
+3. **`claude` goes through the proxy**: adds a small `claude` function to `~/.bashrc`,
+   `~/.zshrc` or fish's `conf.d`. It starts the proxy when needed and runs Claude Code
+   through it.
 
 ```bash
-mkdir -p ~/.config/rtk_mult_agent
-cat >> ~/.config/rtk_mult_agent/config.toml <<'EOF'
-[proxy]
-subagent_model = "claude-haiku-5-5"
-subagent_effort = "low"
-EOF
+rma setup --dry-run     # show every change, write nothing
+rma setup --no-proxy    # only the hook (e.g. if your main agent already runs on Haiku)
+rma setup --undo        # remove exactly what setup added (hook restored byte for byte)
+rma doctor              # every line should be a green ✓
 ```
 
-(If the file already has a `[proxy]` section, put the two lines there instead.)
-Then add this to `~/.bashrc` or `~/.zshrc`, so `claude` always goes through the proxy:
-
-```bash
-claude() { rma proxy start >/dev/null && ANTHROPIC_BASE_URL=http://127.0.0.1:8788 command claude "$@"; }
-```
-
-`8788` is the default `[proxy] listen` port; if you changed it, change it here too.
-
-**4. Use Claude Code as usual, then see what you saved**
-
-```bash
-claude               # in any project
-rma gain             # savings panel
-rma gain --by-agent  # one row per agent
-rma gain --usage     # real API tokens per agent (from the proxy)
-```
-
-To undo everything: `rma uninstall --global` restores `~/.claude/settings.json` byte for
-byte, and `rma proxy stop` stops the proxy (remove the `claude()` line too).
+The `claude` function covers Claude Code started from a terminal. The VS Code extension
+or the desktop app don't read your shell's startup file; for those, set
+`ANTHROPIC_BASE_URL=http://127.0.0.1:8788` and keep the proxy running (`rma proxy start`).
 
 Colors follow the terminal: they turn off in pipes and files, with `NO_COLOR=1`, and turn
 on anywhere with `CLICOLOR_FORCE=1`.
@@ -288,6 +275,7 @@ change the price of those tokens; choosing the model and the effort per agent ca
 ## Command reference
 
 ```bash
+rma setup                   # everything, once per machine (hook, Haiku subagents, claude function)
 rma init --dry-run          # show what would change in .claude/settings.local.json
 rma init                    # install for this project
 rma doctor                  # check rtk, the daemon and the hook setup

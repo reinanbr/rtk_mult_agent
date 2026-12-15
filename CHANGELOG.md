@@ -5,6 +5,15 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `rma setup`: everything in one command, once per machine. Installs the global hook
+  (`init --global`), adds `[proxy] subagent_model = "claude-haiku-5-5"` and
+  `subagent_effort = "low"` to the config (keys already set are kept), and adds a
+  `claude` shell function (bash, zsh, fish) that starts the proxy and runs Claude Code
+  through it. `--dry-run`, `--no-proxy`, `--shell`, and `--undo`, which removes exactly
+  the marked lines it added.
+- README: "Get started in 3 commands" (install RTK, `cargo install rtk-mult-agent`, `rma setup`).
+
 ## [0.2.2] - 2026-12-15
 
 ### Added

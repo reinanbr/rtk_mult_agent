@@ -3,6 +3,7 @@
 pub mod install;
 pub mod proxy_cmd;
 pub mod settings;
+pub mod setup;
 pub mod ui;
 
 use anyhow::{Context, Result};
@@ -48,6 +49,22 @@ enum Cmd {
         piped: bool,
         #[arg(last = true, required = true)]
         argv: Vec<String>,
+    },
+    /// Everything in one command, once per machine: the global hook, subagents on Haiku
+    /// through the proxy, and a `claude` shell function that uses it. Undo with --undo.
+    Setup {
+        /// Remove everything `rma setup` added.
+        #[arg(long)]
+        undo: bool,
+        /// Show what would change, write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Only the hook: no proxy config, no shell function.
+        #[arg(long)]
+        no_proxy: bool,
+        /// Shell to configure (default: from $SHELL).
+        #[arg(long, value_enum)]
+        shell: Option<setup::Shell>,
     },
     /// Install the hook. Default: this project's .claude/settings.local.json.
     Init {
@@ -177,6 +194,17 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Hook {
             agent: HookAgent::Claude,
         } => hook_claude(),
+        Cmd::Setup {
+            undo,
+            dry_run,
+            no_proxy,
+            shell,
+        } => setup::run(setup::Opts {
+            undo,
+            dry_run,
+            no_proxy,
+            shell,
+        }),
         Cmd::Init {
             global,
             dry_run,
@@ -312,7 +340,7 @@ fn resolve_project(p: Option<PathBuf>) -> Result<PathBuf> {
     Ok(install::project_root(&start))
 }
 
-fn print_plan(what: &str, plan: &install::Plan, dry_run: bool) {
+pub(crate) fn print_plan(what: &str, plan: &install::Plan, dry_run: bool) {
     let tag = if dry_run {
         format!("  {}", ui::yellow("dry run, nothing written"))
     } else {
