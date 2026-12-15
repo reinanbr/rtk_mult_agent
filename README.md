@@ -29,6 +29,60 @@ parallel subagents, or several sessions on the same repo. It sits in front of
 > [the configurations that beat RTK](#-the-configurations-that-beat-rtk) and the
 > limitations below.
 
+## 🚀 Get started in 5 minutes
+
+Four steps, copy and paste. You need Rust (`cargo`) and Claude Code.
+
+**1. Install RTK and rma**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/develop/install.sh | sh
+cargo install rtk-mult-agent
+```
+
+**2. Plug rma into Claude Code, once for every project**
+
+```bash
+rma init --global    # rma becomes the Bash hook and calls RTK itself (backup kept)
+rma doctor           # every line should be a green ✓
+```
+
+**3. Send subagents to Haiku** (the setup that beat RTK by 68–72%; skip it if your main
+agent already runs on Haiku)
+
+```bash
+mkdir -p ~/.config/rtk_mult_agent
+cat >> ~/.config/rtk_mult_agent/config.toml <<'EOF'
+[proxy]
+subagent_model = "claude-haiku-5-5"
+subagent_effort = "low"
+EOF
+```
+
+(If the file already has a `[proxy]` section, put the two lines there instead.)
+Then add this to `~/.bashrc` or `~/.zshrc`, so `claude` always goes through the proxy:
+
+```bash
+claude() { rma proxy start >/dev/null && ANTHROPIC_BASE_URL=http://127.0.0.1:8788 command claude "$@"; }
+```
+
+`8788` is the default `[proxy] listen` port; if you changed it, change it here too.
+
+**4. Use Claude Code as usual, then see what you saved**
+
+```bash
+claude               # in any project
+rma gain             # savings panel
+rma gain --by-agent  # one row per agent
+rma gain --usage     # real API tokens per agent (from the proxy)
+```
+
+To undo everything: `rma uninstall --global` restores `~/.claude/settings.json` byte for
+byte, and `rma proxy stop` stops the proxy (remove the `claude()` line too).
+
+Colors follow the terminal: they turn off in pipes and files, with `NO_COLOR=1`, and turn
+on anywhere with `CLICOLOR_FORCE=1`.
+
 ## ⭐ The configurations that beat RTK
 
 **With a larger orchestrator, rma wins on every metric.** Multi-agent run with the
@@ -231,7 +285,7 @@ Why the proxy matters: in a multi-agent run about 85% of the tokens are the cont
 every request re-sends, and most requests come from subagents. Output filtering can't
 change the price of those tokens; choosing the model and the effort per agent can.
 
-## Quick start
+## Command reference
 
 ```bash
 rma init --dry-run          # show what would change in .claude/settings.local.json

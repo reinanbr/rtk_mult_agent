@@ -1,5 +1,6 @@
 //! `rma proxy start|stop|status|env` and `rma gain --usage` (phase-2 proxy).
 
+use crate::ui;
 use anyhow::{Context, Result};
 use rma_core::protocol::{GainQuery, Op, UsageGain};
 use rma_core::Config;
@@ -78,9 +79,18 @@ pub fn run(action: ProxyAction) -> Result<i32> {
         }
         ProxyAction::Status => {
             match health(&listen) {
-                Some(b) => println!("rma-proxy running at {}: {b}", base_url(&cfg)),
+                Some(b) => println!(
+                    "{} {} {}",
+                    ui::bold_green("● rma-proxy running at"),
+                    ui::bold(&base_url(&cfg)),
+                    ui::dim(&b)
+                ),
                 None => {
-                    println!("rma-proxy not answering at {}", base_url(&cfg));
+                    println!(
+                        "{} rma-proxy not answering at {}",
+                        ui::dim("○"),
+                        base_url(&cfg)
+                    );
                     return Ok(1);
                 }
             }
@@ -90,7 +100,11 @@ pub fn run(action: ProxyAction) -> Result<i32> {
             if let Some(b) = health(&listen) {
                 let id = rma_proxy::instance_id(&cfg);
                 if b.contains(&format!("\"id\":\"{id}\"")) {
-                    println!("rma-proxy already running at {}", base_url(&cfg));
+                    println!(
+                        "{} rma-proxy already running at {}",
+                        ui::ok_mark(),
+                        ui::bold(&base_url(&cfg))
+                    );
                     return Ok(0);
                 }
                 eprintln!(
@@ -122,10 +136,15 @@ pub fn run(action: ProxyAction) -> Result<i32> {
             std::fs::write(pid_file(), child.id().to_string())?;
             for _ in 0..50 {
                 if health(&listen).is_some() {
-                    println!("rma-proxy started at {}", base_url(&cfg));
                     println!(
-                        "Send Claude Code through it: export ANTHROPIC_BASE_URL={}",
-                        base_url(&cfg)
+                        "{} rma-proxy started at {}",
+                        ui::ok_mark(),
+                        ui::bold(&base_url(&cfg))
+                    );
+                    println!(
+                        "  {} {}",
+                        ui::dim("send Claude Code through it:"),
+                        ui::cyan(&format!("export ANTHROPIC_BASE_URL={}", base_url(&cfg)))
                     );
                     return Ok(0);
                 }
@@ -155,9 +174,9 @@ pub fn run(action: ProxyAction) -> Result<i32> {
             println!(
                 "{}",
                 if ok {
-                    "rma-proxy stopped"
+                    format!("{} rma-proxy stopped", ui::ok_mark())
                 } else {
-                    "rma-proxy was not running"
+                    ui::dim("rma-proxy was not running")
                 }
             );
             Ok(0)
@@ -183,22 +202,27 @@ pub fn usage(cfg: &Config, session: Option<String>, by_repo: bool, json: bool) -
     }
     if rows.is_empty() {
         println!(
-            "no proxy usage recorded (start it with `rma proxy start` and set ANTHROPIC_BASE_URL)"
+            "{} no proxy usage recorded {}",
+            ui::warn_mark(),
+            ui::dim("(start it with `rma proxy start` and set ANTHROPIC_BASE_URL)")
         );
         return Ok(0);
     }
     println!(
-        "{:<9} {:<18} {:<14} {:>5} {:>10} {:>10} {:>11} {:>8} {:>7} {:>6}",
-        "SESSION",
-        "AGENT",
-        "TYPE",
-        "REQS",
-        "INPUT",
-        "CACHE WR",
-        "CACHE RD",
-        "OUTPUT",
-        "DEDUP",
-        "ROUTED"
+        "{}",
+        ui::bold(&format!(
+            "{:<9} {:<18} {:<14} {:>5} {:>10} {:>10} {:>11} {:>8} {:>7} {:>6}",
+            "SESSION",
+            "AGENT",
+            "TYPE",
+            "REQS",
+            "INPUT",
+            "CACHE WR",
+            "CACHE RD",
+            "OUTPUT",
+            "DEDUP",
+            "ROUTED"
+        ))
     );
     let mut t = UsageGain::default();
     for r in &rows {
@@ -208,10 +232,10 @@ pub fn usage(cfg: &Config, session: Option<String>, by_repo: bool, json: bool) -
             crate::short(r.agent.as_deref().unwrap_or("(session only)"), 18),
             crate::short(r.agent_type.as_deref().unwrap_or("-"), 14),
             r.requests,
-            r.input_tokens,
-            r.cache_creation_tokens,
-            r.cache_read_tokens,
-            r.output_tokens,
+            ui::human(r.input_tokens),
+            ui::human(r.cache_creation_tokens),
+            ui::human(r.cache_read_tokens),
+            ui::human(r.output_tokens),
             r.dedup_blocks,
             r.routed
         );
@@ -225,23 +249,29 @@ pub fn usage(cfg: &Config, session: Option<String>, by_repo: bool, json: bool) -
         t.routed += r.routed;
     }
     println!(
-        "{:<9} {:<18} {:<14} {:>5} {:>10} {:>10} {:>11} {:>8} {:>7} {:>6}",
-        "TOTAL",
-        "",
-        "",
-        t.requests,
-        t.input_tokens,
-        t.cache_creation_tokens,
-        t.cache_read_tokens,
-        t.output_tokens,
-        t.dedup_blocks,
-        t.routed
+        "{}",
+        ui::bold_green(&format!(
+            "{:<9} {:<18} {:<14} {:>5} {:>10} {:>10} {:>11} {:>8} {:>7} {:>6}",
+            "TOTAL",
+            "",
+            "",
+            t.requests,
+            ui::human(t.input_tokens),
+            ui::human(t.cache_creation_tokens),
+            ui::human(t.cache_read_tokens),
+            ui::human(t.output_tokens),
+            t.dedup_blocks,
+            t.routed
+        ))
     );
     println!(
+        "{}",
+        ui::dim(&format!(
         "Exact token counts from the API's `usage`. A request is attributed to an agent through \
          the tool results it carries; the first request of each agent has none \
          (session only). DEDUP: tool results replaced by a reference ({} bytes).",
         t.dedup_saved_bytes
+    ))
     );
     Ok(0)
 }

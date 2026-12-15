@@ -3,6 +3,7 @@
 pub mod install;
 pub mod proxy_cmd;
 pub mod settings;
+pub mod ui;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -313,19 +314,31 @@ fn resolve_project(p: Option<PathBuf>) -> Result<PathBuf> {
 
 fn print_plan(what: &str, plan: &install::Plan, dry_run: bool) {
     let tag = if dry_run {
-        " (dry run, nothing written)"
+        format!("  {}", ui::yellow("dry run, nothing written"))
     } else {
-        ""
+        String::new()
     };
-    println!("{what}: {}{tag}", plan.path.display());
+    println!(
+        "{} {}{tag}",
+        ui::bold_cyan(what),
+        ui::dim(&plan.path.display().to_string())
+    );
     if plan.changes.is_empty() {
-        println!("  nothing to change");
+        println!("  {} nothing to change", ui::ok_mark());
     }
     for c in &plan.changes {
-        println!("  • {c}");
+        println!("  {} {}", ui::dim("•"), ui::plan_line(c));
     }
     for w in &plan.warnings {
-        println!("  ! {w}");
+        println!("  {} {}", ui::warn_mark(), ui::yellow(w));
+    }
+    if !dry_run && !plan.changes.is_empty() {
+        let next = if what == "init" {
+            "next: `rma doctor`, then use Claude Code as usual and see `rma gain`"
+        } else {
+            "done"
+        };
+        println!("  {} {}", ui::ok_mark(), ui::dim(next));
     }
 }
 
@@ -555,14 +568,18 @@ fn gain(session: Option<String>, by_agent: bool, by_repo: bool, format: Format) 
         return Ok(0);
     }
     if rows.is_empty() {
-        println!("no ledger data yet (is the hook installed? `rtk_mult_agent doctor`)");
+        println!(
+            "{} no ledger data yet: use Claude Code in a project, then come back. {}",
+            ui::warn_mark(),
+            ui::dim("(`rma doctor` checks the setup)")
+        );
         return Ok(0);
     }
-    let shown: Vec<&AgentGain> = if by_agent {
-        rows.iter().chain(std::iter::once(&t)).collect()
-    } else {
-        vec![&t]
-    };
+    if !by_agent {
+        gain_panel(&rows, &t);
+        return Ok(0);
+    }
+    let shown: Vec<&AgentGain> = rows.iter().chain(std::iter::once(&t)).collect();
     let repo_col = |r: &AgentGain| -> String {
         if !by_repo {
             return String::new();
@@ -577,47 +594,146 @@ fn gain(session: Option<String>, by_agent: bool, by_repo: bool, format: Format) 
         };
         format!("{:<16} ", short(&name, 16))
     };
+    let sep = ui::dim("│");
+    let mut head = String::new();
     if by_repo {
-        print!("{:<16} ", "REPO");
+        head.push_str(&format!("{:<16} ", "REPO"));
     }
+    head.push_str(&format!(
+        "{:<9} {:<18} {:<14} {:>6} {:>8}",
+        "SESSION", "AGENT", "TYPE", "CALLS", "~RECV"
+    ));
     println!(
-        "{:<9} {:<18} {:<14} {:>6} {:>9} | {:>9} {:>9} {:>5} | {:>5} {:>9} {:>8}",
-        "SESSION",
-        "AGENT",
-        "TYPE",
-        "CALLS",
-        "~RECV TK",
-        "RTK RAW",
-        "RTK SAVE",
-        "RTK%",
-        "HITS",
-        "PTR SAVE",
-        "TIME"
+        "{} {sep} {} {sep} {}",
+        ui::bold(&head),
+        ui::bold(&format!("{:>8} {:>8} {:>5}", "RTK RAW", "RTK SAVE", "RTK%")),
+        ui::bold(&format!("{:>5} {:>8} {:>8}", "HITS", "PTR SAVE", "TIME"))
     );
     for r in shown {
-        print!("{}", repo_col(r));
-        println!(
-            "{:<9} {:<18} {:<14} {:>6} {:>9} | {:>9} {:>9} {:>5} | {:>5} {:>9} {:>7.1}s",
+        let is_total = r.agent == "TOTAL";
+        let left = format!(
+            "{}{:<9} {:<18} {:<14} {:>6} {:>8}",
+            repo_col(r),
             short(&r.session_id, 8),
             short(&r.agent, 18),
             short(r.agent_type.as_deref().unwrap_or("-"), 14),
-            r.calls,
-            estimate_tokens(r.output_bytes),
-            r.rtk_input_tokens,
-            r.rtk_saved_tokens,
+            ui::human(r.calls),
+            ui::human(estimate_tokens(r.output_bytes)),
+        );
+        let rtk = format!(
+            "{:>8} {:>8} {:>5}",
+            ui::human(r.rtk_input_tokens),
+            ui::human(r.rtk_saved_tokens),
             pct(r.rtk_saved_tokens, r.rtk_input_tokens),
-            r.cache_hits,
-            estimate_tokens(r.pointer_saved_bytes),
+        );
+        let rma = format!(
+            "{:>5} {:>8} {:>7.1}s",
+            ui::human(r.cache_hits),
+            ui::human(estimate_tokens(r.pointer_saved_bytes)),
             r.saved_ms as f64 / 1000.0
         );
+        if is_total {
+            println!(
+                "{} {sep} {} {sep} {}",
+                ui::bold(&left),
+                ui::bold_green(&rtk),
+                ui::bold_green(&rma)
+            );
+        } else {
+            println!("{left} {sep} {} {sep} {}", ui::green(&rtk), ui::cyan(&rma));
+        }
     }
     println!(
-        "All figures are estimates (bytes/4). RTK columns: of {} rewritten calls, {} matched in RTK's \
-         history, {} were served by the rma cache (rtk did not run), {} ambiguous (excluded). \
-         HITS/PTR SAVE/TIME: rma cache (pointers save tokens; hits for other agents save time).",
-        t.rtk_rewritten_calls, t.rtk_matched_calls, t.rtk_cached_calls, t.rtk_ambiguous_calls
+        "{}",
+        ui::dim(&format!(
+            "Estimates (bytes ÷ 4). RTK: of {} rewritten calls, {} matched in RTK's history, \
+             {} served by the rma cache (rtk did not run), {} ambiguous (excluded). \
+             HITS / PTR SAVE / TIME: rma cache (pointers save tokens; hits for other agents save time).",
+            t.rtk_rewritten_calls, t.rtk_matched_calls, t.rtk_cached_calls, t.rtk_ambiguous_calls
+        ))
     );
     Ok(0)
+}
+
+/// The default `rma gain` view: one summary panel instead of a table.
+fn gain_panel(rows: &[AgentGain], t: &AgentGain) {
+    let sessions: std::collections::BTreeSet<_> = rows.iter().map(|r| &r.session_id).collect();
+    let received = estimate_tokens(t.output_bytes);
+    let ptr_saved = estimate_tokens(t.pointer_saved_bytes);
+    let saved = t.rtk_saved_tokens + ptr_saved;
+    let would_have = received + saved;
+    let frac = if would_have == 0 {
+        0.0
+    } else {
+        saved as f64 / would_have as f64
+    };
+    let since = if t.first_ts_ms > 0 {
+        format!(
+            " · since {} ago",
+            rma_hook::exec::human_age(rma_core::protocol::now_ms() - t.first_ts_ms)
+        )
+    } else {
+        String::new()
+    };
+    let label = |s: &str| format!("  {:<17}", s);
+    let num = |n: u64| format!("{:>8}", format!("~{}", ui::human(n)));
+
+    println!();
+    println!(
+        "  {}  {}",
+        ui::bold_cyan("rma gain"),
+        ui::dim(&format!(
+            "{} · {}{since}",
+            ui::plural(sessions.len(), "session"),
+            ui::plural(rows.len(), "agent")
+        ))
+    );
+    println!("  {}", ui::dim(&"─".repeat(58)));
+    println!(
+        "{}{}   {}  {}",
+        ui::bold(&label("Tokens saved")),
+        ui::bold_green(&num(saved)),
+        ui::bar(frac, 22),
+        ui::bold_green(&format!("{:.0}%", frac * 100.0))
+    );
+    println!(
+        "{}{}   {}",
+        label("  by RTK filters"),
+        ui::green(&num(t.rtk_saved_tokens)),
+        ui::dim(&format!(
+            "of ~{} raw in {} matched calls",
+            ui::human(t.rtk_input_tokens),
+            ui::human(t.rtk_matched_calls)
+        ))
+    );
+    println!(
+        "{}{}   {}",
+        label("  by rma cache"),
+        ui::green(&num(ptr_saved)),
+        ui::dim("repeats replaced by a pointer")
+    );
+    println!(
+        "{}{}   {}",
+        label("Tool output read"),
+        num(received),
+        ui::dim("tokens the agents actually received")
+    );
+    println!(
+        "{}{}   {}",
+        label("Commands"),
+        format_args!("{:>8}", ui::human(t.calls)),
+        ui::dim(&format!(
+            "{} served from the shared cache · {:.1}s of run time saved",
+            ui::human(t.cache_hits),
+            t.saved_ms as f64 / 1000.0
+        ))
+    );
+    println!("  {}", ui::dim(&"─".repeat(58)));
+    println!(
+        "  {}",
+        ui::dim("estimates (bytes ÷ 4) · per agent: rma gain --by-agent · real API tokens: rma gain --usage")
+    );
+    println!();
 }
 
 fn budget(session: Option<String>, format: Format) -> Result<i32> {
@@ -658,7 +774,10 @@ fn budget(session: Option<String>, format: Format) -> Result<i32> {
         return Ok(0);
     }
     if !b.any() {
-        println!("budgets are off (set [budgets] per_agent_* / per_session_* / global_daily_* in the config)");
+        println!(
+            "{}",
+            ui::dim("budgets are off (set [budgets] per_agent_* / per_session_* / global_daily_* in the config)")
+        );
     } else {
         let lim = |v: u64| {
             if v == 0 {
@@ -668,30 +787,40 @@ fn budget(session: Option<String>, format: Format) -> Result<i32> {
             }
         };
         println!(
-            "limits (est. tokens): agent soft {} hard {} | session soft {} hard {} | all sessions, 24h: soft {} hard {} (now ~{global}) | main agent {} | hard action {:?}",
+            "{} {}",
+            ui::bold_cyan("limits"),
+            ui::dim(&format!(
+            "(est. tokens): agent soft {} hard {} | session soft {} hard {} | all sessions, 24h: soft {} hard {} (now ~{global}) | main agent {} | hard action {:?}",
             lim(b.per_agent_soft), lim(b.per_agent_hard), lim(b.per_session_soft), lim(b.per_session_hard),
             lim(b.global_daily_soft), lim(b.global_daily_hard),
             if b.apply_to_main { "included" } else { "exempt from per-agent limits" },
             b.hard_action
-        );
+        )));
     }
     println!(
-        "{:<9} {:<18} {:<14} {:>10} {:>10}  LEVEL",
-        "SESSION", "AGENT", "TYPE", "AGENT ~TK", "SESS ~TK"
+        "{}",
+        ui::bold(&format!(
+            "{:<9} {:<18} {:<14} {:>10} {:>10}  LEVEL",
+            "SESSION", "AGENT", "TYPE", "AGENT ~TK", "SESS ~TK"
+        ))
     );
     for (r, at, st, level, scope) in &view {
         println!(
-            "{:<9} {:<18} {:<14} {:>10} {:>10}  {:?}{}",
+            "{:<9} {:<18} {:<14} {:>10} {:>10}  {}{}",
             short(&r.session_id, 8),
             short(&r.agent, 18),
             short(r.agent_type.as_deref().unwrap_or("-"), 14),
-            at,
-            st,
-            level,
+            ui::human(*at),
+            ui::human(*st),
+            match level {
+                rma_core::budget::Level::Ok => ui::green("Ok"),
+                rma_core::budget::Level::Soft => ui::yellow("Soft"),
+                rma_core::budget::Level::Hard => ui::bold_red("Hard"),
+            },
             if *level == rma_core::budget::Level::Ok {
                 String::new()
             } else {
-                format!(" ({scope:?} limit)")
+                ui::dim(&format!(" ({scope:?} limit)"))
             }
         );
     }
@@ -718,28 +847,36 @@ fn sessions(project: Option<PathBuf>) -> Result<i32> {
     let all = rma_hook::checkpoint::list(&dir);
     if all.is_empty() {
         println!(
-            "no checkpoints in {} (enable with [checkpoint] enabled = true)",
-            dir.display()
+            "{} no checkpoints in {} {}",
+            ui::warn_mark(),
+            dir.display(),
+            ui::dim("(enable with [checkpoint] enabled = true)")
         );
         return Ok(0);
     }
     let now = rma_core::protocol::now_ms();
     println!(
-        "{:<38} {:>8} {:>10} {:>5}  {:<14} HEAD",
-        "SESSION", "AGO", "BYTES", "SUBS", "LAST EVENT"
+        "{}",
+        ui::bold(&format!(
+            "{:<38} {:>8} {:>10} {:>5}  {:<14} HEAD",
+            "SESSION", "AGO", "BYTES", "SUBS", "LAST EVENT"
+        ))
     );
     for m in &all {
         println!(
-            "{:<38} {:>8} {:>10} {:>5}  {:<14} {}",
-            m.session_id,
+            "{} {:>8} {:>10} {:>5}  {:<14} {}",
+            ui::cyan(&format!("{:<38}", m.session_id)),
             rma_hook::exec::human_age(now - m.updated_ms),
-            m.transcript_bytes,
+            ui::human(m.transcript_bytes),
             m.subagents.len(),
             m.last_event,
             m.git_head.as_deref().unwrap_or("-")
         );
     }
-    println!("resume: rtk_mult_agent restore [<session>]  then  claude --resume <session>");
+    println!(
+        "{}",
+        ui::dim("resume: rma restore [<session>]  then  claude --resume <session>")
+    );
     Ok(0)
 }
 
@@ -760,14 +897,25 @@ fn restore(session: Option<String>, project: Option<PathBuf>) -> Result<i32> {
         _ => anyhow::bail!("{} checkpoints match; give a longer prefix", matches.len()),
     };
     match checkpoint::restore(&dir, m)? {
-        Restore::AlreadyPresent => println!("transcript already present: {}", m.transcript_source),
+        Restore::AlreadyPresent => println!(
+            "{} transcript already present: {}",
+            ui::ok_mark(),
+            m.transcript_source
+        ),
         Restore::Restored { to, subagents } => println!(
-            "restored {} ({} subagent transcripts)",
+            "{} restored {} {}",
+            ui::ok_mark(),
             to.display(),
-            subagents
+            ui::dim(&format!("({subagents} subagent transcripts)"))
         ),
     }
-    println!("cd {} && claude --resume {}", m.project_dir, m.session_id);
+    println!(
+        "{}",
+        ui::bold(&format!(
+            "cd {} && claude --resume {}",
+            m.project_dir, m.session_id
+        ))
+    );
     Ok(0)
 }
 
@@ -775,26 +923,44 @@ fn status() -> Result<i32> {
     let cfg = Config::load_or_default();
     let c = client(&cfg);
     match c.call(Op::Ping) {
-        Ok(r) if r.ok => println!("daemon: running {}", r.data),
-        _ => println!("daemon: not running (starts on the first hook call)"),
+        Ok(r) if r.ok => println!(
+            "{} {} {}",
+            ui::bold("daemon"),
+            ui::bold_green("● running"),
+            ui::dim(&r.data.to_string())
+        ),
+        _ => println!(
+            "{} {} {}",
+            ui::bold("daemon"),
+            ui::dim("○ not running"),
+            ui::dim("(starts on the first hook call)")
+        ),
     }
     let rows = load_gain(None)?;
     let sessions: std::collections::BTreeSet<_> = rows.iter().map(|r| &r.session_id).collect();
     let calls: u64 = rows.iter().map(|r| r.calls).sum();
     let bytes: u64 = rows.iter().map(|r| r.output_bytes).sum();
     println!(
-        "ledger: {} sessions, {} agents, {calls} Bash calls, ~{} tokens received",
-        sessions.len(),
-        rows.len(),
-        estimate_tokens(bytes)
+        "{} {} · {} · {} Bash calls · ~{} tokens received {}",
+        ui::bold("ledger"),
+        ui::plural(sessions.len(), "session"),
+        ui::plural(rows.len(), "agent"),
+        ui::human(calls),
+        ui::human(estimate_tokens(bytes)),
+        ui::dim("(`rma gain` for the savings)")
     );
     Ok(0)
 }
 
 fn doctor() -> Result<i32> {
+    println!("{}", ui::bold_cyan("rma doctor"));
     let mut problems = 0;
     let mut check = |ok: bool, msg: String| {
-        println!("{} {msg}", if ok { "ok  " } else { "FAIL" });
+        if ok {
+            println!("  {} {msg}", ui::ok_mark());
+        } else {
+            println!("  {} {}", ui::fail_mark(), ui::red(&msg));
+        }
         if !ok {
             problems += 1;
         }
@@ -870,24 +1036,28 @@ fn doctor() -> Result<i32> {
     check(
         !ours.is_empty(),
         if ours.is_empty() {
-            "rma hook not installed for this project (run `rtk_mult_agent init`)".to_string()
+            "rma hook not installed for this project (run `rma init --global`, or `rma init` for this project only)".to_string()
         } else {
             format!("rma Bash hook in {}", ours.join(", "))
         },
     );
     if !ours.is_empty() && !rtk.is_empty() {
         println!(
-            "warn RTK also rewrites Bash in {}: both hooks race (last to finish wins). Output stays correct \
-             because rma includes RTK's rewrite; `rma init --global` removes the race.",
-            rtk.join(", ")
+            "  {} {}",
+            ui::warn_mark(),
+            ui::yellow(&format!(
+                "RTK also rewrites Bash in {}: both hooks race (last to finish wins). Output stays correct \
+                 because rma includes RTK's rewrite; `rma init --global` removes the race.",
+                rtk.join(", ")
+            ))
         );
     }
     println!(
         "{}",
         if problems == 0 {
-            "all checks passed"
+            ui::bold_green("all checks passed")
         } else {
-            "some checks failed"
+            ui::bold_red(&format!("{problems} check(s) failed"))
         }
     );
     Ok(if problems == 0 { 0 } else { 1 })
