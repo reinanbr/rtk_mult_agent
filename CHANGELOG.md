@@ -5,6 +5,8 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-15
+
 ### Added
 - `rma setup`: everything in one command, once per machine. Installs the global hook
   (`init --global`), adds `[proxy] subagent_model = "claude-haiku-5-5"` and
