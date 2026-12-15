@@ -5,6 +5,12 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- `rma gain`: a Read of an image was counted by the size of its base64 text, so one
+  screenshot could show as ~100k tokens. It now counts what the model is billed,
+  about width × height / 750 tokens, at most 1600. Rows already in the ledger keep
+  the old count.
+
 ## [0.2.3] - 2026-12-15
 
 ### Added

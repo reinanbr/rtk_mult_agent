@@ -79,13 +79,17 @@ impl HookPayload {
     }
 
     /// Estimated size of what the tool returned to the model: Bash stdout+stderr, Read
-    /// file content, otherwise the serialized response. `None` if there is no response.
+    /// file content, an image's token cost (see [`image_token_bytes`]), otherwise the
+    /// serialized response. `None` if there is no response.
     pub fn tool_output_bytes(&self) -> Option<u64> {
         if self.tool_response.is_null() {
             return None;
         }
         if self.tool() == "Bash" {
             return self.bash_output_bytes();
+        }
+        if let Some(b) = image_token_bytes(&self.tool_response) {
+            return Some(b);
         }
         if let Some(c) = self
             .tool_response
@@ -99,6 +103,32 @@ impl HookPayload {
             v => Some(v.to_string().len() as u64),
         }
     }
+}
+
+/// Most tokens one image costs the model (Anthropic resizes larger images down to it).
+const IMAGE_MAX_TOKENS: u64 = 1600;
+
+/// A Read of an image returns `{"type":"image","file":{"base64":…,"dimensions":{…}}}`.
+/// The model is billed about `width × height / 750` tokens for it, capped at
+/// [`IMAGE_MAX_TOKENS`], not for the base64 text. Returns that cost as bytes (× 4) so
+/// the ledger's bytes ÷ 4 estimate yields it; the cap when the dimensions are missing.
+fn image_token_bytes(resp: &Value) -> Option<u64> {
+    if resp.get("type").and_then(Value::as_str) != Some("image") {
+        return None;
+    }
+    let dims = resp.pointer("/file/dimensions");
+    let side = |display: &str, original: &str| {
+        dims.and_then(|d| d.get(display).or_else(|| d.get(original)))
+            .and_then(Value::as_u64)
+    };
+    let tokens = match (
+        side("displayWidth", "originalWidth"),
+        side("displayHeight", "originalHeight"),
+    ) {
+        (Some(w), Some(h)) => (w.saturating_mul(h) / 750).clamp(1, IMAGE_MAX_TOKENS),
+        _ => IMAGE_MAX_TOKENS,
+    };
+    Some(tokens * 4)
 }
 
 #[cfg(test)]
@@ -153,6 +183,41 @@ mod tests {
         // The rewritten command is what PostToolUse reports.
         let r = fixture("post_tool_use_bash_rewritten");
         assert_eq!(r.command(), Some("echo FROM_B"));
+    }
+
+    fn image_read(dimensions: Value) -> HookPayload {
+        HookPayload {
+            tool_name: Some("Read".into()),
+            tool_response: serde_json::json!({
+                "type": "image",
+                "file": {
+                    "base64": "A".repeat(400_000),
+                    "type": "image/png",
+                    "originalSize": 300_000,
+                    "dimensions": dimensions,
+                }
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn image_read_counts_image_tokens_not_base64() {
+        // Shape recorded from a Claude Code Read of a PNG (toolUseResult).
+        let small = image_read(serde_json::json!({
+            "originalWidth": 571, "originalHeight": 462,
+            "displayWidth": 571, "displayHeight": 462
+        }));
+        assert_eq!(small.tool_output_bytes(), Some(571 * 462 / 750 * 4));
+
+        let large = image_read(serde_json::json!({
+            "originalWidth": 3840, "originalHeight": 2160,
+            "displayWidth": 1920, "displayHeight": 1080
+        }));
+        assert_eq!(large.tool_output_bytes(), Some(IMAGE_MAX_TOKENS * 4));
+
+        let unknown = image_read(Value::Null);
+        assert_eq!(unknown.tool_output_bytes(), Some(IMAGE_MAX_TOKENS * 4));
     }
 
     #[test]
