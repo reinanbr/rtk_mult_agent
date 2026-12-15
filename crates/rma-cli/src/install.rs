@@ -138,7 +138,7 @@ pub fn init(scope: Scope, project: &Path, our_cmd: &str, dry_run: bool) -> Resul
                     warnings.push(format!(
                         "{} also runs `rtk hook claude` on Bash. Both hooks run in parallel and the last to \
                          finish sets the command; rma's result includes RTK's rewrite, so output stays correct, \
-                         but caching only applies when rma finishes last. Use `init --global` for deterministic behaviour.",
+                         but caching only applies when rma finishes last. Use `rma init --global` for deterministic behaviour.",
                         global.display()
                     ));
                 }

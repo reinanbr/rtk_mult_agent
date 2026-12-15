@@ -878,7 +878,7 @@ fn doctor() -> Result<i32> {
     if !ours.is_empty() && !rtk.is_empty() {
         println!(
             "warn RTK also rewrites Bash in {}: both hooks race (last to finish wins). Output stays correct \
-             because rma includes RTK's rewrite; `rtk_mult_agent init --global` removes the race.",
+             because rma includes RTK's rewrite; `rma init --global` removes the race.",
             rtk.join(", ")
         );
     }
