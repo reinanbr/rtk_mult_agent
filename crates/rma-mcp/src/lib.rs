@@ -599,15 +599,19 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("lib.rs"));
-        let r = rpc(
-            &s,
-            "tools/call",
-            json!({ "name": "rma_board_post", "arguments": { "topic": "x", "text": "y" } }),
-        );
-        assert_eq!(
-            r["result"]["isError"], true,
-            "no daemon: tool error, not a crash"
-        );
+        // A live rmad on a dev machine (global hook installed) would accept the post, and
+        // writing to its board from a test is wrong: check the no-daemon path only.
+        if rma_hook::daemon::connect(&s.cfg).is_none() {
+            let r = rpc(
+                &s,
+                "tools/call",
+                json!({ "name": "rma_board_post", "arguments": { "topic": "x", "text": "y" } }),
+            );
+            assert_eq!(
+                r["result"]["isError"], true,
+                "no daemon: tool error, not a crash"
+            );
+        }
         let r = rpc(
             &s,
             "tools/call",

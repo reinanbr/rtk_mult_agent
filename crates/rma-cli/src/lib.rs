@@ -676,6 +676,7 @@ fn gain(session: Option<String>, by_agent: bool, by_repo: bool, format: Format) 
         ui::dim(&format!(
             "Estimates (bytes ÷ 4). RTK: of {} rewritten calls, {} matched in RTK's history, \
              {} served by the rma cache (rtk did not run), {} ambiguous (excluded). \
+             RTK% = RTK SAVE ÷ RTK RAW, matched calls only (the `rma gain` panel's % is of all tool output). \
              HITS / PTR SAVE / TIME: rma cache (pointers save tokens; hits for other agents save time).",
             t.rtk_rewritten_calls, t.rtk_matched_calls, t.rtk_cached_calls, t.rtk_ambiguous_calls
         ))
@@ -718,18 +719,20 @@ fn gain_panel(rows: &[AgentGain], t: &AgentGain) {
     );
     println!("  {}", ui::dim(&"─".repeat(58)));
     println!(
-        "{}{}   {}  {}",
+        "{}{}   {}  {} {}",
         ui::bold(&label("Tokens saved")),
         ui::bold_green(&num(saved)),
         ui::bar(frac, 22),
-        ui::bold_green(&format!("{:.0}%", frac * 100.0))
+        ui::bold_green(&format!("{:.0}%", frac * 100.0)),
+        ui::dim("of all tool output")
     );
     println!(
         "{}{}   {}",
         label("  by RTK filters"),
         ui::green(&num(t.rtk_saved_tokens)),
         ui::dim(&format!(
-            "of ~{} raw in {} matched calls",
+            "{} of ~{} raw in {} matched calls",
+            pct(t.rtk_saved_tokens, t.rtk_input_tokens),
             ui::human(t.rtk_input_tokens),
             ui::human(t.rtk_matched_calls)
         ))

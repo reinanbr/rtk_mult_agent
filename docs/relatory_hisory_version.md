@@ -1,0 +1,191 @@
+# Bug history by version
+
+Every bug found and fixed in rtk_mult_agent, grouped by the release that shipped the fix.
+For each one: what went wrong, how it showed up, and what changed. Commit hashes point at
+the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers bugs only.
+
+| Version | Date | Bugs fixed | Area |
+|---|---|---|---|
+| [0.2.4](#024--2026-12-15) | 2026-12-15 | 3 | `rma gain` accounting and labels, a test that depended on the machine |
+| [0.2.3](#023--2026-12-15) | 2026-12-15 | 0 | (feature release: `rma setup`) |
+| [0.2.2](#022--2026-12-15) | 2026-12-15 | 1 | CLI messages |
+| [0.2.1](#021--2026-12-14) | 2026-12-14 | 1 | release workflow |
+| [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
+
+---
+
+## 0.2.4 — 2026-12-15
+
+### `rma gain` counted images by their base64 size (`4135d2c`)
+
+**Symptom.** One session showed ~221k tokens of "tool output read" when the agent had run
+only a few small commands. In total, 9 Read calls made up 213k of the ~348k tokens
+reported. Five of them read PNG screenshots, and one 571×462 screenshot alone showed as
+~98k tokens.
+
+**Cause.** `HookPayload::tool_output_bytes` (`crates/rma-core/src/payload.rs`) measures a
+Read by `tool_response.file.content`. An image Read returns
+`{"type":"image","file":{"base64":…,"dimensions":{…}}}` instead, with no `content`, so the
+code fell through to the size of the whole serialized response, base64 included, and the
+ledger divided that by 4. The model is not billed for base64 text. It is billed about
+`width × height / 750` tokens per image, and Anthropic resizes larger images down to about
+1600 tokens.
+
+**Fix.** For `type: "image"`, the ledger records `min(w × h / 750, 1600)` tokens, as bytes
+× 4. It uses the display dimensions, or the original ones when display is missing, and
+1600 tokens when there are none. Unit test: `image_read_counts_image_tokens_not_base64`.
+Checked live: a 150×100 PNG Read is now recorded as 20 tokens.
+
+**Impact.** It overstated "Tool output read" and understated the savings percentage. In the
+session that exposed it, the real figure was ~150k, not ~348k, and the savings ~15%, not 7%.
+Rows already in the ledger keep the old count: the ledger does not store the response, so
+it cannot be recomputed.
+
+### Two different "savings %" with no stated base
+
+**Symptom.** The `rma gain` panel said **7%** and `rma gain --by-agent` said **48%** for the
+same data.
+
+**Cause.** Both numbers were right, but each had a different base that neither one stated.
+The panel divides tokens saved by all tool output (`saved ÷ (received + saved)`). The
+table's `RTK%` divides by only the raw output of the calls RTK filtered and that matched
+RTK's history.
+
+**Fix.** The panel now reads `7% of all tool output`, and the RTK line reads
+`48% of ~56.6k raw in 77 matched calls`. The `--by-agent` footer now explains how `RTK%` is
+calculated.
+
+### `map_tool_and_errors_are_tool_errors` failed on any machine running `rmad`
+
+**Symptom.** `cargo test --workspace` failed in `rma-mcp` on a developer machine with the
+global hook installed: `no daemon: tool error, not a crash`, `left: false, right: true`.
+
+**Cause.** The test expected `rma_board_post` to fail because no daemon was running. But the
+client finds the daemon through the user's real socket (`$XDG_RUNTIME_DIR`), so a live
+`rmad` accepted the post. That made the test fail, and it also wrote a test message to the
+real board.
+
+**Fix.** The test checks the no-daemon path only when no daemon answers, and it never posts
+to a live one.
+
+---
+
+## 0.2.3 — 2026-12-15
+
+No bugs fixed. Feature release: `rma setup`.
+
+---
+
+## 0.2.2 — 2026-12-15
+
+### Messages named the old binary (`5a8a47a`)
+
+**Symptom.** `rma doctor`, `rma sessions` and the race warning in `rma init` told users to
+run `rtk_mult_agent …`, the long binary name that the docs had stopped using. The `init`
+warning did not name a binary at all.
+
+**Fix.** All messages say `rma`, and the race warnings point at `rma init --global`.
+
+---
+
+## 0.2.1 — 2026-12-14
+
+### macOS x86_64 release binary never built
+
+**Symptom.** The v0.2.0 GitHub release had no `x86_64-apple-darwin` archive. Its job stayed
+queued and never started.
+
+**Cause.** The workflow asked for `macos-13` runners, which GitHub has retired.
+
+**Fix.** The target is cross-built on `macos-latest`.
+
+---
+
+## 0.2.0 — 2026-12-14
+
+The first public release. These bugs were found during milestones M5–M8 and the benchmarks,
+before anything was published.
+
+### Long socket paths made every hook fail open without a trace (`4342da6`)
+
+**Symptom.** With a deep `$RMA_HOME` or `$XDG_RUNTIME_DIR`, nothing was cached or recorded.
+No error appeared anywhere.
+
+**Cause.** Unix socket paths are limited by `sun_path`, about 108 bytes. `rmad` failed to
+bind and exited, and the hooks are fail-open by design, so they silently ran without it.
+
+**Fix.** Long paths are mapped to a private short directory, and fatal `rmad` errors are
+written to `rmad.log`.
+
+### Wrapping undecided commands triggered permission prompts or denials (`ed4d0e0`)
+
+**Symptom.** In auto or `dontAsk` mode, commands that would normally have run were denied,
+and in the default mode users got unexpected prompts for `rma exec … -- rtk …`.
+
+**Cause.** Claude Code checks permission rules against the *rewritten* command. Wrapping a
+call that RTK had not already allowed changed what the rules saw.
+
+**Fix.** The hook wraps a call only when RTK allowed it or when permissions are bypassed.
+
+### Stale "unchanged" pointer for the same agent (M6, `0cb800f`)
+
+**Symptom.** An agent could be told "output unchanged since your last run" when the output
+had in fact changed.
+
+**Cause.** An entry could be stored again under the same key with different output, after a
+write that the key cannot see. The pointer only compared keys.
+
+**Fix.** The pointer now compares a hash of the output itself.
+
+### A cache hit from another session named the wrong agent (M7, `7c1aea4`)
+
+**Symptom.** A hit served from a different session said "the main agent's identical run",
+which suggested it came from the current session's main agent.
+
+**Fix.** It now says "another session's identical run".
+
+### A wrapped command chain wiped the repo cache (`8947033`)
+
+**Symptom.** In the benchmark, 0 of 31 chained segments were served from the cache.
+
+**Cause.** After a chain finished (`rma exec … -- a && rma exec … -- b`), its PostToolUse was
+treated as a write. That bumped the repo epoch, which discarded every cached entry.
+
+**Fix.** A finished wrapped chain no longer counts as a write.
+
+### RTK history did not match on macOS (`4fde9ff`)
+
+**Symptom.** On macOS, calls run under `/var/…` (temp dirs, the test suite) were not
+matched to RTK's history, so their RTK savings were not counted.
+
+**Cause.** RTK records `/private/var/…`, the real path behind the `/var` symlink. The two
+strings differ even though they name the same directory.
+
+**Fix.** Paths are compared in canonical form. Socket-only tests are gated to Unix.
+
+### Windows: absolute paths were content-keyed (`2732630`)
+
+**Symptom.** Found by Windows CI: the content-keying logic (hashing the files a command
+reads, to key its cache entry) assumed Unix paths and did not handle Windows absolute paths.
+
+**Fix.** Absolute paths are never content-keyed, and content and dependency keys are
+Unix-only.
+
+### `rma proxy start` reused someone else's proxy (`c538992`)
+
+**Symptom.** After an upgrade, or with two data dirs, `rma proxy start` attached to an old
+`rma-proxy` that was already on the port. That proxy ran an older binary and wrote to a
+different ledger.
+
+**Fix.** The health endpoint carries an instance id, and only the caller's own proxy is
+reused.
+
+---
+
+## Known limitations (not bugs)
+
+- **`sed -n`, `cat` and other raw reads are not filtered.** RTK does not rewrite them, so
+  their output reaches the agent in full. These are the largest unfiltered Bash outputs in
+  real sessions. Better: `rtk read`, or the Read tool with `offset`/`limit`.
+- **Estimates are bytes ÷ 4.** The real API token counts come from `rma gain --usage`, which
+  needs `rma proxy`.
