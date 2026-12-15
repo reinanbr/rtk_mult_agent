@@ -5,6 +5,25 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-15
+
+### Added
+- Colored terminal output: ✓/✗/! marks in `rma doctor`, colored plan lines in
+  `init`/`uninstall`, running/stopped states in `status` and `proxy`, levels in
+  `budget`. Colors only on a terminal; off in pipes and files and with `NO_COLOR`,
+  forced with `CLICOLOR_FORCE=1`.
+- `rma gain` without flags shows a savings panel: tokens saved (RTK filters and the rma
+  cache), the share of what the agents would have read, commands and cache hits.
+  `--by-agent`, `--by-repo` and `--usage` keep their tables, now with readable numbers
+  (`11.9k`, `2.5M`).
+- README: "Get started in 5 minutes", four copy-and-paste steps (install, `rma init
+  --global`, Haiku subagents through the proxy, `rma gain`). The old "Quick start" is
+  now "Command reference".
+
+### Fixed
+- Messages named the old `rtk_mult_agent` binary (`doctor`, `sessions`, the race warning
+  in `init`); they now say `rma`.
+
 ## [0.2.1] - 2026-12-14
 
 ### Added
