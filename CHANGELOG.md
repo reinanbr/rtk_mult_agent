@@ -5,6 +5,8 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-16
+
 ### Changed
 - The command parser reads heredocs (`<<EOF`, `<<-EOF`, `<<'EOF'`) and here-strings
   (`<<<word`) instead of giving up on the whole line, and accepts an assignment before

@@ -6,6 +6,7 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 
 | Version | Date | Bugs fixed | Area |
 |---|---|---|---|
+| [0.2.8](#028--2026-12-16) | 2026-12-16 | 1 | `rma gain` label for `unsupported-syntax` |
 | [0.2.7](#027--2026-12-16) | 2026-12-16 | 2 | cache idle after `--allow-reads`, `rma gain` reasons |
 | [0.2.6](#026--2026-12-16) | 2026-12-16 | 1 | tests that depended on the user's Claude settings |
 | [0.2.5](#025--2026-12-16) | 2026-12-16 | 0 | (feature release: `rma gain` explains an idle cache) |
@@ -16,6 +17,23 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 | [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
 
 ---
+
+## 0.2.8 — 2026-12-16
+
+Mostly a parser change (heredocs, here-strings, assignments before `&&`/`|`; see
+CHANGELOG). One bug fixed:
+
+### `rma gain` blamed pipes and chains for `unsupported-syntax` (`467d460`)
+
+**Symptom.** `rma gain` said 328 calls were uncached because of "pipes/chains it can't
+split safely".
+
+**Cause.** The label predates chain support. Pipes and `&& || ;` have been split and
+wrapped segment by segment since then; in a real ledger, 252 of those calls were
+heredocs, and the rest `$( )`, subshells, `{ }` groups and assignments before `&&`.
+
+**Fix.** The label now reads "$( ), subshells or { } groups it can't check", and heredocs
+and assignments are parsed (`crates/rma-core/src/cmdline.rs`).
 
 ## 0.2.7 — 2026-12-16
 
