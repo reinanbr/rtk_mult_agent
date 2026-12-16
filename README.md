@@ -20,7 +20,7 @@ parallel subagents, or several sessions on the same repo. It sits in front of
 > adds `rtk read --range A,B` and rewrites `sed -n 'A,Bp' file` to it (issue #4111). It is
 > open and in review.
 
-> **Status: v0.2.9 (milestones M0–M8).** Shared command cache (including test runners
+> **Status: v0.2.10 (milestones M0–M8).** Shared command cache (including test runners
 > and linters), per-agent and global budgets, handoff compression, repo map, MCP server,
 > multi-session and cross-repo caching, an optional API proxy with real per-agent usage,
 > and Linux, macOS and Windows builds. Against RTK: with a Sonnet orchestrator and the

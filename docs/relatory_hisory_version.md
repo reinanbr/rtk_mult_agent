@@ -6,6 +6,7 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 
 | Version | Date | Bugs fixed | Area |
 |---|---|---|---|
+| [0.2.10](#0210--2026-12-16) | 2026-12-16 | 2 | Windows permission tests, expanding arguments in own check |
 | [0.2.9](#029--2026-12-16) | 2026-12-16 | 1 | own permission check refused regex arguments |
 | [0.2.8](#028--2026-12-16) | 2026-12-16 | 1 | `rma gain` label for `unsupported-syntax` |
 | [0.2.7](#027--2026-12-16) | 2026-12-16 | 2 | cache idle after `--allow-reads`, `rma gain` reasons |
@@ -18,6 +19,31 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 | [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
 
 ---
+
+## 0.2.10 — 2026-12-16
+
+Also: `allow_sed_print` on by default, read-only `$(…)`, background reads (see CHANGELOG).
+
+### Windows CI failed on the v0.2.9 permission tests (`a717517`)
+
+**Symptom.** `own_allow_is_conservative` and
+`absolute_paths_inside_the_project_and_sed_print` failed on `windows-latest`; v0.2.9
+was released with CI red.
+
+**Cause.** On Windows `/etc/passwd` is not absolute (no drive), so `path_ok` took it for
+a relative path inside the project. The test's own `cd <project>` used a `\\?\C:\…`
+path, whose backslashes the shell parser reads as escapes.
+
+**Fix.** A path with a root or drive prefix that is not absolute (`\x`, `C:x`) counts as
+outside the project; the `cd <project>` assertion runs on Unix only.
+
+### rma's own check allowed expanding arguments (`a717517`)
+
+**Symptom.** `wc -l $HOME/x` passed `own_allow` with a `Bash(wc:*)` rule.
+
+**Cause.** `path_ok` looks at the literal text; `$HOME/x` is neither absolute nor `..`.
+
+**Fix.** Any segment with an expansion (`$VAR`, `$(…)`) is left to Claude Code.
 
 ## 0.2.9 — 2026-12-16
 

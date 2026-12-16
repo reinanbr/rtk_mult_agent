@@ -5,6 +5,8 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.10] - 2026-12-16
+
 ### Changed
 - `cache.allow_sed_print` is now on by default: `rg x && sed -n 1,40p f` chains get
   cached without any setting. Set it to `false` to leave them to Claude Code.
