@@ -717,6 +717,23 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Why Bash calls ran uncached: `(cache_note, count)`, most frequent first. Same
+    /// session/time filter as [`Store::gain`]; calls without a note count as `unknown`.
+    pub fn bypass_reasons(&self, q: &GainQuery) -> Result<Vec<(String, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT COALESCE(cache_note, 'unknown'), COUNT(*)
+             FROM ledger
+             WHERE tool_name = 'Bash' AND cache_status = 'bypass'
+               AND (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR ts_ms >= ?2)
+             GROUP BY 1
+             ORDER BY 2 DESC, 1",
+        )?;
+        let rows = stmt.query_map(params![q.session_id, q.since_ms], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Delete ledger rows older than `days` (0 = keep). Returns rows deleted.
     pub fn prune(&self, days: u64, now_ms: i64) -> Result<usize> {
         if days == 0 {
@@ -853,6 +870,42 @@ mod tests {
         assert_eq!(s1[0].output_bytes, 150);
         assert_eq!(s1[0].read_calls, 0);
         assert_eq!(s1[1].output_bytes, 7);
+    }
+
+    #[test]
+    fn bypass_reasons_count_uncached_bash_calls_by_note() {
+        let s = Store::open_in_memory().unwrap();
+        let with = |id: &str, session: &str, note: Option<&str>, status: &str| LedgerPre {
+            note: note.map(Into::into),
+            cache_status: status.into(),
+            ..pre(session, "main", id, 1)
+        };
+        s.ledger_pre(&with("a", "s1", Some("not-allowed"), "bypass"))
+            .unwrap();
+        s.ledger_pre(&with("b", "s1", Some("not-allowed"), "bypass"))
+            .unwrap();
+        s.ledger_pre(&with("c", "s1", Some("writes"), "bypass"))
+            .unwrap();
+        s.ledger_pre(&with("d", "s1", None, "bypass")).unwrap();
+        s.ledger_pre(&with("e", "s1", None, "hit")).unwrap();
+        s.ledger_pre(&with("f", "s2", Some("writes"), "bypass"))
+            .unwrap();
+        let all = s.bypass_reasons(&GainQuery::default()).unwrap();
+        assert_eq!(
+            all,
+            vec![
+                ("not-allowed".into(), 2),
+                ("writes".into(), 2),
+                ("unknown".into(), 1)
+            ]
+        );
+        let s2 = s
+            .bypass_reasons(&GainQuery {
+                session_id: Some("s2".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(s2, vec![("writes".into(), 1)]);
     }
 
     #[test]

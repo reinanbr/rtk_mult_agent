@@ -5,6 +5,11 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `rma gain`: when the shared cache served nothing, the panel says why. It lists the top
+  reasons Bash calls ran uncached (e.g. `not-allowed`: no allow rule covers them) and,
+  for `not-allowed`, how to fix it. `--format json` adds `uncached_bash_calls`.
+
 ## [0.2.4] - 2026-12-15
 
 ### Fixed

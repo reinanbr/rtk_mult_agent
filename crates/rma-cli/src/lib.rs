@@ -572,7 +572,7 @@ fn per_repo(rows: &[AgentGain]) -> Vec<AgentGain> {
 
 fn gain(session: Option<String>, by_agent: bool, by_repo: bool, format: Format) -> Result<i32> {
     let mut rows = load_gain_q(GainQuery {
-        session_id: session,
+        session_id: session.clone(),
         by_repo,
         ..Default::default()
     })?;
@@ -587,6 +587,10 @@ fn gain(session: Option<String>, by_agent: bool, by_repo: bool, format: Format) 
             "rtk_note": "RTK figures come from RTK's history.db, attributed to an agent only when exactly one call matches (same cwd, time window, command); ambiguous calls are excluded",
             "rma_note": "pointer savings are tokens not re-sent to the same agent; cache hits for other agents save command time, not tokens",
             "total": gain_json(&t),
+            "uncached_bash_calls": load_bypass_reasons(session)
+                .into_iter()
+                .map(|(note, n)| serde_json::json!({ "reason": note, "calls": n }))
+                .collect::<Vec<_>>(),
         });
         if by_agent {
             let key = if by_repo { "rows" } else { "agents" };
@@ -604,7 +608,12 @@ fn gain(session: Option<String>, by_agent: bool, by_repo: bool, format: Format) 
         return Ok(0);
     }
     if !by_agent {
-        gain_panel(&rows, &t);
+        let hint = if t.cache_hits == 0 {
+            cache_idle_hint(&load_bypass_reasons(session), 0)
+        } else {
+            vec![]
+        };
+        gain_panel(&rows, &t, &hint);
         return Ok(0);
     }
     let shown: Vec<&AgentGain> = rows.iter().chain(std::iter::once(&t)).collect();
@@ -684,8 +693,72 @@ fn gain(session: Option<String>, by_agent: bool, by_repo: bool, format: Format) 
     Ok(0)
 }
 
+/// What a ledger `cache_note` means, in a few words.
+fn bypass_reason_text(note: &str) -> &'static str {
+    match note {
+        "not-allowed" => "no allow rule covers them (rma caches only allowed calls)",
+        "unsupported-syntax" => "pipes/chains it can't split safely",
+        "no-rewrite" => "RTK left them unchanged",
+        "writes" => "not read-only",
+        "not-cacheable" => "not on the cache allow list",
+        "not-a-repo" => "outside a git repository",
+        "background" => "run in the background",
+        "cache-off" => "cache disabled ([cache] enabled = false)",
+        "rtk-error" => "`rtk hook` failed (see `rma doctor`)",
+        _ => "no reason recorded",
+    }
+}
+
+/// Lines explaining an idle cache (no hits at all): the top reasons Bash calls ran
+/// uncached and, when the main one has a fix, the fix. Empty when the cache served
+/// anything or there is nothing to explain.
+fn cache_idle_hint(reasons: &[(String, u64)], cache_hits: u64) -> Vec<String> {
+    if cache_hits > 0 || reasons.is_empty() {
+        return vec![];
+    }
+    let mut out: Vec<String> = reasons
+        .iter()
+        .take(3)
+        .enumerate()
+        .map(|(i, (note, n))| {
+            let label = if i == 0 { "Why uncached" } else { "" };
+            format!(
+                "  {:<17}{:>8}   {}",
+                label,
+                ui::human(*n),
+                ui::dim(&format!("{note}: {}", bypass_reason_text(note)))
+            )
+        })
+        .collect();
+    let fix = match reasons[0].0.as_str() {
+        "not-allowed" => Some(
+            "fix: allow read-only commands in Claude Code settings, e.g. \
+             \"Bash(git status *)\", \"Bash(rg *)\"",
+        ),
+        "cache-off" => Some("fix: set [cache] enabled = true in rma's config.toml"),
+        "rtk-error" => Some("fix: run `rma doctor`"),
+        _ => None,
+    };
+    if let Some(f) = fix {
+        out.push(format!("  {}", ui::yellow(f)));
+    }
+    out
+}
+
+fn load_bypass_reasons(session: Option<String>) -> Vec<(String, u64)> {
+    let db = rma_core::paths::db_file();
+    rma_daemon::store::Store::open(&db)
+        .and_then(|s| {
+            s.bypass_reasons(&GainQuery {
+                session_id: session,
+                ..Default::default()
+            })
+        })
+        .unwrap_or_default()
+}
+
 /// The default `rma gain` view: one summary panel instead of a table.
-fn gain_panel(rows: &[AgentGain], t: &AgentGain) {
+fn gain_panel(rows: &[AgentGain], t: &AgentGain, idle_hint: &[String]) {
     let sessions: std::collections::BTreeSet<_> = rows.iter().map(|r| &r.session_id).collect();
     let received = estimate_tokens(t.output_bytes);
     let ptr_saved = estimate_tokens(t.pointer_saved_bytes);
@@ -759,6 +832,9 @@ fn gain_panel(rows: &[AgentGain], t: &AgentGain) {
             t.saved_ms as f64 / 1000.0
         ))
     );
+    for line in idle_hint {
+        println!("{line}");
+    }
     println!("  {}", ui::dim(&"─".repeat(58)));
     println!(
         "  {}",
@@ -1092,4 +1168,42 @@ fn doctor() -> Result<i32> {
         }
     );
     Ok(if problems == 0 { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reasons(v: &[(&str, u64)]) -> Vec<(String, u64)> {
+        v.iter().map(|(n, c)| (n.to_string(), *c)).collect()
+    }
+
+    #[test]
+    fn idle_cache_hint_names_top_reasons_and_the_fix() {
+        let r = reasons(&[
+            ("not-allowed", 334),
+            ("unsupported-syntax", 219),
+            ("no-rewrite", 77),
+            ("writes", 53),
+        ]);
+        let lines = cache_idle_hint(&r, 0);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[0].contains("Why uncached") && lines[0].contains("334"));
+        assert!(lines[0].contains("not-allowed: no allow rule covers them"));
+        assert!(lines[2].contains("no-rewrite"));
+        assert!(
+            !lines.iter().any(|l| l.contains("writes")),
+            "only the top 3"
+        );
+        assert!(lines[3].contains("\"Bash(git status *)\""));
+    }
+
+    #[test]
+    fn idle_cache_hint_is_silent_with_hits_or_no_data() {
+        assert!(cache_idle_hint(&reasons(&[("not-allowed", 5)]), 1).is_empty());
+        assert!(cache_idle_hint(&[], 0).is_empty());
+        // Nothing to fix when the calls simply write.
+        let lines = cache_idle_hint(&reasons(&[("writes", 5)]), 0);
+        assert_eq!(lines.len(), 1);
+    }
 }

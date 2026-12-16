@@ -317,7 +317,7 @@ The daemon starts on demand and exits after 30 idle minutes. See
 - **Caching needs permission to run the command.** rma wraps calls RTK allowed, or
   read-only commands your own allow rules already cover (managed, user, project and
   local settings; deny/ask win; paths outside the project never). Everything else runs
-  uncached; the ledger says why (`no-rewrite`, `not-allowed`, …).
+  uncached; `rma gain` shows why (`no-rewrite`, `not-allowed`, …).
 - **Several terminals share one daemon**, but each needs the hook: install per project, or
   `rma init --global` (opt-in, see Install).
 - **Handoff compression does not apply to independent sessions**: they don't report to a
