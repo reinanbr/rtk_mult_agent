@@ -52,7 +52,18 @@ fn cfg_with(binary: String) -> Config {
     c
 }
 
+/// Keep the user's own Claude settings out of the tests: `own_wrap` reads allow rules
+/// from `CLAUDE_CONFIG_DIR` (or `~/.claude`), which would make results machine-dependent.
+fn hermetic() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let dir: &'static tempfile::TempDir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        std::env::set_var("CLAUDE_CONFIG_DIR", dir.path());
+    });
+}
+
 fn run(stdin: &str, cfg: &Config, rec: &Recorder) -> HookOutput {
+    hermetic();
     handle(
         stdin.as_bytes(),
         &Ctx {

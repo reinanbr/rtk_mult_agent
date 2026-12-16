@@ -29,6 +29,9 @@ struct InstallState {
     /// Exactly what we last wrote.
     written: String,
     narrowed: Vec<Narrowing>,
+    /// `permissions.allow` rules we added (`rma setup --allow-reads`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    allowed: Vec<String>,
 }
 
 pub fn claude_config_dir() -> PathBuf {
@@ -163,27 +166,71 @@ pub fn init(scope: Scope, project: &Path, our_cmd: &str, dry_run: bool) -> Resul
     }
     let new_content = render(&value)?;
     if !dry_run {
-        let sp = state_path(&path);
-        let prev: Option<InstallState> = read_opt(&sp)?.and_then(|t| serde_json::from_str(&t).ok());
-        let (original, mut narrowed) = match prev {
-            Some(p) => (p.original, p.narrowed),
-            None => (current.clone(), vec![]),
-        };
-        narrowed.extend(report.narrowed);
-        write_atomic(&path, &new_content)?;
-        let state = InstallState {
-            settings_path: path.clone(),
-            original,
-            written: new_content.clone(),
-            narrowed,
-        };
-        std::fs::create_dir_all(rma_core::paths::backups_dir())?;
-        std::fs::write(&sp, serde_json::to_string_pretty(&state)?)?;
+        commit(&path, current, &new_content, report.narrowed, vec![])?;
     }
     Ok(Plan {
         path,
         changes: report.changes,
         warnings,
+        new_content: Some(new_content),
+    })
+}
+
+/// Write `new_content` and record it in the install state, keeping the first original
+/// bytes and adding to what we changed, so uninstall can undo all of it.
+fn commit(
+    path: &Path,
+    current: Option<String>,
+    new_content: &str,
+    narrowed: Vec<Narrowing>,
+    allowed: Vec<String>,
+) -> Result<()> {
+    let sp = state_path(path);
+    let prev: Option<InstallState> = read_opt(&sp)?.and_then(|t| serde_json::from_str(&t).ok());
+    let mut state = match prev {
+        Some(p) => InstallState {
+            written: new_content.to_string(),
+            ..p
+        },
+        None => InstallState {
+            settings_path: path.to_path_buf(),
+            original: current,
+            written: new_content.to_string(),
+            narrowed: vec![],
+            allowed: vec![],
+        },
+    };
+    state.narrowed.extend(narrowed);
+    state.allowed.extend(allowed);
+    write_atomic(path, new_content)?;
+    std::fs::create_dir_all(rma_core::paths::backups_dir())?;
+    std::fs::write(&sp, serde_json::to_string_pretty(&state)?)?;
+    Ok(())
+}
+
+/// Add [`settings::READ_ONLY_ALLOW`] to the global settings' `permissions.allow`.
+pub fn allow_reads(project: &Path, dry_run: bool) -> Result<Plan> {
+    let path = settings_path(Scope::Global, project);
+    let current = read_opt(&path)?;
+    let mut value = parse_settings(current.as_deref(), &path)?;
+    let added = settings::add_allow(&mut value, settings::READ_ONLY_ALLOW)?;
+    let changes: Vec<String> = added.iter().map(|r| format!("allow {r}")).collect();
+    if added.is_empty() {
+        return Ok(Plan {
+            path,
+            changes,
+            warnings: vec![],
+            new_content: None,
+        });
+    }
+    let new_content = render(&value)?;
+    if !dry_run {
+        commit(&path, current, &new_content, vec![], added)?;
+    }
+    Ok(Plan {
+        path,
+        changes,
+        warnings: vec![],
         new_content: Some(new_content),
     })
 }
@@ -228,7 +275,10 @@ pub fn uninstall(scope: Scope, project: &Path, dry_run: bool) -> Result<Plan> {
             }
             let mut value = parse_settings(Some(cur), &path)?;
             let narrowed = st.as_ref().map(|s| s.narrowed.as_slice()).unwrap_or(&[]);
-            let changes = settings::uninstall(&mut value, narrowed)?;
+            let mut changes = settings::uninstall(&mut value, narrowed)?;
+            if let Some(st) = st {
+                changes.extend(settings::remove_allow(&mut value, &st.allowed));
+            }
             if changes.is_empty() {
                 (vec![], None)
             } else {
@@ -277,6 +327,54 @@ mod tests {
     }
 
     const ORIGINAL: &str = "{\n    \"model\": \"opus\",\n    \"hooks\": {\"PreToolUse\": [{\"matcher\": \"Bash|Read\", \"hooks\": [{\"type\": \"command\", \"command\": \"rtk hook claude\"}]}]}\n}\n";
+
+    #[test]
+    fn allow_reads_round_trip_byte_exact_and_surgical() {
+        let e = env();
+        let global = e.dir.path().join("claude/settings.json");
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        std::fs::write(&global, ORIGINAL).unwrap();
+        init(Scope::Global, e.dir.path(), "/b/rma hook claude", false).unwrap();
+
+        let dry = allow_reads(e.dir.path(), true).unwrap();
+        assert_eq!(dry.changes.len(), settings::READ_ONLY_ALLOW.len());
+        assert!(!std::fs::read_to_string(&global)
+            .unwrap()
+            .contains("Bash(rg *)"));
+
+        allow_reads(e.dir.path(), false).unwrap();
+        assert!(std::fs::read_to_string(&global)
+            .unwrap()
+            .contains("Bash(rg *)"));
+        assert!(allow_reads(e.dir.path(), false).unwrap().changes.is_empty());
+
+        // Untouched since: byte-exact restore.
+        uninstall(Scope::Global, e.dir.path(), false).unwrap();
+        assert_eq!(std::fs::read_to_string(&global).unwrap(), ORIGINAL);
+
+        // Edited since (the user allowed something): only our rules and hook go.
+        init(Scope::Global, e.dir.path(), "/b/rma hook claude", false).unwrap();
+        allow_reads(e.dir.path(), false).unwrap();
+        let mut v: Value =
+            serde_json::from_str(&std::fs::read_to_string(&global).unwrap()).unwrap();
+        v["permissions"]["allow"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("Bash(make *)"));
+        std::fs::write(&global, render(&v).unwrap()).unwrap();
+        let plan = uninstall(Scope::Global, e.dir.path(), false).unwrap();
+        assert!(plan
+            .changes
+            .iter()
+            .any(|c| c == "remove allow rule Bash(rg *)"));
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&global).unwrap()).unwrap();
+        assert_eq!(
+            after["permissions"]["allow"],
+            serde_json::json!(["Bash(make *)"])
+        );
+        assert_eq!(after["model"], "opus");
+    }
 
     #[test]
     fn global_round_trip_is_byte_exact() {

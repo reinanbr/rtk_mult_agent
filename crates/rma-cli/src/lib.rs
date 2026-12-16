@@ -65,6 +65,11 @@ enum Cmd {
         /// Shell to configure (default: from $SHELL).
         #[arg(long, value_enum)]
         shell: Option<setup::Shell>,
+        /// Also allow read-only commands (git status/log/diff/show, ls, cat, head, wc, rg,
+        /// grep, …) in ~/.claude/settings.json, so the shared cache can serve them.
+        /// Claude Code then runs them without asking. `--undo` removes them.
+        #[arg(long)]
+        allow_reads: bool,
     },
     /// Install the hook. Default: this project's .claude/settings.local.json.
     Init {
@@ -199,11 +204,13 @@ fn run(cli: Cli) -> Result<i32> {
             dry_run,
             no_proxy,
             shell,
+            allow_reads,
         } => setup::run(setup::Opts {
             undo,
             dry_run,
             no_proxy,
             shell,
+            allow_reads,
         }),
         Cmd::Init {
             global,
@@ -732,8 +739,7 @@ fn cache_idle_hint(reasons: &[(String, u64)], cache_hits: u64) -> Vec<String> {
         .collect();
     let fix = match reasons[0].0.as_str() {
         "not-allowed" => Some(
-            "fix: allow read-only commands in Claude Code settings, e.g. \
-             \"Bash(git status *)\", \"Bash(rg *)\"",
+            "fix: `rma setup --allow-reads` allows read-only commands (git status, rg, cat, …)",
         ),
         "cache-off" => Some("fix: set [cache] enabled = true in rma's config.toml"),
         "rtk-error" => Some("fix: run `rma doctor`"),
@@ -1195,7 +1201,7 @@ mod tests {
             !lines.iter().any(|l| l.contains("writes")),
             "only the top 3"
         );
-        assert!(lines[3].contains("\"Bash(git status *)\""));
+        assert!(lines[3].contains("rma setup --allow-reads"));
     }
 
     #[test]

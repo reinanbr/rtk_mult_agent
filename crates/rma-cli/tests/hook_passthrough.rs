@@ -237,6 +237,9 @@ fn real_rtk_output_is_forwarded_unchanged() {
     let mut direct = Command::new("rtk")
         .args(["hook", "claude"])
         .env("RTK_DB_PATH", h.dir.path().join("rtk-direct.db"))
+        // Same isolation as `Harness::hook`: the user's allow rules would add a decision.
+        .env("CLAUDE_CONFIG_DIR", h.dir.path().join("claude-config"))
+        .env_remove("CLAUDE_PROJECT_DIR")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

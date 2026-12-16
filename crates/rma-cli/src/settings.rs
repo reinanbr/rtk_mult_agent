@@ -81,6 +81,26 @@ pub fn matcher_hits_bash(m: Option<&str>) -> bool {
     }
 }
 
+/// Read-only commands `rma setup --allow-reads` adds to `permissions.allow`. With them,
+/// RTK returns `allow` for these calls and rma can serve them from the shared cache.
+/// Left out on purpose: `find` (`-delete`, `-exec`), `git branch` (`-D`), `tail` (`-f`),
+/// `sed` (`-i`), and anything that writes.
+pub const READ_ONLY_ALLOW: &[&str] = &[
+    "Bash(git status *)",
+    "Bash(git log *)",
+    "Bash(git diff *)",
+    "Bash(git show *)",
+    "Bash(git ls-files *)",
+    "Bash(git blame *)",
+    "Bash(ls *)",
+    "Bash(tree *)",
+    "Bash(cat *)",
+    "Bash(head *)",
+    "Bash(wc *)",
+    "Bash(rg *)",
+    "Bash(grep *)",
+];
+
 /// One change made to an RTK entry, recorded so uninstall can undo it surgically.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Narrowing {
@@ -298,6 +318,65 @@ pub fn uninstall(settings: &mut Value, narrowed: &[Narrowing]) -> Result<Vec<Str
     Ok(changes)
 }
 
+/// Append the `rules` missing from `permissions.allow` (existing order kept, no
+/// duplicates). Returns the rules added.
+pub fn add_allow(settings: &mut Value, rules: &[&str]) -> Result<Vec<String>> {
+    let Some(root) = settings.as_object_mut() else {
+        bail!("settings file is not a JSON object");
+    };
+    let Some(perms) = root
+        .entry("permissions")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+    else {
+        bail!("`permissions` is not a JSON object");
+    };
+    let Some(allow) = perms
+        .entry("allow")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+    else {
+        bail!("`permissions.allow` is not an array");
+    };
+    let mut added = Vec::new();
+    for r in rules {
+        if !allow.iter().any(|v| v.as_str() == Some(r)) {
+            allow.push(json!(r));
+            added.push(r.to_string());
+        }
+    }
+    Ok(added)
+}
+
+/// Remove `rules` from `permissions.allow`; drop `allow` / `permissions` if that leaves
+/// them empty. Returns one change line per rule removed.
+pub fn remove_allow(settings: &mut Value, rules: &[String]) -> Vec<String> {
+    let Some(perms) = settings
+        .get_mut("permissions")
+        .and_then(Value::as_object_mut)
+    else {
+        return vec![];
+    };
+    let Some(allow) = perms.get_mut("allow").and_then(Value::as_array_mut) else {
+        return vec![];
+    };
+    let mut changes = Vec::new();
+    allow.retain(|v| match v.as_str() {
+        Some(r) if rules.iter().any(|x| x == r) => {
+            changes.push(format!("remove allow rule {r}"));
+            false
+        }
+        _ => true,
+    });
+    if allow.is_empty() && !changes.is_empty() {
+        perms.remove("allow");
+        if perms.is_empty() {
+            settings.as_object_mut().map(|o| o.remove("permissions"));
+        }
+    }
+    changes
+}
+
 fn prune_empty(hooks: &mut Map<String, Value>) {
     hooks.retain(|_, v| !v.as_array().is_some_and(Vec::is_empty));
 }
@@ -319,6 +398,54 @@ mod tests {
     use super::*;
 
     const RMA: &str = "/opt/bin/rma hook claude";
+
+    #[test]
+    fn add_allow_appends_missing_rules_in_order() {
+        let mut v = json!({"permissions": {"allow": ["Bash(git add *)", "Bash(rg *)"], "deny": ["Bash(rm *)"]}});
+        let added = add_allow(&mut v, &["Bash(ls *)", "Bash(rg *)", "Bash(cat *)"]).unwrap();
+        assert_eq!(added, ["Bash(ls *)", "Bash(cat *)"]);
+        assert_eq!(
+            v["permissions"]["allow"],
+            json!(["Bash(git add *)", "Bash(rg *)", "Bash(ls *)", "Bash(cat *)"])
+        );
+        assert_eq!(v["permissions"]["deny"], json!(["Bash(rm *)"]));
+        assert!(
+            add_allow(&mut v, &["Bash(ls *)"]).unwrap().is_empty(),
+            "idempotent"
+        );
+    }
+
+    #[test]
+    fn remove_allow_takes_out_only_ours_and_prunes_empties() {
+        let mut v = json!({"model": "opus"});
+        let added = add_allow(&mut v, READ_ONLY_ALLOW).unwrap();
+        assert_eq!(added.len(), READ_ONLY_ALLOW.len());
+        assert_eq!(remove_allow(&mut v, &added).len(), added.len());
+        assert_eq!(v, json!({"model": "opus"}));
+
+        let mut v = json!({"permissions": {"allow": ["Bash(git add *)"]}});
+        let added = add_allow(&mut v, &["Bash(ls *)"]).unwrap();
+        remove_allow(&mut v, &added);
+        assert_eq!(v, json!({"permissions": {"allow": ["Bash(git add *)"]}}));
+    }
+
+    #[test]
+    fn add_allow_rejects_a_malformed_permissions_value() {
+        let mut v = json!({"permissions": {"allow": "Bash(ls *)"}});
+        assert!(add_allow(&mut v, &["Bash(ls *)"]).is_err());
+    }
+
+    #[test]
+    fn read_only_allow_list_has_no_writers() {
+        for bad in ["find", "git branch", "tail", "sed", "rm", "git checkout"] {
+            assert!(
+                !READ_ONLY_ALLOW
+                    .iter()
+                    .any(|r| r.starts_with(&format!("Bash({bad} "))),
+                "{bad}"
+            );
+        }
+    }
 
     fn user_settings() -> Value {
         // Shape of the author's real global settings (other keys must survive untouched).

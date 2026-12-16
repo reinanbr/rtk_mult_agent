@@ -2,7 +2,9 @@
 //!
 //! 1. the global Claude Code hook (`init --global`);
 //! 2. `[proxy] subagent_model` / `subagent_effort` in the rma config (subagents on Haiku);
-//! 3. a `claude` shell function that starts the proxy and sends Claude Code through it.
+//! 3. a `claude` shell function that starts the proxy and sends Claude Code through it;
+//! 4. opt-in (`--allow-reads`): allow rules for read-only commands, so their calls can be
+//!    served from the shared cache (see [`crate::settings::READ_ONLY_ALLOW`]).
 //!
 //! Every line it adds is marked, so `rma setup --undo` removes exactly what it added.
 
@@ -34,6 +36,7 @@ pub struct Opts {
     pub dry_run: bool,
     pub no_proxy: bool,
     pub shell: Option<Shell>,
+    pub allow_reads: bool,
 }
 
 // ---------------------------------------------------------------- config text
@@ -302,6 +305,7 @@ fn setup(o: &Opts, shell: Shell) -> Result<i32> {
         o.dry_run,
     )?;
     crate::print_plan("1. hook", &plan, o.dry_run);
+    allow_reads_step(o, &project)?;
 
     if o.no_proxy {
         println!(
@@ -379,6 +383,29 @@ fn setup(o: &Opts, shell: Shell) -> Result<i32> {
         shell,
         config_changed && proxy_cmd::health(&cfg.proxy.listen).is_some(),
     )
+}
+
+/// Step 1b: read-only allow rules (opt-in), or a hint that they exist.
+fn allow_reads_step(o: &Opts, project: &Path) -> Result<()> {
+    println!();
+    if !o.allow_reads {
+        println!(
+            "{} {}",
+            ui::dim("1b. read-only rules"),
+            ui::dim("skipped (--allow-reads lets the cache serve git status, rg, cat, …)")
+        );
+        return Ok(());
+    }
+    let plan = install::allow_reads(project, o.dry_run)?;
+    crate::print_plan("1b. read-only rules", &plan, o.dry_run);
+    if !plan.changes.is_empty() {
+        println!(
+            "  {} {}",
+            ui::warn_mark(),
+            ui::yellow("Claude Code runs these without asking, also on files outside the project")
+        );
+    }
+    Ok(())
 }
 
 fn finish(o: &Opts, shell: Shell, restart_proxy: bool) -> Result<i32> {

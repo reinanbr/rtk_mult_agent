@@ -56,10 +56,19 @@ shows what you saved. `rma setup` does three things, all global, nothing per rep
    `~/.zshrc` or fish's `conf.d`. It starts the proxy when needed and runs Claude Code
    through it.
 
+Optional, with `--allow-reads`: allow rules for read-only commands (`git status`, `git
+log`, `git diff`, `git show`, `git ls-files`, `git blame`, `ls`, `tree`, `cat`, `head`,
+`wc`, `rg`, `grep`) in `~/.claude/settings.json`. rma only caches calls you allowed (see
+Limitations), so without allow rules, for example in auto mode, the cache stays idle and
+`rma gain` says so. Trade-off: Claude Code then runs these commands without asking, also
+on files outside the project. `find`, `git branch`, `tail` and `sed` are left out because
+they have writing or blocking forms.
+
 ```bash
+rma setup --allow-reads # also allow read-only commands, so the cache can serve them
 rma setup --dry-run     # show every change, write nothing
 rma setup --no-proxy    # only the hook (e.g. if your main agent already runs on Haiku)
-rma setup --undo        # remove exactly what setup added (hook restored byte for byte)
+rma setup --undo        # remove exactly what setup added (hook and rules restored byte for byte)
 rma doctor              # every line should be a green ✓
 ```
 
@@ -318,6 +327,7 @@ The daemon starts on demand and exits after 30 idle minutes. See
   read-only commands your own allow rules already cover (managed, user, project and
   local settings; deny/ask win; paths outside the project never). Everything else runs
   uncached; `rma gain` shows why (`no-rewrite`, `not-allowed`, …).
+  `rma setup --allow-reads` adds allow rules for common read-only commands.
 - **Several terminals share one daemon**, but each needs the hook: install per project, or
   `rma init --global` (opt-in, see Install).
 - **Handoff compression does not apply to independent sessions**: they don't report to a
