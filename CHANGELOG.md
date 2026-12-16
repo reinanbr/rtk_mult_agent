@@ -5,6 +5,8 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-16
+
 ### Added
 - `rma setup --allow-reads` (opt-in): adds allow rules for read-only commands (`git
   status/log/diff/show/ls-files/blame`, `ls`, `tree`, `cat`, `head`, `wc`, `rg`, `grep`) to
@@ -12,6 +14,10 @@ Versions follow [SemVer](https://semver.org/).
   Without allow rules, for example in auto mode, the cache never runs. Rules already present
   are not duplicated; `rma setup --undo` removes only the ones it added (byte-exact restore
   when the file is unchanged). The `rma gain` hint for `not-allowed` now points to it.
+
+### Fixed
+- Tests: the real-rtk passthrough test and the `rma-hook` tests read the user's own Claude
+  settings, so allow rules on the machine running them made them fail.
 
 ## [0.2.5] - 2026-12-16
 

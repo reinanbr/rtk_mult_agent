@@ -6,6 +6,7 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 
 | Version | Date | Bugs fixed | Area |
 |---|---|---|---|
+| [0.2.6](#026--2026-12-16) | 2026-12-16 | 1 | tests that depended on the user's Claude settings |
 | [0.2.5](#025--2026-12-16) | 2026-12-16 | 0 | (feature release: `rma gain` explains an idle cache) |
 | [0.2.4](#024--2026-12-15) | 2026-12-15 | 3 | `rma gain` accounting and labels, a test that depended on the machine |
 | [0.2.3](#023--2026-12-15) | 2026-12-15 | 0 | (feature release: `rma setup`) |
@@ -14,6 +15,25 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 | [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
 
 ---
+
+## 0.2.6 — 2026-12-16
+
+### Tests read the user's own Claude settings (`c40830f`)
+
+**Symptom.** After adding `Bash(git status *)` and other read-only rules to
+`~/.claude/settings.json`, three tests failed on that machine:
+`real_rtk_output_is_forwarded_unchanged` (`crates/rma-cli/tests/hook_passthrough.rs`) and,
+in `crates/rma-hook/src/tests.rs`, `not_wrapped_when_rtk_did_not_rewrite_or_asked_or_not_cacheable`
+and `missing_rtk_fails_open_with_no_output`. CI passed, because it has no user rules.
+
+**Cause.** `permissions::Rules::load` reads the user's allow rules from `CLAUDE_CONFIG_DIR`
+or `~/.claude`, and so does RTK. The `rma-hook` tests did not set `CLAUDE_CONFIG_DIR`, so
+`own_wrap` allowed and wrapped `git status`. In the passthrough test, the harness isolated
+`rma hook` but the direct `rtk hook claude` call it compares against did not, so RTK added
+`"permissionDecision": "allow"` on one side only.
+
+**Fix.** The `rma-hook` test helper points `CLAUDE_CONFIG_DIR` at an empty directory once
+per process, and the direct RTK call gets the same `CLAUDE_CONFIG_DIR` as the harness.
 
 ## 0.2.5 — 2026-12-16
 
