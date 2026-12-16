@@ -5,6 +5,17 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- The command parser reads heredocs (`<<EOF`, `<<-EOF`, `<<'EOF'`) and here-strings
+  (`<<<word`) instead of giving up on the whole line, and accepts an assignment before
+  `&&`/`||`/`|` (`S=/x && rg …`). A heredoc body that would run a command (`$(…)` or a
+  backquote, unquoted delimiter) is still refused. A segment fed by a heredoc is never
+  cached (its stdin is not in the key), but the rest of the line can be. In a real ledger,
+  255 of 348 `unsupported-syntax` calls (`python3 - <<EOF`, `cat > file <<EOF`) are now
+  correctly reported as `writes`.
+- `rma gain`: `unsupported-syntax` now reads "$( ), subshells or { } groups it can't
+  check"; pipes and chains have been supported for a while.
+
 ## [0.2.7] - 2026-12-16
 
 ### Fixed

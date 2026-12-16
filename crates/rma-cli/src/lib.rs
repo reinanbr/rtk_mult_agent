@@ -704,7 +704,7 @@ fn gain(session: Option<String>, by_agent: bool, by_repo: bool, format: Format) 
 fn bypass_reason_text(note: &str) -> &'static str {
     match note {
         "not-allowed" => "no allow rule covers them (rma caches only allowed calls)",
-        "unsupported-syntax" => "pipes/chains it can't split safely",
+        "unsupported-syntax" => "$( ), subshells or { } groups it can't check",
         "no-rewrite" => "RTK left them unchanged",
         "writes" => "not read-only",
         "not-cacheable" => "not on the cache allow list",

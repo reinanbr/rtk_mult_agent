@@ -1,8 +1,9 @@
 //! Conservative reading of a shell command line.
 //!
 //! This is not a shell parser. It recognizes a small, safe subset: words with quotes,
-//! the separators `| || && ;`, and redirections. Anything else (command substitution,
-//! subshells, groups, background `&`, heredocs, unbalanced quotes) makes the line
+//! the separators `| || && ;`, redirections, heredocs (`<<EOF`, `<<-EOF`) and here-strings
+//! (`<<<word`). Anything else (command substitution, also inside an unquoted heredoc body,
+//! subshells, groups, background `&`, unbalanced quotes) makes the line
 //! [`Parsed::unsupported`], and callers treat that as "may write, don't cache".
 
 /// A redirection such as `2>/dev/null` or `2>&1`.
@@ -73,6 +74,8 @@ pub fn parse(line: &str) -> Parsed {
     let push_seg = |p: &mut Parsed, seg: &mut Segment| {
         p.segments.push(std::mem::take(seg));
     };
+    // Heredocs opened on the current line; their bodies start after its newline.
+    let mut pending: Vec<Heredoc> = Vec::new();
 
     while i < n {
         let c = chars[i];
@@ -81,13 +84,17 @@ pub fn parse(line: &str) -> Parsed {
                 i += 1;
             }
             '\n' | ';' => {
-                if seg.words.is_empty() && seg.env.is_empty() {
-                    i += 1;
-                    continue;
+                if !(seg.words.is_empty() && seg.env.is_empty()) {
+                    push_seg(&mut p, &mut seg);
+                    p.separators.push(";".into());
                 }
-                push_seg(&mut p, &mut seg);
-                p.separators.push(";".into());
                 i += 1;
+                if c == '\n' && !pending.is_empty() {
+                    match skip_heredoc_bodies(&chars, i, pending.drain(..)) {
+                        Ok(next) => i = next,
+                        Err(why) => bail!(why),
+                    }
+                }
             }
             '|' | '&' => {
                 let two = i + 1 < n && chars[i + 1] == c;
@@ -113,7 +120,8 @@ pub fn parse(line: &str) -> Parsed {
                 if c == '|' && i + 1 < n && chars[i + 1] == '&' {
                     bail!("|& pipe");
                 }
-                if seg.words.is_empty() {
+                // `S=/x && cmd` is fine (it sets a shell variable); `&& cmd` is not.
+                if seg.words.is_empty() && seg.env.is_empty() {
                     bail!("empty command before separator");
                 }
                 push_seg(&mut p, &mut seg);
@@ -123,7 +131,37 @@ pub fn parse(line: &str) -> Parsed {
             }
             '>' | '<' => {
                 if c == '<' && i + 1 < n && chars[i + 1] == '<' {
-                    bail!("heredoc");
+                    // `<<EOF`, `<<-EOF` (strips leading tabs) or the here-string `<<<word`.
+                    mark(&mut seg, i);
+                    let op = match chars.get(i + 2) {
+                        Some('<') => "<<<",
+                        Some('-') => "<<-",
+                        _ => "<<",
+                    };
+                    let mut j = i + op.len();
+                    while j < n && matches!(chars[j], ' ' | '\t') {
+                        j += 1;
+                    }
+                    let ((word, expansion, quoted), next) = match read_word(&chars, j) {
+                        Ok(Some(w)) => w,
+                        Ok(None) => bail!("redirect without target"),
+                        Err(why) => bail!(why),
+                    };
+                    i = next;
+                    if op == "<<<" {
+                        seg.has_expansion |= expansion;
+                    } else {
+                        pending.push(Heredoc {
+                            delimiter: word.clone(),
+                            strip_tabs: op == "<<-",
+                            literal: quoted,
+                        });
+                    }
+                    seg.redirects.push(Redirect {
+                        op: op.into(),
+                        target: word,
+                    });
+                    continue;
                 }
                 if c == '<' && i + 1 < n && chars[i + 1] == '(' {
                     bail!("process substitution");
@@ -162,6 +200,9 @@ pub fn parse(line: &str) -> Parsed {
                     if j < n && (chars[j] == '>' || chars[j] == '<') {
                         let fd: String = chars[i..j].iter().collect();
                         let (op, next) = read_redirect_op(&chars, j);
+                        if op.starts_with("<<") {
+                            bail!("heredoc on a file descriptor");
+                        }
                         let (target, next) = match read_word(&chars, next) {
                             Ok(Some(w)) => w,
                             _ => bail!("redirect without target"),
@@ -197,6 +238,9 @@ pub fn parse(line: &str) -> Parsed {
             }
         }
     }
+    if !pending.is_empty() {
+        bail!("unterminated heredoc");
+    }
     if !seg.words.is_empty() || !seg.env.is_empty() || !seg.redirects.is_empty() {
         p.segments.push(seg);
     } else if !p.separators.is_empty() && p.separators.last().map(String::as_str) != Some(";") {
@@ -210,6 +254,50 @@ pub fn parse(line: &str) -> Parsed {
         p.unsupported = Some("empty command");
     }
     p
+}
+
+struct Heredoc {
+    delimiter: String,
+    strip_tabs: bool,
+    /// The delimiter was quoted: the body is taken as is, with no expansion.
+    literal: bool,
+}
+
+/// Skip the bodies of the heredocs opened on the line that ended just before `i`, in
+/// order. Returns where the next line starts. A body that would run a command
+/// (`$(…)` or a backquote, unless the delimiter was quoted) is refused, and so is a
+/// missing delimiter line.
+fn skip_heredoc_bodies(
+    chars: &[char],
+    mut i: usize,
+    docs: impl Iterator<Item = Heredoc>,
+) -> Result<usize, &'static str> {
+    let n = chars.len();
+    for doc in docs {
+        loop {
+            if i >= n {
+                return Err("unterminated heredoc");
+            }
+            let end = chars[i..]
+                .iter()
+                .position(|&c| c == '\n')
+                .map_or(n, |k| i + k);
+            let line: String = chars[i..end].iter().collect();
+            i = (end + 1).min(n);
+            let cmp = if doc.strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line.as_str()
+            };
+            if cmp == doc.delimiter {
+                break;
+            }
+            if !doc.literal && (line.contains("$(") || line.contains('`')) {
+                return Err("command substitution");
+            }
+        }
+    }
+    Ok(i)
 }
 
 fn is_name(s: &str) -> bool {
@@ -332,7 +420,17 @@ fn harmless_redirect(r: &Redirect) -> bool {
     let to_null = r.target == "/dev/null";
     let dup = r.op.ends_with(">&") && r.target.chars().all(|c| c.is_ascii_digit());
     let stdin_from_null = r.op.ends_with('<') && r.target == "/dev/null";
-    to_null || dup || stdin_from_null
+    to_null || dup || stdin_from_null || inline_stdin(r)
+}
+
+/// A heredoc or here-string: stdin comes from the command line itself.
+fn inline_stdin(r: &Redirect) -> bool {
+    matches!(r.op.as_str(), "<<" | "<<-" | "<<<")
+}
+
+/// `NAME=value` alone: sets a shell variable and runs nothing.
+fn assignment_only(seg: &Segment) -> bool {
+    seg.words.is_empty() && seg.redirects.is_empty()
 }
 
 /// True when every part of the line is known not to modify files. Anything we can't
@@ -341,9 +439,10 @@ pub fn is_read_only(p: &Parsed) -> bool {
     if p.unsupported.is_some() {
         return false;
     }
-    p.segments
-        .iter()
-        .all(|seg| seg.redirects.iter().all(harmless_redirect) && read_only_argv(logical_argv(seg)))
+    p.segments.iter().all(|seg| {
+        assignment_only(seg)
+            || seg.redirects.iter().all(harmless_redirect) && read_only_argv(logical_argv(seg))
+    })
 }
 
 /// Like [`is_read_only`], for a line the hook produced: a segment
@@ -356,8 +455,9 @@ pub fn is_read_only_unwrapped(p: &Parsed) -> bool {
     }
     p.segments.iter().all(|seg| {
         let argv = logical_argv(seg);
-        seg.redirects.iter().all(harmless_redirect)
-            && read_only_argv(exec_inner(argv).unwrap_or(argv))
+        assignment_only(seg)
+            || seg.redirects.iter().all(harmless_redirect)
+                && read_only_argv(exec_inner(argv).unwrap_or(argv))
     })
 }
 
@@ -682,7 +782,8 @@ pub fn wrap_points(
         let piped = p.separators.get(i).is_some_and(|s| s == "|");
         let redirects_ok = seg.redirects.iter().all(|r| {
             let dup = r.op.ends_with(">&");
-            harmless_redirect(r) && !(piped && dup)
+            // Stdin from a heredoc is not in the cache key, like a pipe's input.
+            harmless_redirect(r) && !(piped && dup) && !inline_stdin(r)
         });
         if !fed
             && seg.env.is_empty()
@@ -838,7 +939,12 @@ mod tests {
             "(cd x && ls)",
             "{ ls; }",
             "sleep 1 &",
-            "cat <<EOF\nx\nEOF",
+            "cat <<EOF\n$(rm -rf x)\nEOF",
+            "cat <<EOF\n`id`\nEOF",
+            "cat <<EOF\nno end",
+            "cat <<EOF",
+            "cat 0<<EOF\nx\nEOF",
+            "&& ls",
             "diff <(ls a) <(ls b)",
             "ls |& cat",
             "ls |",
@@ -846,6 +952,52 @@ mod tests {
         ] {
             assert!(parse(line).unsupported.is_some(), "{line}");
         }
+    }
+
+    #[test]
+    fn heredocs_and_here_strings() {
+        let cache = crate::config::CacheConfig::default();
+        // The body is skipped; what follows it is parsed as usual.
+        let p = parse("python3 - <<'EOF'\nopen('x','w').write('$(rm)')\nEOF\ngit status");
+        assert!(p.unsupported.is_none(), "{:?}", p.unsupported);
+        assert_eq!(p.segments.len(), 2);
+        assert_eq!(p.segments[0].redirects[0].op, "<<");
+        assert_eq!(p.segments[1].words, ["git", "status"]);
+        assert_eq!(wrap_points(&p, &cache), Err("writes"), "python3 may write");
+
+        assert_eq!(
+            wrap_points(&parse("cat > f.go <<EOF\npackage x\nEOF"), &cache),
+            Err("writes")
+        );
+        // Bodies start after the line's newline, in order; `<<-` strips leading tabs.
+        let p = parse("cat <<A && cat <<-B\na\nA\n\tb\n\tB\nls");
+        assert!(p.unsupported.is_none(), "{:?}", p.unsupported);
+        assert_eq!(p.separators, ["&&", ";"]);
+        assert_eq!(p.segments[2].words, ["ls"]);
+        // Read-only, but stdin from the line is not in the cache key: only `ls` is wrapped.
+        let points = wrap_points(&p, &cache).unwrap();
+        assert_eq!(points.iter().map(|w| w.segment).collect::<Vec<_>>(), [2]);
+        assert!(is_read_only(&parse("grep -c x <<< \"a x\"")));
+        assert_eq!(
+            wrap_points(&parse("grep -c x <<< abc"), &cache),
+            Err("not-cacheable")
+        );
+    }
+
+    #[test]
+    fn assignment_before_and_or_pipe() {
+        let cache = crate::config::CacheConfig::default();
+        let p = parse("S=/tmp/x && git status");
+        assert!(p.unsupported.is_none());
+        assert_eq!(p.segments[0].env, ["S=/tmp/x"]);
+        assert!(is_read_only(&p));
+        let points = wrap_points(&p, &cache).unwrap();
+        assert_eq!(points.iter().map(|w| w.segment).collect::<Vec<_>>(), [1]);
+        assert!(!is_read_only(&parse("S=/tmp/x && rm -rf $S")));
+        assert!(
+            !is_read_only(&parse("S=x > out && ls")),
+            "redirect truncates out"
+        );
     }
 
     #[test]
