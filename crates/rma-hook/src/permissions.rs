@@ -11,9 +11,13 @@
 //! - no `deny` or `ask` Bash rule names the same program as any segment, and no bare
 //!   `Bash` deny/ask rule exists (we don't try to evaluate those patterns: any doubt and
 //!   the call is left to Claude Code);
-//! - the cwd is inside the project, and no argument is an absolute path, starts with `~`
-//!   or climbs out with `..` (Claude Code may prompt for paths outside the project even
-//!   with an allow rule).
+//! - the cwd is inside the project, and no argument is an absolute path outside it,
+//!   starts with `~` or climbs out with `..` (Claude Code may prompt for paths outside
+//!   the project even with an allow rule).
+//!
+//! With `cache.allow_sed_print`, a segment that is exactly `sed -n 'N[,M]p' files` needs
+//! no allow rule (no rule can say that: `Bash(sed -n *)` also matches `sed -n -i`). The
+//! other conditions still apply to it, deny/ask rules on `sed` included.
 //!
 //! Rules given only on the command line (`--allowedTools`) are invisible to hooks; such
 //! calls simply aren't wrapped.
@@ -130,17 +134,30 @@ fn rule_program(content: &str) -> &str {
     cmdline::basename(w)
 }
 
-fn path_ok(arg: &str) -> bool {
-    !(arg.starts_with('/')
-        || arg.starts_with('~')
-        || arg.contains('\\')
-        || Path::new(arg)
+/// `project` is canonical. An absolute path counts only when it is inside it.
+fn path_ok(arg: &str, project: &Path) -> bool {
+    let path = Path::new(arg);
+    // A backslash is a path separator only on Windows; elsewhere it is part of a name or
+    // a regex (`rg "a\.b"`) and can't climb out of the project.
+    if arg.starts_with('~')
+        || (cfg!(windows) && arg.contains('\\'))
+        || path
             .components()
-            .any(|c| c == std::path::Component::ParentDir))
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return false;
+    }
+    !path.is_absolute() || path.starts_with(project)
 }
 
 /// May rma itself allow (and wrap) this read-only line? `cwd` must be inside `project`.
-pub fn own_allow(parsed: &Parsed, cwd: &Path, project: &Path, rules: &Rules) -> bool {
+pub fn own_allow(
+    parsed: &Parsed,
+    cwd: &Path,
+    project: &Path,
+    rules: &Rules,
+    sed_print: bool,
+) -> bool {
     if parsed.unsupported.is_some() || parsed.segments.is_empty() {
         return false;
     }
@@ -170,12 +187,15 @@ pub fn own_allow(parsed: &Parsed, cwd: &Path, project: &Path, rules: &Rules) -> 
         if words
             .iter()
             .skip(1)
-            .any(|a| !a.starts_with('-') && !path_ok(a))
+            .any(|a| !a.starts_with('-') && !path_ok(a, &project))
         {
             return false;
         }
         if blocking.iter().any(|c| rule_program(c) == prog) {
             return false;
+        }
+        if sed_print && prog == "sed" && cmdline::sed_print_only(&words[1..]) {
+            continue;
         }
         let text = words.join(" ");
         let allowed = rules
@@ -225,7 +245,7 @@ mod tests {
             &["Bash(sed:*)", "Bash(wc:*)", "Bash(git:*)"],
             &["Bash(rm:*)"],
         );
-        let ok = |line: &str, r: &Rules| own_allow(&cmdline::parse(line), p, p, r);
+        let ok = |line: &str, r: &Rules| own_allow(&cmdline::parse(line), p, p, r, false);
         assert!(ok("sed -n 1,20p src/lib.rs", &r));
         assert!(ok("wc -l a b && git status", &r));
         assert!(!ok("head -5 a", &r), "no allow rule for head");
@@ -239,7 +259,49 @@ mod tests {
         assert!(!ok("sed -n 1,2p a", &bare));
         // cwd outside the project
         let other = tempfile::tempdir().unwrap();
-        assert!(!own_allow(&cmdline::parse("wc -l a"), other.path(), p, &r));
+        assert!(!own_allow(
+            &cmdline::parse("wc -l a"),
+            other.path(),
+            p,
+            &r,
+            false
+        ));
+    }
+
+    #[test]
+    fn absolute_paths_inside_the_project_and_sed_print() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().canonicalize().unwrap();
+        let r = rules(&["Bash(cd *)", "Bash(rg *)"], &[]);
+        let ok = |line: &str, sed: bool| own_allow(&cmdline::parse(line), &p, &p, &r, sed);
+        let inside = format!("cd {} && rg -n x src", p.display());
+        assert!(ok(&inside, false));
+        assert!(!ok("cd /etc && rg -n x", false), "outside the project");
+        let sed = "rg -n x src && sed -n 10,40p src/a.rs";
+        assert!(!ok(sed, false), "no rule for sed");
+        assert!(ok(sed, true));
+        assert!(ok("sed -n '$p' a", true));
+        #[cfg(unix)]
+        assert!(ok(r#"rg -n "fn \w+\(" src"#, false), "regex, not a path");
+        for bad in [
+            "sed -n -i 1p a",
+            "sed -i -n 1p a",
+            "sed -n 'w out' a",
+            "sed -n 1p /etc/passwd",
+            "sed -n 1p ../x",
+            "sed -n 's/a/b/p' a",
+        ] {
+            assert!(!ok(bad, true), "{bad}");
+        }
+        let ask = rules(&["Bash(rg *)"], &[]);
+        let ask = Rules {
+            ask: vec!["Bash(sed:*)".into()],
+            ..ask
+        };
+        assert!(
+            !own_allow(&cmdline::parse(sed), &p, &p, &ask, true),
+            "ask rule on sed"
+        );
     }
 
     #[test]

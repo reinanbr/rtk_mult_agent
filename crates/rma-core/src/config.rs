@@ -374,6 +374,11 @@ pub struct CacheConfig {
     /// F1b: a same agent re-reading an unchanged file range gets a short notice instead
     /// (once). Off by default until the benchmark shows Edit keeps working.
     pub read_dedup: bool,
+    /// Opt-in: rma itself allows a read-only line whose segments are each covered by the
+    /// user's allow rules or are exactly `sed -n 'N[,M]p' files` (no allow rule can say
+    /// that: `Bash(sed -n *)` also matches `sed -n -i …`). Lets the cache serve the
+    /// `sed -n` reads agents chain with `rg`, `grep`, `cat`.
+    pub allow_sed_print: bool,
 }
 
 impl Default for CacheConfig {
@@ -452,6 +457,7 @@ impl Default for CacheConfig {
             .map(String::from)
             .to_vec(),
             read_dedup: false,
+            allow_sed_print: false,
         }
     }
 }

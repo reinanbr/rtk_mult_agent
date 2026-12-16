@@ -5,6 +5,20 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `[cache] allow_sed_print` (opt-in, off by default): rma allows a read-only line itself
+  when RTK left the decision open and each part is either covered by your allow rules or
+  is exactly `sed -n 'N[,M]p' files`, with every path inside the project. No allow rule
+  can express that (`Bash(sed -n *)` also matches `sed -n -i …`), and `sed -n` blocked
+  125 of the cacheable `not-allowed` chains in a real ledger (`rg x && sed -n 1,40p f`).
+- `rma setup --allow-reads` also adds `echo`, `tail`, `cut`, `tr`, `which`, `du`. Run it
+  again to get them.
+
+### Fixed
+- rma's own permission check refused any argument with a backslash, so every regex
+  (`rg "fn \w+\("`) kept a line from being allowed. A backslash is now refused only on
+  Windows, where it separates paths. Absolute paths inside the project are accepted.
+
 ## [0.2.8] - 2026-12-16
 
 ### Changed

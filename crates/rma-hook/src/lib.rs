@@ -24,7 +24,7 @@ pub mod rtk;
 
 use rma_core::budget::Level;
 use rma_core::cmdline;
-use rma_core::config::{HardAction, MapInject};
+use rma_core::config::{CacheConfig, HardAction, MapInject};
 use rma_core::protocol::{
     now_ms, BudgetQuery, BudgetStatus, LedgerPost, LedgerPre, Op, ReadEvent, ReadReply, Response,
     WriterEvent,
@@ -413,14 +413,47 @@ fn try_wrap(p: &HookPayload, rtk_out: &HookOutput, ctx: &Ctx) -> Result<Vec<u8>,
     // call whose decision is left to the host would make the user approve
     // `rma exec … -- rtk …` (or get it denied in auto/dontAsk mode). So wrap only when RTK
     // allowed it (the user's allow rules cover the original command), or when permissions
-    // are bypassed anyway. We never emit `allow` ourselves.
+    // are bypassed anyway. The one exception is opt-in (`cache.allow_sed_print`): RTK
+    // left the decision open and our own check passes, the same one `own_wrap` uses.
     match hso.get("permissionDecision").and_then(Value::as_str) {
         Some("allow") => {}
         None if p.permission_mode.as_deref() == Some("bypassPermissions") => {}
+        None if cache.allow_sed_print
+            && p.command()
+                .is_some_and(|c| self_allowed(p, &cmdline::parse(c), cache)) =>
+        {
+            hso["permissionDecision"] = Value::String("allow".into());
+            hso["permissionDecisionReason"] = Value::String(SELF_ALLOWED.into());
+        }
         _ => return Err("not-allowed"),
     }
     hso["updatedInput"]["command"] = Value::String(wrap_line(&ctx.rma_bin, p, &final_cmd, &points));
     serde_json::to_vec(&v).map_err(|_| "no-rewrite")
+}
+
+const SELF_ALLOWED: &str =
+    "rma: read-only command allowed by your settings, served through the shared cache";
+
+/// Our own permission check (see [`permissions`]) for a read-only line.
+fn self_allowed(p: &HookPayload, parsed: &cmdline::Parsed, cache: &CacheConfig) -> bool {
+    let Some(cwd) = p.cwd.as_deref().map(Path::new) else {
+        return false;
+    };
+    let Some(repo) = repo_of(cwd) else {
+        return false;
+    };
+    let project = std::env::var_os("CLAUDE_PROJECT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&repo));
+    cmdline::is_read_only(parsed)
+        && permissions::own_allow(
+            parsed,
+            cwd,
+            &project,
+            &permissions::Rules::load(&project),
+            cache.allow_sed_print,
+        )
 }
 
 /// A read-only command RTK didn't rewrite: wrap it (and allow it) only when the user's
@@ -437,22 +470,16 @@ fn own_wrap(p: &HookPayload, ctx: &Ctx) -> Result<Vec<u8>, &'static str> {
     let parsed = cmdline::parse(cmd);
     let points = cmdline::wrap_points(&parsed, cache)?;
     let cwd = Path::new(p.cwd.as_deref().ok_or("not-a-repo")?);
-    let repo = repo_of(cwd).ok_or("not-a-repo")?;
-    let project = std::env::var_os("CLAUDE_PROJECT_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(&repo));
+    repo_of(cwd).ok_or("not-a-repo")?;
     let bypass = p.permission_mode.as_deref() == Some("bypassPermissions");
-    if !bypass
-        && !permissions::own_allow(&parsed, cwd, &project, &permissions::Rules::load(&project))
-    {
+    if !bypass && !self_allowed(p, &parsed, cache) {
         return Err("no-rewrite");
     }
     let mut input = p.tool_input.clone();
     input["command"] = Value::String(wrap_line(&ctx.rma_bin, p, cmd, &points));
     let mut hso = serde_json::json!({
         "hookEventName": "PreToolUse",
-        "permissionDecisionReason": "rma: read-only command allowed by your settings, served through the shared cache",
+        "permissionDecisionReason": SELF_ALLOWED,
         "updatedInput": input,
     });
     if !bypass {

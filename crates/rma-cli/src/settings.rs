@@ -83,8 +83,9 @@ pub fn matcher_hits_bash(m: Option<&str>) -> bool {
 
 /// Read-only commands `rma setup --allow-reads` adds to `permissions.allow`. With them,
 /// RTK returns `allow` for these calls and rma can serve them from the shared cache.
-/// Left out on purpose: `find` (`-delete`, `-exec`), `git branch` (`-D`), `tail` (`-f`),
-/// `sed` (`-i`), and anything that writes.
+/// Left out on purpose: `find` (`-delete`, `-exec`), `git branch` (`-D`), `sed` (`-i`;
+/// see `cache.allow_sed_print` for `sed -n`), `sort` (`-o`), `uniq` (output file), and
+/// anything that writes. `tail -f` never ends but writes nothing.
 pub const READ_ONLY_ALLOW: &[&str] = &[
     "Bash(git status *)",
     "Bash(git log *)",
@@ -103,6 +104,12 @@ pub const READ_ONLY_ALLOW: &[&str] = &[
     // chain only when every part has a rule, so without them the chain is never cached.
     "Bash(cd *)",
     "Bash(jq *)",
+    "Bash(echo *)",
+    "Bash(tail *)",
+    "Bash(cut *)",
+    "Bash(tr *)",
+    "Bash(which *)",
+    "Bash(du *)",
 ];
 
 /// One change made to an RTK entry, recorded so uninstall can undo it surgically.
@@ -441,7 +448,15 @@ mod tests {
 
     #[test]
     fn read_only_allow_list_has_no_writers() {
-        for bad in ["find", "git branch", "tail", "sed", "rm", "git checkout"] {
+        for bad in [
+            "find",
+            "git branch",
+            "sed",
+            "sort",
+            "uniq",
+            "rm",
+            "git checkout",
+        ] {
             assert!(
                 !READ_ONLY_ALLOW
                     .iter()

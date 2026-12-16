@@ -491,7 +491,7 @@ fn positional(args: &[String]) -> Vec<&String> {
 
 /// `sed -n '<line>p'` / `sed -n '<from>,<to>p' [files]`: the one sed form agents use to
 /// read line ranges. Any other script could write (`w`, `e`, `-i`), so it is refused.
-fn sed_print_only(args: &[String]) -> bool {
+pub fn sed_print_only(args: &[String]) -> bool {
     let [n, script, files @ ..] = args else {
         return false;
     };

@@ -59,6 +59,8 @@ fn hermetic() {
     ONCE.call_once(|| {
         let dir: &'static tempfile::TempDir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
         std::env::set_var("CLAUDE_CONFIG_DIR", dir.path());
+        // Inside a Claude Code shell this names the real project; the payload's repo is it.
+        std::env::remove_var("CLAUDE_PROJECT_DIR");
     });
 }
 
@@ -201,6 +203,75 @@ fn read_only_chains_wrap_each_cacheable_segment() {
     );
     let ops = rec.ops.borrow();
     assert!(!ops.iter().any(|o| matches!(o, Op::WriterBegin(_))));
+}
+
+#[test]
+fn allow_sed_print_lets_rma_allow_a_chain_rtk_left_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo();
+    std::fs::create_dir(r.path().join(".claude")).unwrap();
+    std::fs::write(
+        r.path().join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash(rg *)"]}}"#,
+    )
+    .unwrap();
+    let line = "rg -n x src && sed -n 1,5p a.rs";
+    let rtk = |rewrite: &str| fake_rtk(dir.path(), &rtk_rewrite(rewrite, None), 0);
+    let note = |cfg: &Config, cmd: &str| {
+        let rec = Recorder::default();
+        let out = run(&pre(r.path(), cmd), cfg, &rec);
+        let ops = rec.ops.borrow();
+        let Some(Op::LedgerPre(e)) = ops.last() else {
+            panic!("{ops:?}")
+        };
+        (out, e.cache_status.clone(), e.note.clone())
+    };
+
+    let mut cfg = cfg_with(rtk("rtk rg -n x src && sed -n 1,5p a.rs"));
+    let (out, status, why) = note(&cfg, line);
+    assert_eq!(
+        (status.as_str(), why.as_deref()),
+        ("bypass", Some("not-allowed"))
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("\"allow\""));
+
+    cfg.cache.allow_sed_print = true;
+    let (out, status, _) = note(&cfg, line);
+    assert_eq!(status, "wrapped");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow");
+    assert!(
+        updated_command(&out).contains("exec"),
+        "{}",
+        updated_command(&out)
+    );
+
+    // Anything but the strict print form, or a part with no rule, stays with Claude Code.
+    for (rewrite, original) in [
+        (
+            "rtk rg -n x src && sed -n 1,5p /etc/passwd",
+            "rg -n x src && sed -n 1,5p /etc/passwd",
+        ),
+        ("rtk rg -n x src && rtk wc -l a", "rg -n x src && wc -l a"),
+    ] {
+        let cfg = Config {
+            cache: rma_core::config::CacheConfig {
+                allow_sed_print: true,
+                ..Default::default()
+            },
+            ..cfg_with(rtk(rewrite))
+        };
+        let (_, status, why) = note(&cfg, original);
+        assert_eq!(
+            (status.as_str(), why.as_deref()),
+            ("bypass", Some("not-allowed")),
+            "{original}"
+        );
+    }
+    let mut cfg = cfg_with(rtk("rtk rg -n x src && sed -n -i 1p a.rs"));
+    cfg.cache.allow_sed_print = true;
+    let (_, _, why) = note(&cfg, "rg -n x src && sed -n -i 1p a.rs");
+    assert_eq!(why.as_deref(), Some("writes"));
 }
 
 #[test]
