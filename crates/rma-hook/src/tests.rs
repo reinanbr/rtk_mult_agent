@@ -209,6 +209,8 @@ fn ledger_records_why_a_call_was_not_wrapped() {
     let r = repo();
     for (rewrite, decision, why) in [
         ("rtk git status && touch x", Some("allow"), "writes"),
+        // A write is a write even without an allow rule: `--allow-reads` wouldn't help it.
+        ("rtk git status && touch x", None, "writes"),
         ("rtk git status && echo hi", None, "not-allowed"),
         ("echo hi && pwd", Some("allow"), "not-cacheable"),
         ("rtk git status", None, "not-allowed"),

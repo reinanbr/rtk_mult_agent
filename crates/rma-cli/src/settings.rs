@@ -99,6 +99,10 @@ pub const READ_ONLY_ALLOW: &[&str] = &[
     "Bash(wc *)",
     "Bash(rg *)",
     "Bash(grep *)",
+    // Agents chain these with the reads above (`cd dir && rg …`, `… | jq`); RTK allows a
+    // chain only when every part has a rule, so without them the chain is never cached.
+    "Bash(cd *)",
+    "Bash(jq *)",
 ];
 
 /// One change made to an RTK entry, recorded so uninstall can undo it surgically.

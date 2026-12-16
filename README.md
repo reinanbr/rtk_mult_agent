@@ -58,7 +58,8 @@ shows what you saved. `rma setup` does three things, all global, nothing per rep
 
 Optional, with `--allow-reads`: allow rules for read-only commands (`git status`, `git
 log`, `git diff`, `git show`, `git ls-files`, `git blame`, `ls`, `tree`, `cat`, `head`,
-`wc`, `rg`, `grep`) in `~/.claude/settings.json`. rma only caches calls you allowed (see
+`wc`, `rg`, `grep`, plus `cd` and `jq`, which agents chain with them) in
+`~/.claude/settings.json`. rma only caches calls you allowed (see
 Limitations), so without allow rules, for example in auto mode, the cache stays idle and
 `rma gain` says so. Trade-off: Claude Code then runs these commands without asking, also
 on files outside the project. `find`, `git branch`, `tail` and `sed` are left out because

@@ -393,6 +393,22 @@ fn try_wrap(p: &HookPayload, rtk_out: &HookOutput, ctx: &Ctx) -> Result<Vec<u8>,
     }
     let mut v: Value = serde_json::from_slice(&rtk_out.stdout).map_err(|_| "no-rewrite")?;
     let hso = v.get_mut("hookSpecificOutput").ok_or("no-rewrite")?;
+    let final_cmd = hso
+        .get("updatedInput")
+        .and_then(|u| u.get("command"))
+        .and_then(Value::as_str)
+        .ok_or("no-rewrite")?
+        .to_string();
+    let parsed = cmdline::parse(&final_cmd);
+    // Single commands and read-only chains alike: each cacheable segment gets its own
+    // `rma exec`, so `&& || ; |` keep their meaning. Classified before the permission
+    // check, so `not-allowed` only counts calls an allow rule would actually let the cache
+    // serve (a write is `writes`, whatever the rules say).
+    let points = cmdline::wrap_points(&parsed, cache)?;
+    p.cwd
+        .as_deref()
+        .and_then(|c| repo_of(Path::new(c)))
+        .ok_or("not-a-repo")?;
     // Claude Code evaluates permission rules against the *rewritten* command. Wrapping a
     // call whose decision is left to the host would make the user approve
     // `rma exec … -- rtk …` (or get it denied in auto/dontAsk mode). So wrap only when RTK
@@ -403,20 +419,6 @@ fn try_wrap(p: &HookPayload, rtk_out: &HookOutput, ctx: &Ctx) -> Result<Vec<u8>,
         None if p.permission_mode.as_deref() == Some("bypassPermissions") => {}
         _ => return Err("not-allowed"),
     }
-    let final_cmd = hso
-        .get("updatedInput")
-        .and_then(|u| u.get("command"))
-        .and_then(Value::as_str)
-        .ok_or("no-rewrite")?
-        .to_string();
-    let parsed = cmdline::parse(&final_cmd);
-    // Single commands and read-only chains alike: each cacheable segment gets its own
-    // `rma exec`, so `&& || ; |` keep their meaning.
-    let points = cmdline::wrap_points(&parsed, cache)?;
-    p.cwd
-        .as_deref()
-        .and_then(|c| repo_of(Path::new(c)))
-        .ok_or("not-a-repo")?;
     hso["updatedInput"]["command"] = Value::String(wrap_line(&ctx.rma_bin, p, &final_cmd, &points));
     serde_json::to_vec(&v).map_err(|_| "no-rewrite")
 }

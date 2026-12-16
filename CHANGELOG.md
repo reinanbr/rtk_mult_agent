@@ -5,6 +5,15 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- Chains like `cd dir && rg …` or `git diff | jq …` were never cached even after
+  `rma setup --allow-reads`: RTK allows a chain only when every part has a rule, and `cd`
+  and `jq` had none. `--allow-reads` now adds `Bash(cd *)` and `Bash(jq *)`; run it again
+  to get them.
+- `rma gain` counted writes (`sed -i … && git commit`, `ssh …`) as `not-allowed` when no
+  rule covered them, and so pointed to `--allow-reads`, which can't help them. The hook now
+  classifies a call before checking its permission, so they show as `writes`.
+
 ## [0.2.6] - 2026-12-16
 
 ### Added
