@@ -6,6 +6,7 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 
 | Version | Date | Bugs fixed | Area |
 |---|---|---|---|
+| [0.2.5](#025--2026-12-16) | 2026-12-16 | 0 | (feature release: `rma gain` explains an idle cache) |
 | [0.2.4](#024--2026-12-15) | 2026-12-15 | 3 | `rma gain` accounting and labels, a test that depended on the machine |
 | [0.2.3](#023--2026-12-15) | 2026-12-15 | 0 | (feature release: `rma setup`) |
 | [0.2.2](#022--2026-12-15) | 2026-12-15 | 1 | CLI messages |
@@ -13,6 +14,10 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 | [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
 
 ---
+
+## 0.2.5 — 2026-12-16
+
+No bugs fixed. `rma gain` now says why the shared cache served nothing (see CHANGELOG).
 
 ## 0.2.4 — 2026-12-15
 
