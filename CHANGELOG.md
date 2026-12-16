@@ -5,6 +5,8 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-16
+
 ### Fixed
 - Chains like `cd dir && rg …` or `git diff | jq …` were never cached even after
   `rma setup --allow-reads`: RTK allows a chain only when every part has a rule, and `cd`

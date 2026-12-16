@@ -996,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "rtk-mult-agent"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "rtk-mult-agent-core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "rtk-mult-agent-daemon"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1044,7 +1044,7 @@ dependencies = [
 
 [[package]]
 name = "rtk-mult-agent-handoff"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "rtk-mult-agent-core",
  "serde",
@@ -1052,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "rtk-mult-agent-hook"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "rtk-mult-agent-core",
@@ -1066,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "rtk-mult-agent-map"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1078,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "rtk-mult-agent-mcp"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "rtk-mult-agent-proxy"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "blake3",

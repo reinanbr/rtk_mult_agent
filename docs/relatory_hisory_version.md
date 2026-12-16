@@ -6,6 +6,7 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 
 | Version | Date | Bugs fixed | Area |
 |---|---|---|---|
+| [0.2.7](#027--2026-12-16) | 2026-12-16 | 2 | cache idle after `--allow-reads`, `rma gain` reasons |
 | [0.2.6](#026--2026-12-16) | 2026-12-16 | 1 | tests that depended on the user's Claude settings |
 | [0.2.5](#025--2026-12-16) | 2026-12-16 | 0 | (feature release: `rma gain` explains an idle cache) |
 | [0.2.4](#024--2026-12-15) | 2026-12-15 | 3 | `rma gain` accounting and labels, a test that depended on the machine |
@@ -15,6 +16,33 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 | [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
 
 ---
+
+## 0.2.7 — 2026-12-16
+
+### Chains of reads were never cached after `--allow-reads` (`38295e0`)
+
+**Symptom.** After `rma setup --allow-reads`, `rma gain` still showed 0 calls served from
+the cache. Since the rules were added, 107 calls were recorded as `not-allowed`, all of
+them chains (`cd dir && rg …`, `sed -n … ; grep …`, `… | jq`).
+
+**Cause.** RTK returns `"permissionDecision": "allow"` for a chain only when every part has
+an allow rule. `cd` and `jq` had none, so `cd /tmp && ls` got no decision even with
+`Bash(ls *)`, and rma, which wraps only calls RTK allowed, left it alone.
+
+**Fix.** `READ_ONLY_ALLOW` (`crates/rma-cli/src/settings.rs`) also has `Bash(cd *)` and
+`Bash(jq *)`. Running `rma setup --allow-reads` again adds them.
+
+### Writes were reported as `not-allowed` (`38295e0`)
+
+**Symptom.** `rma gain` listed `sed -i … && git commit` and `ssh …` under `not-allowed`
+and suggested `--allow-reads`, which would not have made them cacheable.
+
+**Cause.** `try_wrap` (`crates/rma-hook/src/lib.rs`) returned `not-allowed` before
+classifying the command, so any call without a rule got that reason.
+
+**Fix.** The command is classified (`wrap_points`, repo check) first and the permission is
+checked last, so a write is recorded as `writes` whatever the rules say. Test:
+`ledger_records_why_a_call_was_not_wrapped`.
 
 ## 0.2.6 — 2026-12-16
 
