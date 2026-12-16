@@ -5,6 +5,22 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- `cache.allow_sed_print` is now on by default: `rg x && sed -n 1,40p f` chains get
+  cached without any setting. Set it to `false` to leave them to Claude Code.
+- `$(…)` is accepted when its inner line is read-only (`grep x $(git ls-files)`); other
+  substitutions stay unsupported.
+- `sleep`, `gh run watch` and `curl` without a file-output option count as read-only
+  (never cached). Run in the background, they no longer make the repo uncacheable for
+  `background_volatile_secs`.
+
+### Fixed
+- Windows: two permission tests failed on CI. `/etc/passwd` is not absolute there (no
+  drive), so rooted-but-not-absolute paths (`\x`, `C:x`) now count as outside the
+  project.
+- rma's own permission check accepted `$VAR` and `$(…)` arguments, which can expand to a
+  path outside the project. It now leaves any expanding argument to Claude Code.
+
 ## [0.2.9] - 2026-12-16
 
 ### Added

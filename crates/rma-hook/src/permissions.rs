@@ -11,7 +11,8 @@
 //! - no `deny` or `ask` Bash rule names the same program as any segment, and no bare
 //!   `Bash` deny/ask rule exists (we don't try to evaluate those patterns: any doubt and
 //!   the call is left to Claude Code);
-//! - the cwd is inside the project, and no argument is an absolute path outside it,
+//! - no argument expands (`$VAR`, `$(…)`), the cwd is inside the project, and no
+//!   argument is an absolute path outside it,
 //!   starts with `~` or climbs out with `..` (Claude Code may prompt for paths outside
 //!   the project even with an allow rule).
 //!
@@ -136,18 +137,22 @@ fn rule_program(content: &str) -> &str {
 
 /// `project` is canonical. An absolute path counts only when it is inside it.
 fn path_ok(arg: &str, project: &Path) -> bool {
+    use std::path::Component::{ParentDir, Prefix, RootDir};
     let path = Path::new(arg);
     // A backslash is a path separator only on Windows; elsewhere it is part of a name or
     // a regex (`rg "a\.b"`) and can't climb out of the project.
     if arg.starts_with('~')
         || (cfg!(windows) && arg.contains('\\'))
-        || path
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
+        || path.components().any(|c| c == ParentDir)
     {
         return false;
     }
-    !path.is_absolute() || path.starts_with(project)
+    if path.is_absolute() {
+        return path.starts_with(project);
+    }
+    // Rooted but not absolute: `/etc/passwd` or `C:x` on Windows (current drive's root, or
+    // a drive's current directory). Outside the project as far as we can tell.
+    !path.components().any(|c| matches!(c, Prefix(_) | RootDir))
 }
 
 /// May rma itself allow (and wrap) this read-only line? `cwd` must be inside `project`.
@@ -177,7 +182,9 @@ pub fn own_allow(
         return false;
     }
     for seg in &parsed.segments {
-        if !seg.env.is_empty() {
+        // `$VAR` or `$(…)` can expand to a path outside the project, which `path_ok` can't
+        // see in the literal text.
+        if !seg.env.is_empty() || seg.has_expansion {
             return false;
         }
         let words = &seg.words;
@@ -253,6 +260,8 @@ mod tests {
         assert!(!ok("wc -l ../other/x", &r), "outside the project");
         assert!(!ok("wc -l ~/x", &r));
         assert!(!ok("FOO=1 wc -l a", &r), "env prefix");
+        assert!(!ok("wc -l $HOME/x", &r), "variable");
+        assert!(!ok("wc -l $(git ls-files)", &r), "substitution");
         let denied = rules(&["Bash(sed:*)"], &["Bash(sed -n 1p secret)"]);
         assert!(!ok("sed -n 1,2p a", &denied), "any deny on the program");
         let bare = rules(&["Bash(sed:*)"], &["Bash"]);
@@ -274,8 +283,12 @@ mod tests {
         let p = d.path().canonicalize().unwrap();
         let r = rules(&["Bash(cd *)", "Bash(rg *)"], &[]);
         let ok = |line: &str, sed: bool| own_allow(&cmdline::parse(line), &p, &p, &r, sed);
-        let inside = format!("cd {} && rg -n x src", p.display());
-        assert!(ok(&inside, false));
+        // Windows paths have backslashes, which the shell parser reads as escapes.
+        #[cfg(unix)]
+        {
+            let inside = format!("cd {} && rg -n x src", p.display());
+            assert!(ok(&inside, false));
+        }
         assert!(!ok("cd /etc && rg -n x", false), "outside the project");
         let sed = "rg -n x src && sed -n 10,40p src/a.rs";
         assert!(!ok(sed, false), "no rule for sed");

@@ -228,6 +228,7 @@ fn allow_sed_print_lets_rma_allow_a_chain_rtk_left_open() {
     };
 
     let mut cfg = cfg_with(rtk("rtk rg -n x src && sed -n 1,5p a.rs"));
+    cfg.cache.allow_sed_print = false;
     let (out, status, why) = note(&cfg, line);
     assert_eq!(
         (status.as_str(), why.as_deref()),

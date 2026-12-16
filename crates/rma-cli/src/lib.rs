@@ -739,8 +739,8 @@ fn cache_idle_hint(reasons: &[(String, u64)], cache_hits: u64) -> Vec<String> {
         .collect();
     let fix = match reasons[0].0.as_str() {
         "not-allowed" => Some(
-            "fix: `rma setup --allow-reads` (again after an update) allows read-only commands; \
-             for `sed -n` reads, set [cache] allow_sed_print = true",
+            "fix: `rma setup --allow-reads` (again after an update) allows read-only commands \
+             (git status, rg, cat, …)",
         ),
         "cache-off" => Some("fix: set [cache] enabled = true in rma's config.toml"),
         "rtk-error" => Some("fix: run `rma doctor`"),
@@ -1203,7 +1203,6 @@ mod tests {
             "only the top 3"
         );
         assert!(lines[3].contains("rma setup --allow-reads"));
-        assert!(lines[3].contains("allow_sed_print"));
     }
 
     #[test]

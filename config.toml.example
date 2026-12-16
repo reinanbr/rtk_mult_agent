@@ -63,11 +63,11 @@ background_volatile_secs = 600
 allow = ["git status", "git log", "git diff", "git show", "git ls-files", "git grep",
          "git blame", "git branch", "ls", "tree", "read", "cat", "head", "tail", "wc",
          "grep", "rg", "find", "sed -n"]
-# Opt-in: rma itself allows a read-only line when each part is covered by your allow rules
+# On by default: rma itself allows a read-only line when each part is covered by your allow rules
 # or is exactly `sed -n 'N,Mp' files`. No allow rule can express that (`Bash(sed -n *)`
 # also matches `sed -n -i`), so without this, chains like `rg x && sed -n 1,40p f` are
-# never cached. Paths must stay inside the project.
-allow_sed_print = false
+# never cached. Paths must stay inside the project. Set to false to leave those to Claude Code.
+allow_sed_print = true
 # F1b: same agent re-reading an unchanged file range gets a short notice (once). Off by default.
 read_dedup = false
 

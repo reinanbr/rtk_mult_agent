@@ -2,9 +2,10 @@
 //!
 //! This is not a shell parser. It recognizes a small, safe subset: words with quotes,
 //! the separators `| || && ;`, redirections, heredocs (`<<EOF`, `<<-EOF`) and here-strings
-//! (`<<<word`). Anything else (command substitution, also inside an unquoted heredoc body,
-//! subshells, groups, background `&`, unbalanced quotes) makes the line
-//! [`Parsed::unsupported`], and callers treat that as "may write, don't cache".
+//! (`<<<word`), and `$(…)` whose inner line is itself read-only. Anything else (other
+//! command substitutions, backquotes, `$(…)` in an unquoted heredoc body, subshells,
+//! groups, background `&`, unbalanced quotes) makes the line [`Parsed::unsupported`], and
+//! callers treat that as "may write, don't cache".
 
 /// A redirection such as `2>/dev/null` or `2>&1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,7 +360,10 @@ fn read_word(chars: &[char], mut i: usize) -> Result<Option<(Word, usize)>, &'st
                     match chars[i] {
                         '`' => return Err("command substitution"),
                         '$' if i + 1 < n && chars[i + 1] == '(' => {
-                            return Err("command substitution")
+                            let next = read_only_substitution(chars, i)?;
+                            w.extend(&chars[i..next]);
+                            expansion = true;
+                            i = next;
                         }
                         '$' => {
                             expansion = true;
@@ -383,7 +387,11 @@ fn read_word(chars: &[char], mut i: usize) -> Result<Option<(Word, usize)>, &'st
             }
             '$' => {
                 if i + 1 < n && chars[i + 1] == '(' {
-                    return Err("command substitution");
+                    let next = read_only_substitution(chars, i)?;
+                    w.extend(&chars[i..next]);
+                    expansion = true;
+                    i = next;
+                    continue;
                 }
                 expansion = true;
                 w.push('$');
@@ -399,6 +407,57 @@ fn read_word(chars: &[char], mut i: usize) -> Result<Option<(Word, usize)>, &'st
         return Ok(None);
     }
     Ok(Some(((w, expansion, quoted), i)))
+}
+
+/// `$(…)` starting at `i` (on the `$`): the index just past its `)`, when the inner line
+/// parses and is read-only. Its output only becomes arguments, so the line around it can
+/// still be judged on its own. `$((…))` (arithmetic) and anything unbalanced are refused.
+fn read_only_substitution(chars: &[char], i: usize) -> Result<usize, &'static str> {
+    const WHY: &str = "command substitution";
+    let n = chars.len();
+    if chars.get(i + 2) == Some(&'(') {
+        return Err(WHY);
+    }
+    let mut j = i + 2;
+    let mut depth = 1;
+    while j < n {
+        match chars[j] {
+            '\\' => j += 1,
+            '\'' => {
+                j += 1;
+                while j < n && chars[j] != '\'' {
+                    j += 1;
+                }
+            }
+            '"' => {
+                j += 1;
+                while j < n && chars[j] != '"' {
+                    if chars[j] == '\\' {
+                        j += 1;
+                    }
+                    j += 1;
+                }
+            }
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    if j >= n {
+        return Err(WHY);
+    }
+    let inner: String = chars[i + 2..j].iter().collect();
+    if is_read_only(&parse(&inner)) {
+        Ok(j + 1)
+    } else {
+        Err(WHY)
+    }
 }
 
 /// The command a segment really runs: env prefix dropped, a leading `rtk` dropped.
@@ -521,6 +580,11 @@ pub fn read_only_argv(argv: &[String]) -> bool {
         | "false" | "which" | "type" | "stat" | "file" | "du" | "diff" | "cmp" | "comm" | "jq"
         | "cd" | "read" | "smart" | "json" | "deps" => true,
         "tail" => !has_flag(args, &["-f", "-F", "--follow", "--retry"]),
+        // Not cacheable, but they leave the repo alone: run in the background, they must not
+        // make it look like something may be writing.
+        "sleep" => true,
+        "gh" => matches!(args, [run, watch, ..] if run == "run" && watch == "watch"),
+        "curl" => curl_no_file_output(args),
         "sed" => sed_print_only(args),
         "tree" => !has_flag(args, &["-o"]),
         "sort" => !has_flag(args, &["-o", "--output"]),
@@ -535,6 +599,40 @@ pub fn read_only_argv(argv: &[String]) -> bool {
         ),
         _ => false,
     }
+}
+
+/// `curl` that writes nothing to disk: no output, header, cookie-jar, trace or config file
+/// option, in long form or inside a short-flag cluster (`-sSLo f`), and no `%output{}`.
+fn curl_no_file_output(args: &[String]) -> bool {
+    const LONG: &[&str] = &[
+        "--output",
+        "--remote-name",
+        "--remote-name-all",
+        "--remote-header-name",
+        "--output-dir",
+        "--create-dirs",
+        "--dump-header",
+        "--cookie-jar",
+        "--trace",
+        "--trace-ascii",
+        "--libcurl",
+        "--etag-save",
+        "--hsts",
+        "--alt-svc",
+        "--config",
+        "--stderr",
+    ];
+    !args.iter().any(|a| {
+        if a.contains("%output{") {
+            return true;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or(long);
+            return LONG.contains(&format!("--{name}").as_str());
+        }
+        a.strip_prefix('-')
+            .is_some_and(|short| short.chars().any(|c| "oODcKJ".contains(c)))
+    })
 }
 
 fn git_read_only(args: &[String]) -> bool {
@@ -982,6 +1080,68 @@ mod tests {
             wrap_points(&parse("grep -c x <<< abc"), &cache),
             Err("not-cacheable")
         );
+    }
+
+    #[test]
+    fn read_only_command_substitution() {
+        let cache = crate::config::CacheConfig::default();
+        for line in [
+            r#"grep -n x $(git ls-files '*.rs')"#,
+            r#"echo "proxy pid=$(pgrep -x rma | head -1)""#,
+            r#"f=$(grep -rl 'type X' src); sed -n 1,5p $f"#,
+            "echo $(echo $(pwd))",
+        ] {
+            let p = parse(line);
+            if line.contains("pgrep") {
+                assert!(
+                    p.unsupported.is_some(),
+                    "pgrep is not known read-only: {line}"
+                );
+                continue;
+            }
+            assert!(p.unsupported.is_none(), "{line}: {:?}", p.unsupported);
+            assert!(is_read_only(&p), "{line}");
+        }
+        let p = parse(r#"grep -n x $(git ls-files '*.rs')"#);
+        assert_eq!(p.segments.len(), 1);
+        assert!(p.segments[0].has_expansion);
+        assert!(wrap_points(&p, &cache).is_ok());
+        for bad in [
+            "echo $(rm -rf x)",
+            r#"echo "$(touch f)""#,
+            "echo $(ls > f)",
+            "echo $((1 + 2))",
+            "echo $(ls",
+            "echo $(cat <<EOF\n$(rm x)\nEOF\n)",
+        ] {
+            assert!(parse(bad).unsupported.is_some(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn background_friendly_reads() {
+        for ok in [
+            "sleep 15",
+            "gh run watch 123 --exit-status",
+            "curl -sS -m 15 -w '%{http_code}' https://x",
+            "curl -H 'A: b' --data @f https://x",
+        ] {
+            assert!(is_read_only(&parse(ok)), "{ok}");
+        }
+        for bad in [
+            "curl -o out https://x",
+            "curl -sSLo out https://x",
+            "curl -O https://x/f",
+            "curl --output=f https://x",
+            "curl -c jar https://x",
+            "curl -K cfg https://x",
+            "curl -w '%output{f}' https://x",
+            "gh run rerun 1",
+        ] {
+            assert!(!is_read_only(&parse(bad)), "{bad}");
+        }
+        let cache = crate::config::CacheConfig::default();
+        assert_eq!(wrap_points(&parse("sleep 1"), &cache), Err("not-cacheable"));
     }
 
     #[test]

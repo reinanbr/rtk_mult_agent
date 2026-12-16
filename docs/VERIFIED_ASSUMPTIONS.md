@@ -129,6 +129,20 @@ must be the **only** `updatedInput` producer for Bash and call RTK itself (§6).
 - Reads `session_id`/`tool_use_id` only for its own decision log. **Never reads `agent_id`/`agent_type`.** No subagent, cross-agent cache or dedup logic exists in `src/` (an engine-side `dedup` strategy is per-output, BUSL, irrelevant to us).
 - Skips commands that already start with `rtk`.
 
+### Permission decisions in practice [PROBE] (rtk 1.3.0, 2026-12-16)
+Probed with `rtk hook claude` against a scratch project's `.claude/settings.json`:
+- RTK checks **every** segment of a chain. `git status; ls` → `allow`; `cd /tmp && ls`
+  with only `Bash(ls *)` → no decision; with `Bash(cd *)` added → `allow`. So agents'
+  `cd dir && …` and `… | jq` chains need `cd`/`jq` rules (`rma setup --allow-reads`).
+- RTK prints **nothing** for a line it doesn't rewrite: `sed -n 1,5p f`, `echo hi`, and any
+  line with a file redirect (`cat a > b`, `rg x > out`, `rg x; echo hi >f`). Those reach
+  rma as `no-rewrite` and go through rma's own check (`permissions::own_allow`).
+- With `Bash(sed -n *)`, `rg x && sed -n -i s/a/b/ f` → **`allow`**. No allow rule can
+  express "sed print only", hence rma's `cache.allow_sed_print` (rma's strict
+  `sed -n 'N[,M]p' files` check instead of a rule).
+- `tail -n 5 f` with `Bash(tail *)` → `allow`, rewritten to `rtk read f --tail-lines 5`:
+  RTK matches rules against the **original** command, not its rewrite.
+
 ### `rtk rewrite <cmd>` — documented, read-only [SRC][BIN]
 Prints the rewrite, exit codes: `0` rewritten + allow rules cover it, `1` no rewrite,
 `2` deny rule matched, `3` rewritten, host decides. Verified: `rtk rewrite "git status"` →

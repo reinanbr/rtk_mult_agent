@@ -60,9 +60,10 @@ Optional, with `--allow-reads`: allow rules for read-only commands (`git status`
 log`, `git diff`, `git show`, `git ls-files`, `git blame`, `ls`, `tree`, `cat`, `head`,
 `wc`, `rg`, `grep`, `tail`, `cut`, `tr`, `echo`, `which`, `du`, plus `cd` and `jq`, which
 agents chain with them) in `~/.claude/settings.json`. No rule can allow `sed -n 'N,Mp'`
-reads without also allowing `sed -n -i`, so for those set `[cache] allow_sed_print = true`:
-rma then allows a read-only line itself when each part is covered by your rules or is
-exactly that `sed` form, with every path inside the project. rma only caches calls you allowed (see
+reads without also allowing `sed -n -i`, so rma allows a read-only line itself when each
+part is covered by your rules or is exactly that `sed` form, with every path inside the
+project and nothing that expands (`$VAR`, `$(…)`). Turn that off with
+`[cache] allow_sed_print = false`. rma only caches calls you allowed (see
 Limitations), so without allow rules, for example in auto mode, the cache stays idle and
 `rma gain` says so. Trade-off: Claude Code then runs these commands without asking, also
 on files outside the project. `find`, `git branch`, `tail` and `sed` are left out because
