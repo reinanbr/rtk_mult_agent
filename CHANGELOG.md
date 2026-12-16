@@ -5,6 +5,8 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.9] - 2026-12-16
+
 ### Added
 - `[cache] allow_sed_print` (opt-in, off by default): rma allows a read-only line itself
   when RTK left the decision open and each part is either covered by your allow rules or

@@ -6,6 +6,7 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 
 | Version | Date | Bugs fixed | Area |
 |---|---|---|---|
+| [0.2.9](#029--2026-12-16) | 2026-12-16 | 1 | own permission check refused regex arguments |
 | [0.2.8](#028--2026-12-16) | 2026-12-16 | 1 | `rma gain` label for `unsupported-syntax` |
 | [0.2.7](#027--2026-12-16) | 2026-12-16 | 2 | cache idle after `--allow-reads`, `rma gain` reasons |
 | [0.2.6](#026--2026-12-16) | 2026-12-16 | 1 | tests that depended on the user's Claude settings |
@@ -17,6 +18,22 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 | [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
 
 ---
+
+## 0.2.9 — 2026-12-16
+
+Also adds `[cache] allow_sed_print` and more `--allow-reads` rules (see CHANGELOG).
+
+### rma's own permission check refused every regex (`c0471e7`)
+
+**Symptom.** Measuring which `not-allowed` reads rma could allow itself, 111 lines
+failed the check with no rule missing, for example `rg -n "a\.b" src`.
+
+**Cause.** `path_ok` (`crates/rma-hook/src/permissions.rs`) refused any argument
+containing a backslash, to stop Windows paths like `..\..\x`. On Unix a backslash is
+part of a name or a regex and can't climb out of the project.
+
+**Fix.** A backslash is refused only on Windows. Absolute paths are accepted when they
+are inside the project. Test: `absolute_paths_inside_the_project_and_sed_print`.
 
 ## 0.2.8 — 2026-12-16
 
