@@ -6,6 +6,7 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 
 | Version | Date | Bugs fixed | Area |
 |---|---|---|---|
+| [0.2.12](#0212--2026-12-17) | 2026-12-17 | 2 | rules on rewritten commands; RTK hook forms from upstream PRs |
 | [0.2.11](#0211--2026-12-17) | 2026-12-17 | 0 | (feature release: auto mode keeps only allowed rewrites, rtk-ai/rtk#4627) |
 | [0.2.10](#0210--2026-12-16) | 2026-12-16 | 2 | Windows permission tests, expanding arguments in own check |
 | [0.2.9](#029--2026-12-16) | 2026-12-16 | 1 | own permission check refused regex arguments |
@@ -20,6 +21,18 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 | [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
 
 ---
+
+## 0.2.12 — 2026-12-17
+
+Two bugs, found by the new contract tests against the real RTK (`d5f46cc`):
+
+1. **A deny/ask rule on RTK's rewritten command was lost.** RTK matches those rules
+   against the original command only (rtk-ai/rtk#4646), so it allows `git status` even
+   with ask `Bash(rtk git *)`; rma's `rma exec` wrap (or its auto-mode `allow`) then hid
+   the rewritten form from the rule. rma now checks it itself (`rule-on-rewrite`).
+2. **`rma init --global` missed RTK's hook in the forms proposed upstream** (rtk-ai/rtk
+   #2577, #3483): quoted paths, `rtk.exe`, and `"command": "rtk"` + `"args"`. Both hooks
+   then ran on Bash. Uninstall now restores RTK's hook object as it was.
 
 ## 0.2.11 — 2026-12-17
 

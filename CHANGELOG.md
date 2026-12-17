@@ -5,6 +5,8 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.12] - 2026-12-17
+
 ### Added
 - Contract tests against the real RTK (`crates/rma-hook/tests/rtk_contract.rs`,
   `crates/rma-daemon/tests/rtk_history_contract.rs`): the shape of `rtk hook claude`'s
