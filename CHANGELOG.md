@@ -5,6 +5,13 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- `rma proxy start` (and so the `claude` function from `rma setup`) refused to start after
+  an rma update or a config change: the proxy still running from before had another id,
+  and was taken for a foreign one ("another rma-proxy … is listening"). When the pid
+  `rma proxy start` recorded in this data dir is still an `rma-proxy`, it is now restarted
+  with the new binary and config. A proxy from another data dir is still left alone.
+
 ## [0.2.12] - 2026-12-17
 
 ### Added

@@ -107,12 +107,28 @@ pub fn run(action: ProxyAction) -> Result<i32> {
                     );
                     return Ok(0);
                 }
+                // Ours but out of date (an older rma, or the config changed since it
+                // started): the pid we recorded is still an rma-proxy. Restart it.
+                let restarted = recorded_proxy_pid().is_some_and(|pid| {
+                    kill(&pid)
+                        && (0..100).any(|_| {
+                            std::thread::sleep(Duration::from_millis(30));
+                            health(&listen).is_none()
+                        })
+                });
+                if !restarted {
+                    eprintln!(
+                        "another rma-proxy (other data dir or config) is listening at {}: {b}\n\
+                         stop it (`rma proxy stop` with its RMA_HOME) or change [proxy] listen",
+                        base_url(&cfg)
+                    );
+                    return Ok(1);
+                }
+                let _ = std::fs::remove_file(pid_file());
                 eprintln!(
-                    "another rma-proxy (other data dir or config) is listening at {}: {b}\n\
-                     stop it (`rma proxy stop` with its RMA_HOME) or change [proxy] listen",
-                    base_url(&cfg)
+                    "{} restarting rma-proxy: the running one is from an older rma or config",
+                    ui::ok_mark()
                 );
-                return Ok(1);
             }
             let log = rma_core::paths::data_dir().join("rma-proxy.log");
             if let Some(d) = log.parent() {
@@ -159,17 +175,7 @@ pub fn run(action: ProxyAction) -> Result<i32> {
                 return Ok(0);
             };
             let pid = pid.trim().to_string();
-            let ok = if cfg!(windows) {
-                Command::new("taskkill")
-                    .args(["/PID", &pid, "/F"])
-                    .status()
-                    .is_ok_and(|s| s.success())
-            } else {
-                Command::new("kill")
-                    .arg(&pid)
-                    .status()
-                    .is_ok_and(|s| s.success())
-            };
+            let ok = kill(&pid);
             let _ = std::fs::remove_file(pid_file());
             println!(
                 "{}",
@@ -182,6 +188,43 @@ pub fn run(action: ProxyAction) -> Result<i32> {
             Ok(0)
         }
     }
+}
+
+fn kill(pid: &str) -> bool {
+    if cfg!(windows) {
+        Command::new("taskkill")
+            .args(["/PID", pid, "/F"])
+            .stdout(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    } else {
+        Command::new("kill")
+            .arg(pid)
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+/// The pid `rma proxy start` recorded in this data dir, if it still names an `rma-proxy`
+/// process (a stale pid file may name an unrelated process by now). Unix only: elsewhere
+/// we can't check the name cheaply, and don't guess.
+fn recorded_proxy_pid() -> Option<String> {
+    let pid = std::fs::read_to_string(pid_file()).ok()?.trim().to_string();
+    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) || cfg!(windows) {
+        return None;
+    }
+    let out = Command::new("ps")
+        .args(["-p", &pid, "-o", "comm="])
+        .output()
+        .ok()?;
+    let comm = String::from_utf8_lossy(&out.stdout);
+    is_proxy_name(comm.trim()).then_some(pid)
+}
+
+/// `ps -o comm=`: a bare name on Linux (cut to 15 chars), a full path on macOS.
+fn is_proxy_name(comm: &str) -> bool {
+    let base = comm.rsplit('/').next().unwrap_or(comm);
+    base == "rma-proxy" || base.starts_with("rma-proxy ")
 }
 
 /// `rma gain --usage`: real token usage per agent, from responses that went through the
@@ -274,4 +317,17 @@ pub fn usage(cfg: &Config, session: Option<String>, by_repo: bool, json: bool) -
     ))
     );
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn proxy_process_names() {
+        use super::is_proxy_name;
+        assert!(is_proxy_name("rma-proxy"));
+        assert!(is_proxy_name("/Users/u/.cargo/bin/rma-proxy"));
+        assert!(!is_proxy_name("rma"));
+        assert!(!is_proxy_name("bash"));
+        assert!(!is_proxy_name(""));
+    }
 }
