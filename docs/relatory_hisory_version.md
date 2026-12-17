@@ -6,6 +6,7 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 
 | Version | Date | Bugs fixed | Area |
 |---|---|---|---|
+| [0.2.13](#0213--2026-12-17) | 2026-12-17 | 1 | proxy refused to start after an update |
 | [0.2.12](#0212--2026-12-17) | 2026-12-17 | 2 | rules on rewritten commands; RTK hook forms from upstream PRs |
 | [0.2.11](#0211--2026-12-17) | 2026-12-17 | 0 | (feature release: auto mode keeps only allowed rewrites, rtk-ai/rtk#4627) |
 | [0.2.10](#0210--2026-12-16) | 2026-12-16 | 2 | Windows permission tests, expanding arguments in own check |
@@ -21,6 +22,15 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 | [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
 
 ---
+
+## 0.2.13 — 2026-12-17
+
+1. **`rma proxy start` refused to start after an rma update or a config change** (`b6ea87f`).
+   The proxy's instance id hashes the whole config and the data dir; new config fields
+   changed it, so the user's own proxy from v0.2.4 was taken for a foreign one and the
+   `claude` function from `rma setup` failed with "another rma-proxy … is listening".
+   Now a proxy whose pid this data dir recorded, and that is still an `rma-proxy`, is
+   restarted.
 
 ## 0.2.12 — 2026-12-17
 
