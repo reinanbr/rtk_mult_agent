@@ -66,5 +66,35 @@ order:
 | crates.io | `cargo publish --workspace --dry-run` passes in CI; publishing needs explicit approval |
 | RTK #4111 contribution | PR rtk-ai/rtk#5498 open (fork reinanbr/rtk, branch feat/read-line-range); CLA to be signed by the user |
 | Remaining `not-allowed` | 80 of 314 lines: paths outside the project, `$VAR`, `~`, `..`; would need rma to approve more on its own (security call) |
-| RTK upstream triage | open issues/PRs reviewed 2026-12-16 for breaking changes and opportunities (see below once filled in) |
+| RTK upstream triage | 954 issues / 808 PRs open, reviewed 2026-12-16; see "RTK upstream watch" below |
 | Larger workloads | many subagents reading the same files, long sessions: where cache and pointers should show token savings |
+
+## RTK upstream watch (triage 2026-12-16, rtk 1.3.0)
+
+Reproductions in these issues were not verified unless noted.
+
+- **#4627 (probed, done in v0.2.11):** in auto mode, a rewrite with no
+  `permissionDecision` costs a local classifier request; rma now keeps only allowed
+  rewrites there (`[rtk] auto_mode_rewrites`). The `--allow-reads` rules had already cut
+  undecided rewrites from 91% to 11%. New finding, worth reporting on #4627 /
+  anthropics/claude-code#102469: a rewrite (even allowed) in a response with parallel
+  Bash calls costs a classifier request for each unrewritten sibling that needed review.
+  It is the only cost left in our A/B; a fix would need rma to see sibling calls.
+- **Could break rma if merged:** #1648 (no `permissionDecision` under
+  bypassPermissions), #4646 (ask rules matched on the original command), #2577/#3483
+  (hook registered without shell wrapper / absolute path: `is_rtk_hook`), #4450/#4786/
+  #5021 (permission lexer changes), #5113/#5079/#5080/#5117/#4493 (rewrites of
+  compounds), #4909/#4375/#2615 (history.db creation, tracking opt-out, retention).
+  To do: tests for bypass with no decision, ask rules on rewritten commands, absolute
+  hook path; a contract test for the `commands` columns rma reads.
+- **RTK bugs that touch rma:** #3764 (assignment prefixed with `rtk`), #5090/#3644
+  (backslash-newline and heredocs), #1347 (pipe target without rule → ask), #3431/#2915
+  (concurrent tee/curl writes, multi-agent), #3339/#2805 (`rtk gain` over-counts).
+- **Could use:** #4722 (`rtk gain --format jsonl` instead of reading history.db),
+  #5138 (post-hook records output once), #1313 (lossless mode), #5254 (`read --strip-ansi`).
+- **Overlaps rma:** #1493 (sqz dedup cache), #2948 (dedup_repeats), #1372 (`rtk mcp-serve`),
+  #1511 (native `rtk sed`), #4153/#3132/#4042 (read head/tail, same file as our #5498).
+- **Our PR #5498:** open, BLOCKED, review required, 0 reviews, checks skipped. Keep
+  `allow_sed_print` until it merges; then `sed -n` becomes `rtk read --range` and
+  `permissions.rs` needs a second look.
+- **Upstream candidates from rma:** the heredoc/assignment parser (#3764, #5090, #3644).

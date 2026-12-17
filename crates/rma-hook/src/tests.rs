@@ -178,6 +178,11 @@ fn undecided_rewrite_is_wrapped_only_when_permissions_are_bypassed() {
     ] {
         p["permission_mode"] = mode.into();
         let out = run(&p.to_string(), &cfg, &Recorder::default());
+        if mode == "auto" {
+            // No rule covers it: the rewrite is dropped (rtk-ai/rtk#4627).
+            assert!(out.stdout.is_empty(), "{mode}");
+            continue;
+        }
         assert_eq!(updated_command(&out).contains(" exec "), wrapped, "{mode}");
     }
 }
@@ -273,6 +278,88 @@ fn allow_sed_print_lets_rma_allow_a_chain_rtk_left_open() {
     cfg.cache.allow_sed_print = true;
     let (_, _, why) = note(&cfg, "rg -n x src && sed -n -i 1p a.rs");
     assert_eq!(why.as_deref(), Some("writes"));
+}
+
+/// rtk-ai/rtk#4627: in auto mode, an RTK rewrite with no decision is allowed by rma when
+/// its own check passes, kept when a rule covers the rewritten form, dropped otherwise.
+#[test]
+fn auto_mode_keeps_only_allowed_rewrites() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo();
+    std::fs::create_dir(r.path().join(".claude")).unwrap();
+    std::fs::write(
+        r.path().join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash(jq *)","Bash(rtk curl *)"]}}"#,
+    )
+    .unwrap();
+    let in_mode = |cmd: &str, mode: &str| {
+        let mut v: Value = serde_json::from_str(&pre(r.path(), cmd)).unwrap();
+        v["permission_mode"] = mode.into();
+        v.to_string()
+    };
+    let go = |rewrite: &str, original: &str, mode: &str, cfg_all: bool| {
+        let mut cfg = cfg_with(fake_rtk(dir.path(), &rtk_rewrite(rewrite, None), 0));
+        if cfg_all {
+            cfg.rtk.auto_mode_rewrites = rma_core::config::AutoModeRewrites::All;
+        }
+        let rec = Recorder::default();
+        let out = run(&in_mode(original, mode), &cfg, &rec);
+        let ops = rec.ops.borrow();
+        let Some(Op::LedgerPre(e)) = ops.last() else {
+            panic!("{ops:?}")
+        };
+        (out, e.note.clone(), e.rtk_rewritten, e.final_cmd.clone())
+    };
+    let decision = |out: &HookOutput| -> Option<String> {
+        let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+        v["hookSpecificOutput"]["permissionDecision"]
+            .as_str()
+            .map(str::to_owned)
+    };
+
+    // rma's own check passes (`jq` rule, read-only, in the project): allow RTK's rewrite.
+    let (out, _, rewritten, _) = go("rtk jq . a.json", "jq . a.json", "auto", false);
+    assert_eq!(decision(&out).as_deref(), Some("allow"));
+    assert_eq!(updated_command(&out), "rtk jq . a.json");
+    assert!(rewritten);
+
+    // Only the rewritten form has a rule: keep it as RTK returned it.
+    let (out, note, _, _) = go("rtk curl -s https://x", "curl -s https://x", "auto", false);
+    assert_eq!(decision(&out), None);
+    assert_eq!(updated_command(&out), "rtk curl -s https://x");
+    assert_ne!(note.as_deref(), Some("auto-unrewritten"));
+
+    // Nothing allows it: run it as Claude sent it.
+    let (out, note, rewritten, final_cmd) = go(
+        "rtk grep -n x src && rtk ls",
+        "grep -n x src && ls",
+        "auto",
+        false,
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(note.as_deref(), Some("auto-unrewritten"));
+    assert!(!rewritten);
+    assert_eq!(final_cmd.as_deref(), Some("grep -n x src && ls"));
+
+    // Other modes, or `auto_mode_rewrites = "all"`: RTK's rewrite as before.
+    for (mode, all) in [("default", false), ("acceptEdits", false), ("auto", true)] {
+        let (out, note, _, _) = go(
+            "rtk grep -n x src && rtk ls",
+            "grep -n x src && ls",
+            mode,
+            all,
+        );
+        assert_eq!(
+            updated_command(&out),
+            "rtk grep -n x src && rtk ls",
+            "{mode}"
+        );
+        assert_eq!(note.as_deref(), Some("not-allowed"), "{mode}");
+    }
 }
 
 #[test]

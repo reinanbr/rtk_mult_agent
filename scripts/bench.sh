@@ -6,8 +6,10 @@
 # Env:   MODEL (haiku), RUN_BUDGET_USD (0.40), TOTAL_BUDGET_USD (6), BENCH_COMMIT,
 #        CONFIGS ("none rtk rma"; also rmaproxy and the comparison configs set up by
 #        scripts/bench-competitors.sh: cte squeez leanctx tokenade),
-#        WORKLOADS ("single multi sessions repos")
-# Workloads: single = one agent; multi = three subagents of one session;
+#        WORKLOADS ("single multi sessions repos"), PERM_MODE (dontAsk; `auto` also keeps
+#        a debug log per session, see scripts/bench-4627.py), ALLOW (JSON list of allow rules)
+# Workloads: single = one agent; multi = three subagents of one session; pipes = one agent
+#            answering with pipelines whose parts aren't all allowed (rtk#4627 A/B);
 #            sessions = three independent `claude -p` sessions at once on the same repo
 #            (same questions and instructions as multi), served by one rma daemon;
 #            repos = three independent sessions at once, each in a DIFFERENT small repo
@@ -30,6 +32,10 @@ mkdir -p "$OUT"
 SINGLE='In this repository, find where the cache key for shared command results is computed and list which inputs it hashes. Explore with shell commands (git, grep or rg, ls, cat, head). Answer in at most 10 bullet points.'
 MULTI='Use the Agent tool to start three general-purpose subagents in parallel, in the foreground. Give each one of these questions about this repository and tell it to begin with `git status` and `git ls-files`, then explore with shell commands (git, grep or rg, ls, cat, head) and answer in at most 6 bullet points: (a) How does the daemon handle a CacheBegin request? (b) How are per-agent budgets enforced? (c) How is the MCP server started and which tools does it offer? Then combine their answers into at most 15 bullet points.'
 
+# pipes: the shape of most RTK rewrites in a real ledger (rtk-ai/rtk#4627 A/B): chains
+# where some part (find, xargs, sort, uniq) has no allow rule.
+PIPES='In this repository, answer using shell pipelines only (no Read or Grep tools): (1) the 5 Rust files with the most lines (find crates -name "*.rs" | xargs wc -l | sort -n | tail); (2) the 5 crates most often imported with `use` across crates/ (grep -rhoE "^use [a-z_]+" crates | sort | uniq -c | sort -rn | head); (3) the file and function where the cache key for shared command results is computed (grep -rn with a pattern of your choice | head). Answer in at most 10 bullet points.'
+
 SESSION_INTRO='In this repository, begin with `git status` and `git ls-files`, then explore with shell commands (git, grep or rg, ls, cat, head) and answer in at most 6 bullet points: '
 SESSION_QS=('How does the daemon handle a CacheBegin request?'
             'How are per-agent budgets enforced?'
@@ -48,6 +54,9 @@ rma_extra() {
     rmamap) printf '[map]\ninject = "all"\nmax_chars = 1500\n' ;;
     rmafull) printf '[map]\ninject = "all"\n[handoff]\nenabled = true\n' ;;
     rmanoguide) printf '[guidance]\nenabled = false\n' ;;
+    # rtk-ai/rtk#4627 A/B (PERM_MODE=auto): rmaauto = defaults (auto_mode_rewrites =
+    # "allowed-only"), rmaautoall = every RTK rewrite kept, as before v0.2.11.
+    rmaautoall) printf '[rtk]\nauto_mode_rewrites = "all"\n' ;;
     *) ;;
   esac
 }
@@ -81,6 +90,7 @@ for n in $(seq 1 "$RUNS"); do
       start=$(date +%s)
       case "$w" in
         single) run_claude "$d" "$RUN_BUDGET_USD" "$SINGLE" ;;
+        pipes) run_claude "$d" "$RUN_BUDGET_USD" "$PIPES" ;;
         multi) run_claude "$d" "$RUN_BUDGET_USD" "$MULTI" ;;
         sessions)
           run_sessions "$d" "$RUN_BUDGET_USD" \

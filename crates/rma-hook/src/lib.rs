@@ -24,7 +24,7 @@ pub mod rtk;
 
 use rma_core::budget::Level;
 use rma_core::cmdline;
-use rma_core::config::{CacheConfig, HardAction, MapInject};
+use rma_core::config::{AutoModeRewrites, CacheConfig, HardAction, MapInject};
 use rma_core::protocol::{
     now_ms, BudgetQuery, BudgetStatus, LedgerPost, LedgerPre, Op, ReadEvent, ReadReply, Response,
     WriterEvent,
@@ -442,10 +442,7 @@ fn self_allowed(p: &HookPayload, parsed: &cmdline::Parsed, cache: &CacheConfig) 
     let Some(repo) = repo_of(cwd) else {
         return false;
     };
-    let project = std::env::var_os("CLAUDE_PROJECT_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(&repo));
+    let project = project_dir(&repo);
     cmdline::is_read_only(parsed)
         && permissions::own_allow(
             parsed,
@@ -454,6 +451,60 @@ fn self_allowed(p: &HookPayload, parsed: &cmdline::Parsed, cache: &CacheConfig) 
             &permissions::Rules::load(&project),
             cache.allow_sed_print,
         )
+}
+
+enum AutoFix {
+    /// rma's own check allows the line: RTK's rewrite, plus `allow`.
+    Allow(Vec<u8>),
+    /// An allow rule covers the rewritten command: Claude Code won't classify it.
+    Keep,
+    /// Run the command as Claude sent it, so the server's review stands.
+    Drop,
+}
+
+/// An undecided RTK rewrite in auto mode (see [`AutoModeRewrites`]).
+fn auto_mode_fix(
+    p: &HookPayload,
+    rtk_stdout: &[u8],
+    original: &str,
+    rewritten: &str,
+    ctx: &Ctx,
+) -> AutoFix {
+    if self_allowed(p, &cmdline::parse(original), &ctx.cfg.cache) {
+        if let Ok(mut v) = serde_json::from_slice::<Value>(rtk_stdout) {
+            if let Some(hso) = v.get_mut("hookSpecificOutput").filter(|h| h.is_object()) {
+                hso["permissionDecision"] = Value::String("allow".into());
+                hso["permissionDecisionReason"] = Value::String(SELF_ALLOWED.into());
+                if let Ok(out) = serde_json::to_vec(&v) {
+                    return AutoFix::Allow(out);
+                }
+            }
+        }
+    }
+    let covered = p.cwd.as_deref().map(Path::new).is_some_and(|cwd| {
+        repo_of(cwd).is_some_and(|repo| {
+            let project = project_dir(&repo);
+            permissions::own_allow(
+                &cmdline::parse(rewritten),
+                cwd,
+                &project,
+                &permissions::Rules::load(&project),
+                false,
+            )
+        })
+    });
+    if covered {
+        AutoFix::Keep
+    } else {
+        AutoFix::Drop
+    }
+}
+
+fn project_dir(repo: &str) -> PathBuf {
+    std::env::var_os("CLAUDE_PROJECT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(repo))
 }
 
 /// A read-only command RTK didn't rewrite: wrap it (and allow it) only when the user's
@@ -496,16 +547,16 @@ fn pre_bash(stdin: &[u8], p: &HookPayload, ctx: &Ctx) -> HookOutput {
     } else {
         rtk::RtkDecision::default()
     };
-    let rewritten = decision
+    let mut rewritten = decision
         .updated_command
         .as_deref()
         .is_some_and(|c| c != original);
-    let final_cmd = decision
+    let mut final_cmd = decision
         .updated_command
         .clone()
         .unwrap_or_else(|| original.clone());
 
-    let (wrapped, note) = match try_wrap(p, &out, ctx) {
+    let (wrapped, mut note) = match try_wrap(p, &out, ctx) {
         Ok(w) => (Some(w), None),
         // RTK left the command alone: decide ourselves, from the user's allow rules.
         Err("no-rewrite") if out.code == 0 => match own_wrap(p, ctx) {
@@ -514,6 +565,24 @@ fn pre_bash(stdin: &[u8], p: &HookPayload, ctx: &Ctx) -> HookOutput {
         },
         Err(why) => (None, Some(why.to_string())),
     };
+    // rtk-ai/rtk#4627: in auto mode, a rewrite nobody allowed costs a classifier request.
+    if wrapped.is_none()
+        && rewritten
+        && decision.permission_decision.is_none()
+        && p.permission_mode.as_deref() == Some("auto")
+        && ctx.cfg.rtk.auto_mode_rewrites == AutoModeRewrites::AllowedOnly
+    {
+        match auto_mode_fix(p, &out.stdout, &original, &final_cmd, ctx) {
+            AutoFix::Allow(stdout) => out.stdout = stdout,
+            AutoFix::Keep => {}
+            AutoFix::Drop => {
+                out.stdout.clear();
+                rewritten = false;
+                final_cmd = original.clone();
+                note = Some("auto-unrewritten".into());
+            }
+        }
+    }
     if wrapped.is_none() {
         if let Some(w) = bash_writer(p, &final_cmd) {
             if w.kind == "bash" {

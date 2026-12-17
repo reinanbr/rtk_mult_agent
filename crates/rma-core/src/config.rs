@@ -274,6 +274,8 @@ pub struct RtkConfig {
     pub binary: String,
     /// Kill `rtk hook claude` after this long; the call then runs without RTK's rewrite.
     pub hook_timeout_ms: u64,
+    /// Which RTK rewrites to keep in Claude Code's auto mode (rtk-ai/rtk#4627).
+    pub auto_mode_rewrites: AutoModeRewrites,
 }
 
 impl Default for RtkConfig {
@@ -281,8 +283,25 @@ impl Default for RtkConfig {
         Self {
             binary: "rtk".into(),
             hook_timeout_ms: 5_000,
+            auto_mode_rewrites: AutoModeRewrites::default(),
         }
     }
+}
+
+/// In auto mode, a rewrite without `permissionDecision: "allow"` loses the server's review
+/// and costs a local classifier request (~1.5–3 s, billed on API accounts; see
+/// `scripts/probe-4627.sh`). A rewrite that is allowed, or that an allow rule covers, does
+/// not.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutoModeRewrites {
+    /// Keep a rewrite only when it is allowed: by RTK, by rma's own check (which then says
+    /// `allow`), or by an allow rule on the rewritten command. Otherwise the call runs as
+    /// Claude sent it, without RTK's filtering.
+    #[default]
+    AllowedOnly,
+    /// Keep every RTK rewrite, as outside auto mode.
+    All,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

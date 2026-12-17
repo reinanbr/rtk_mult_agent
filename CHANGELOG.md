@@ -5,6 +5,23 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Claude Code auto mode (rtk-ai/rtk#4627): `[rtk] auto_mode_rewrites = "allowed-only"`
+  (default). A rewrite with no `permissionDecision` loses the server's review and costs a
+  local classifier request (1.5–2 s each, billed on API accounts, not in
+  `total_cost_usd`). In auto mode rma now allows RTK's rewrite when its own check passes,
+  keeps it when an allow rule covers the rewritten command, and otherwise lets the call
+  run as Claude sent it. `"all"` keeps every rewrite. `rma gain` reports the skipped ones
+  as `auto-unrewritten`.
+- `scripts/probe-4627.sh`: reproduces the classifier behaviour per hook answer, including
+  a batch effect (a rewrite in a response with parallel calls costs a classifier request
+  for an unrewritten sibling that needed review).
+- Benchmark: `PERM_MODE=auto` (keeps a debug log per session), `ALLOW` override, the
+  `pipes` workload, the `rmaautoall` variant, and `scripts/bench-4627.py` (classifier
+  requests, their time and size, their cause, Welch t). A/B (8 rounds, haiku): no
+  measurable difference; with the `--allow-reads` rules, undecided rewrites are already
+  rare, and the requests left come from the batch effect (README, "Claude Code auto mode").
+
 ## [0.2.10] - 2026-12-16
 
 ### Changed

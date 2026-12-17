@@ -286,6 +286,35 @@ Why the proxy matters: in a multi-agent run about 85% of the tokens are the cont
 every request re-sends, and most requests come from subagents. Output filtering can't
 change the price of those tokens; choosing the model and the effort per agent can.
 
+## Claude Code auto mode (rtk-ai/rtk#4627)
+
+In auto mode, Claude Code's server reviews each Bash call for free as part of the model's
+response. When a PreToolUse hook rewrites the call, that verdict no longer applies, and a
+call that nobody allowed goes to a local classifier: one extra Sonnet request per call
+(1.5–2 s, ~141k characters of context, billed on API accounts, absent from
+`total_cost_usd`). `scripts/probe-4627.sh` reproduces it (Claude Code 2.1.350):
+
+| hook answer | classifier requests |
+|---|---|
+| no rewrite | 0 |
+| rewrite, no `permissionDecision` (RTK when no rule covers the call) | 1 per call |
+| rewrite + `allow` (rma, when it or RTK allows) | 0 |
+| rewrite, an allow rule covers the rewritten command | 0 |
+| a call left alone, in the same response as a rewritten one, that needed review | 1 |
+
+With `[rtk] auto_mode_rewrites = "allowed-only"` (default), rma keeps an RTK rewrite in
+auto mode only when it is allowed (by RTK, by rma's own check, which then says `allow`, or
+by a rule on the rewritten command); the rest run as Claude sent them. `"all"` keeps every
+rewrite.
+
+**Measured.** Undecided rewrites were 91% of RTK's rewrites in a real ledger before
+`rma setup --allow-reads`, 11% after it: the allow rules did most of the work. An A/B in
+auto mode (`bench/results/2026-12-17-haiku-auto-4627`, 8 rounds, haiku) found no
+measurable difference: the setting removed the undecided-rewrite requests (0 vs 0.125 per
+session), but the requests left came from the last row of the table (1.5 per session in
+both arms), which any rewrite, allowed or not, can cause when the model runs Bash calls
+in parallel. Parallel Bash calls were rare in the real ledger (6 such calls in 1500).
+
 ## Command reference
 
 ```bash

@@ -143,6 +143,24 @@ Probed with `rtk hook claude` against a scratch project's `.claude/settings.json
 - `tail -n 5 f` with `Bash(tail *)` → `allow`, rewritten to `rtk read f --tail-lines 5`:
   RTK matches rules against the **original** command, not its rewrite.
 
+### Auto mode and rewrites (rtk-ai/rtk#4627) [PROBE] (Claude Code 2.1.350, 2026-12-17)
+`scripts/probe-4627.sh` (haiku and sonnet, 2–3 rounds per mode). The debug log
+(`--debug-file`) marks each local classifier request with `classifier_request_started`,
+preceded by `[server-classifier] Bash: no server verdict for this call
+(server_input_rewritten)`. None of it shows in `total_cost_usd`.
+- Rewrite with **no** `permissionDecision` → 1 classifier request per call (Sonnet 5,
+  1.5–2.0 s, ~141k chars of context). No rewrite → none.
+- Rewrite + hook `permissionDecision: "allow"` → none, also when the rewrite adds a pipe,
+  an absolute binary path or an `env --` wrapper, drops `description`, or comes from an
+  untrusted workspace's `.claude/settings.local.json`.
+- Rewrite with no decision, but an allow rule covers the **rewritten** command → none.
+- `permission_mode` is `"auto"` in the PreToolUse payload.
+- **Batch effect (not in #4627):** when one response holds several Bash calls and the hook
+  rewrites one of them (even with `allow`), a sibling call that needed review and was not
+  rewritten loses the server's verdict too and costs a classifier request (3/3,
+  `batchallow` vs `batchnone`). In our 1500-call ledger, true parallel Bash calls are
+  rare (2 batches within 300 ms, 6 unrewritten siblings within 1 s).
+
 ### `rtk rewrite <cmd>` — documented, read-only [SRC][BIN]
 Prints the rewrite, exit codes: `0` rewritten + allow rules cover it, `1` no rewrite,
 `2` deny rule matched, `3` rewritten, host decides. Verified: `rtk rewrite "git status"` →

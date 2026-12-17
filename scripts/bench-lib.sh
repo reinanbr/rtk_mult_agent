@@ -2,8 +2,10 @@
 # Shared setup for scripts/bench.sh and scripts/probe-m5.sh. Source it, don't run it.
 #
 # Every run gets: a fresh clone of this repo at a fixed commit, project-only settings
-# (your user settings, CLAUDE.md and global hooks are not loaded), read-only allow rules,
-# `dontAsk` permission mode, and its own rma home / daemon / RTK history.
+# (your user settings, CLAUDE.md and global hooks are not loaded), read-only allow rules
+# (`ALLOW`, overridable), `dontAsk` permission mode (`PERM_MODE`, e.g. `auto`; in auto mode
+# each session also writes a `--debug-file` log, where Claude Code's local classifier
+# requests are counted), and its own rma home / daemon / RTK history.
 
 set -euo pipefail
 
@@ -12,7 +14,8 @@ RMA_BIN="${RMA_BIN:-$ROOT/target/release/rma}"
 BENCH_COMMIT="${BENCH_COMMIT:-1099506}"
 MODEL="${MODEL:-haiku}"
 
-ALLOW='["Bash(git:*)","Bash(rtk:*)","Bash(ls:*)","Bash(cat:*)","Bash(head:*)","Bash(tail:*)","Bash(sed:*)","Bash(echo:*)","Bash(cd:*)","Bash(pwd:*)","Bash(wc:*)","Bash(grep:*)","Bash(rg:*)","Bash(find:*)","Bash(tree:*)","Read","Grep","Glob","Agent","Task"]'
+ALLOW="${ALLOW:-}"
+[ -n "$ALLOW" ] || ALLOW='["Bash(git:*)","Bash(rtk:*)","Bash(ls:*)","Bash(cat:*)","Bash(head:*)","Bash(tail:*)","Bash(sed:*)","Bash(echo:*)","Bash(cd:*)","Bash(pwd:*)","Bash(wc:*)","Bash(grep:*)","Bash(rg:*)","Bash(find:*)","Bash(tree:*)","Read","Grep","Glob","Agent","Task"]'
 DENY='["Bash(rm:*)","Edit","Write","NotebookEdit","WebFetch","WebSearch"]'
 
 # Other token-saving tools (comparison configs). Each one, if set up, has a directory
@@ -158,6 +161,8 @@ claude_once() {
   local cenv="$COMP_DIR/${BENCH_CONFIG:-none}/env"
   if [ -s "$cenv" ]; then while IFS= read -r l; do [ -n "$l" ] && envs+=("$l"); done < "$cenv"; fi
   mapfile -t mcp < <(comp_args)
+  local dbg=()
+  [ "${PERM_MODE:-dontAsk}" = auto ] && dbg=(--debug-file "$dir/$name.debug.log")
   (cd "$dir/$repo" && env "${envs[@]}" timeout 900 claude -p "$prompt" \
       "${add[@]}" "${mcp[@]}" \
       --allowedTools "${allow[@]}" \
@@ -165,7 +170,8 @@ claude_once() {
       --model "$MODEL" \
       --setting-sources project,local \
       --strict-mcp-config \
-      --permission-mode dontAsk \
+      --permission-mode "${PERM_MODE:-dontAsk}" \
+      "${dbg[@]}" \
       --max-budget-usd "$budget" \
       --output-format json < /dev/null) > "$dir/$name.json" 2> "$dir/$name.stderr.log" || true
 }

@@ -706,6 +706,9 @@ fn bypass_reason_text(note: &str) -> &'static str {
         "not-allowed" => "no allow rule covers them (rma caches only allowed calls)",
         "unsupported-syntax" => "$( ), subshells or { } groups it can't check",
         "no-rewrite" => "RTK left them unchanged",
+        "auto-unrewritten" => {
+            "auto mode: RTK's rewrite skipped, no allow rule (each would cost a classifier request)"
+        }
         "writes" => "not read-only",
         "not-cacheable" => "not on the cache allow list",
         "not-a-repo" => "outside a git repository",
@@ -738,7 +741,7 @@ fn cache_idle_hint(reasons: &[(String, u64)], cache_hits: u64) -> Vec<String> {
         })
         .collect();
     let fix = match reasons[0].0.as_str() {
-        "not-allowed" => Some(
+        "not-allowed" | "auto-unrewritten" => Some(
             "fix: `rma setup --allow-reads` (again after an update) allows read-only commands \
              (git status, rg, cat, …)",
         ),

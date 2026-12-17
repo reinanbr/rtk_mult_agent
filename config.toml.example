@@ -18,6 +18,12 @@ request_timeout_ms = 200
 binary = "rtk"
 # If `rtk hook claude` takes longer than this, the command runs without RTK's rewrite.
 hook_timeout_ms = 5000
+# Claude Code auto mode (rtk-ai/rtk#4627): a rewrite without "allow" loses the server's
+# review and costs a local classifier request (~1.5-3 s each, billed on API accounts).
+# "allowed-only": keep a rewrite only when it is allowed (by RTK, by rma's own check, or by
+# an allow rule on the rewritten command); otherwise run the command as Claude sent it.
+# "all": keep every RTK rewrite.
+auto_mode_rewrites = "allowed-only"
 
 [ledger]
 enabled = true

@@ -13,6 +13,7 @@ import sys
 
 KEYWORDS = {
     "single": ["blake3", "git status", "cwd"],
+    "pipes": ["cachekey", "serde"],
     "multi": ["cachebegin", "budget", "mcp"],
     "sessions": ["cachebegin", "budget", "mcp"],
     "repos": ["context", "chain", "source"],
