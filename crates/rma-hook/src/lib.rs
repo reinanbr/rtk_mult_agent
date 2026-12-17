@@ -405,10 +405,14 @@ fn try_wrap(p: &HookPayload, rtk_out: &HookOutput, ctx: &Ctx) -> Result<Vec<u8>,
     // check, so `not-allowed` only counts calls an allow rule would actually let the cache
     // serve (a write is `writes`, whatever the rules say).
     let points = cmdline::wrap_points(&parsed, cache)?;
-    p.cwd
+    let repo = p
+        .cwd
         .as_deref()
         .and_then(|c| repo_of(Path::new(c)))
         .ok_or("not-a-repo")?;
+    if permissions::ask_or_deny_matches(&parsed, &permissions::Rules::load(&project_dir(&repo))) {
+        return Err("rule-on-rewrite");
+    }
     // Claude Code evaluates permission rules against the *rewritten* command. Wrapping a
     // call whose decision is left to the host would make the user approve
     // `rma exec … -- rtk …` (or get it denied in auto/dontAsk mode). So wrap only when RTK
@@ -470,6 +474,20 @@ fn auto_mode_fix(
     rewritten: &str,
     ctx: &Ctx,
 ) -> AutoFix {
+    // A deny/ask rule on the rewritten form: run the original, so the rule still applies.
+    let blocked = p
+        .cwd
+        .as_deref()
+        .and_then(|c| repo_of(Path::new(c)))
+        .is_some_and(|repo| {
+            permissions::ask_or_deny_matches(
+                &cmdline::parse(rewritten),
+                &permissions::Rules::load(&project_dir(&repo)),
+            )
+        });
+    if blocked {
+        return AutoFix::Drop;
+    }
     if self_allowed(p, &cmdline::parse(original), &ctx.cfg.cache) {
         if let Ok(mut v) = serde_json::from_slice::<Value>(rtk_stdout) {
             if let Some(hso) = v.get_mut("hookSpecificOutput").filter(|h| h.is_object()) {

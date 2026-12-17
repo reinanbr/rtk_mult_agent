@@ -32,32 +32,83 @@ pub const OUR_ENTRIES: &[(&str, Option<&str>)] = &[
     ("SessionEnd", None),
 ];
 
-fn tokens(cmd: &str) -> Vec<&str> {
-    cmd.split_whitespace().collect()
+/// Words of a hook command line. Quotes group words (`"C:\Program Files\rtk\rtk.exe"`);
+/// backslashes are kept as they are, since they are Windows path separators here.
+fn tokens(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote = None;
+    let mut started = false;
+    for c in cmd.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                started = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if started {
+                    out.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            (None, c) => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        out.push(cur);
+    }
+    out
 }
 
-fn basename(s: &str) -> &str {
-    s.rsplit('/').next().unwrap_or(s)
+/// Program name: last `/` or `\` component, without a Windows `.exe`.
+fn program(s: &str) -> String {
+    let base = s.rsplit(['/', '\\']).next().unwrap_or(s);
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
 }
 
-/// `rtk hook claude` (any path to rtk) or RTK's legacy `rtk-rewrite.sh` script.
-pub fn is_rtk_hook(cmd: &str) -> bool {
-    let t = tokens(cmd);
-    (t.len() >= 3 && basename(t[0]) == "rtk" && t[1] == "hook" && t[2] == "claude")
-        || cmd.contains("rtk-rewrite.sh")
-}
-
-/// `rma hook claude` / `rtk_mult_agent hook claude` (any path).
-pub fn is_our_hook(cmd: &str) -> bool {
+fn runs(cmd: &str, programs: &[&str]) -> bool {
     let t = tokens(cmd);
     t.len() >= 3
-        && matches!(basename(t[0]), "rma" | "rtk_mult_agent")
+        && programs.contains(&program(&t[0]).as_str())
         && t[1] == "hook"
         && t[2] == "claude"
 }
 
-fn hook_cmd(h: &Value) -> &str {
-    h.get("command").and_then(Value::as_str).unwrap_or("")
+/// `rtk hook claude` (any path to `rtk`/`rtk.exe`/`rtk-oss`, quoted or not, also as
+/// `command: "rtk", args: ["hook","claude"]`, see [`hook_line`]) or RTK's legacy
+/// `rtk-rewrite.sh` script.
+pub fn is_rtk_hook(cmd: &str) -> bool {
+    runs(cmd, &["rtk", "rtk-oss"]) || cmd.contains("rtk-rewrite.sh")
+}
+
+/// `rma hook claude` / `rtk_mult_agent hook claude` (any path, `.exe` too).
+pub fn is_our_hook(cmd: &str) -> bool {
+    runs(cmd, &["rma", "rtk_mult_agent"])
+}
+
+/// A hook's full command line: `command`, plus its `args` array when there is one (the
+/// shell-free form, e.g. `{"command": "rtk", "args": ["hook", "claude"]}`).
+fn hook_line(h: &Value) -> String {
+    let cmd = h.get("command").and_then(Value::as_str).unwrap_or("");
+    let Some(args) = h.get("args").and_then(Value::as_array) else {
+        return cmd.to_string();
+    };
+    let mut line = cmd.to_string();
+    for a in args.iter().filter_map(Value::as_str) {
+        line.push(' ');
+        if a.is_empty() || a.chars().any(char::is_whitespace) {
+            line.push_str(&format!("\"{a}\""));
+        } else {
+            line.push_str(a);
+        }
+    }
+    line
 }
 
 /// Split a matcher made only of plain tool names joined by `|` (e.g. `Bash|Read`).
@@ -120,6 +171,10 @@ pub struct Narrowing {
     /// `None`: RTK's hook was removed from this event entirely (matcher was just `Bash`).
     pub new_matcher: Option<String>,
     pub rtk_command: String,
+    /// RTK's hook object as it was (with `args`, `timeout`, …), re-added as is by
+    /// uninstall. Absent in states written before v0.2.12.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtk_hook: Option<Value>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -152,7 +207,7 @@ fn our_entry(list: &[Value]) -> Option<usize> {
     list.iter().position(|e| {
         e["hooks"]
             .as_array()
-            .is_some_and(|hs| hs.iter().any(|h| is_our_hook(hook_cmd(h))))
+            .is_some_and(|hs| hs.iter().any(|h| is_our_hook(&hook_line(h))))
     })
 }
 
@@ -207,7 +262,7 @@ pub fn install(settings: &mut Value, our_cmd: &str, narrow_rtk: bool) -> Result<
                 .map(str::to_owned);
             let rtk_idx = list[i]["hooks"]
                 .as_array()
-                .and_then(|hs| hs.iter().position(|h| is_rtk_hook(hook_cmd(h))));
+                .and_then(|hs| hs.iter().position(|h| is_rtk_hook(&hook_line(h))));
             let Some(rtk_idx) = rtk_idx else {
                 i += 1;
                 continue;
@@ -229,7 +284,7 @@ pub fn install(settings: &mut Value, our_cmd: &str, narrow_rtk: bool) -> Result<
             let new_matcher = (!rest.is_empty()).then(|| rest.join("|"));
             let entry_hooks = list[i]["hooks"].as_array().cloned().unwrap_or_default();
             let rtk_hook = entry_hooks[rtk_idx].clone();
-            let rtk_command = hook_cmd(&rtk_hook).to_owned();
+            let rtk_command = hook_line(&rtk_hook);
             if entry_hooks.len() == 1 {
                 // The entry is RTK's alone: change its matcher, or drop it.
                 match &new_matcher {
@@ -248,7 +303,7 @@ pub fn install(settings: &mut Value, our_cmd: &str, narrow_rtk: bool) -> Result<
                 list[i]["hooks"] = Value::Array(others);
                 i += 1;
                 if let Some(nm) = &new_matcher {
-                    list.insert(i, json!({ "matcher": nm, "hooks": [rtk_hook] }));
+                    list.insert(i, json!({ "matcher": nm, "hooks": [rtk_hook.clone()] }));
                     i += 1;
                 }
             }
@@ -261,6 +316,7 @@ pub fn install(settings: &mut Value, our_cmd: &str, narrow_rtk: bool) -> Result<
                 original_matcher: m,
                 new_matcher,
                 rtk_command,
+                rtk_hook: Some(rtk_hook),
             });
         }
     }
@@ -282,7 +338,7 @@ pub fn uninstall(settings: &mut Value, narrowed: &[Narrowing]) -> Result<Vec<Str
                 return true;
             };
             let before = hs.len();
-            hs.retain(|h| !is_our_hook(hook_cmd(h)));
+            hs.retain(|h| !is_our_hook(&hook_line(h)));
             if hs.len() != before {
                 changes.push(format!("remove rma hook from {event}"));
             }
@@ -295,7 +351,7 @@ pub fn uninstall(settings: &mut Value, narrowed: &[Narrowing]) -> Result<Vec<Str
             e.get("matcher").and_then(Value::as_str) == n.new_matcher.as_deref()
                 && e["hooks"]
                     .as_array()
-                    .is_some_and(|hs| hs.iter().any(|h| hook_cmd(h) == n.rtk_command))
+                    .is_some_and(|hs| hs.iter().any(|h| hook_line(h) == n.rtk_command))
         });
         match (rtk_entry, &n.new_matcher) {
             (Some(e), Some(_)) => {
@@ -310,12 +366,16 @@ pub fn uninstall(settings: &mut Value, narrowed: &[Narrowing]) -> Result<Vec<Str
                     e.get("matcher").and_then(Value::as_str) == Some(n.original_matcher.as_str())
                         && e["hooks"]
                             .as_array()
-                            .is_some_and(|hs| hs.iter().any(|h| hook_cmd(h) == n.rtk_command))
+                            .is_some_and(|hs| hs.iter().any(|h| hook_line(h) == n.rtk_command))
                 });
                 if !already {
+                    let hook = n
+                        .rtk_hook
+                        .clone()
+                        .unwrap_or_else(|| json!({ "type": "command", "command": n.rtk_command }));
                     list.push(json!({
                         "matcher": n.original_matcher,
-                        "hooks": [{ "type": "command", "command": n.rtk_command }]
+                        "hooks": [hook]
                     }));
                     changes.push(format!(
                         "re-add RTK {} [{}] → {}",
@@ -400,7 +460,7 @@ pub fn bash_pre_hooks(settings: &Value) -> Vec<String> {
         .flatten()
         .filter(|e| matcher_hits_bash(e.get("matcher").and_then(Value::as_str)))
         .flat_map(|e| e["hooks"].as_array().cloned().unwrap_or_default())
-        .map(|h| hook_cmd(&h).to_owned())
+        .map(|h| hook_line(&h))
         .collect()
 }
 
@@ -488,6 +548,51 @@ mod tests {
         assert!(is_our_hook("rma hook claude"));
         assert!(is_our_hook("/x/rtk_mult_agent hook claude"));
         assert!(!is_our_hook("rtk hook claude"));
+    }
+
+    /// Forms RTK may register its hook in (rtk-ai/rtk PRs #2577, #3483): if we miss one,
+    /// `rma init --global` leaves RTK on Bash and the two rewriters race.
+    #[test]
+    fn recognizes_rtk_hook_forms_from_upstream_prs() {
+        for line in [
+            "/opt/homebrew/bin/rtk hook claude",
+            r#""C:\Program Files\rtk\rtk.exe" hook claude"#,
+            r"C:\Users\u\.local\bin\RTK.EXE hook claude",
+            "'/path with space/rtk' hook claude",
+            "rtk-oss hook claude",
+        ] {
+            assert!(is_rtk_hook(line), "{line}");
+        }
+        assert!(!is_rtk_hook(r#""C:\x\rtk.exe" hook gemini"#));
+        assert!(!is_rtk_hook("rtk"));
+        let args_form = json!({"type": "command", "command": "rtk", "args": ["hook", "claude"]});
+        assert!(is_rtk_hook(&hook_line(&args_form)));
+        assert!(is_our_hook(r"C:\bin\rma.exe hook claude"));
+    }
+
+    #[test]
+    fn args_form_rtk_entry_is_narrowed_and_restored_as_it_was() {
+        let rtk =
+            json!({"type": "command", "command": "rtk", "args": ["hook", "claude"], "timeout": 10});
+        let mut s = json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [rtk.clone()]}]}});
+        let original = s.clone();
+        let r = install(&mut s, RMA, true).unwrap();
+        assert_eq!(
+            bash_pre_hooks(&s),
+            vec![RMA.to_string()],
+            "RTK no longer on Bash"
+        );
+        assert_eq!(r.narrowed[0].rtk_hook.as_ref(), Some(&rtk));
+        // Surgical uninstall (the file changed since): RTK's object comes back whole.
+        uninstall(&mut s, &r.narrowed).unwrap();
+        assert_eq!(s, original);
+        // A state written before `rtk_hook` existed still deserializes.
+        let old: Narrowing = serde_json::from_value(json!({
+            "event": "PreToolUse", "original_matcher": "Bash", "new_matcher": null,
+            "rtk_command": "rtk hook claude"
+        }))
+        .unwrap();
+        assert_eq!(old.rtk_hook, None);
     }
 
     #[test]

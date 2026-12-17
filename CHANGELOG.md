@@ -5,6 +5,24 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Contract tests against the real RTK (`crates/rma-hook/tests/rtk_contract.rs`,
+  `crates/rma-daemon/tests/rtk_history_contract.rs`): the shape of `rtk hook claude`'s
+  output, `allow` from user and project rules, chains, ask/deny on the original command,
+  bypass mode, no output for commands RTK doesn't rewrite, env prefixes, and the
+  history.db columns rma reads. Skipped without `rtk`; `RMA_REQUIRE_RTK=1` makes that a
+  failure. A weekly workflow (`rtk-contract.yml`) runs them against RTK's develop branch.
+
+### Fixed
+- A deny or ask rule written for RTK's rewritten command (`Bash(rtk git *)`) no longer
+  gets lost. RTK checks those rules against the original command only (rtk-ai/rtk#4646);
+  rma's wrap, or its `allow` in auto mode, then hid the rewritten form from them. rma now
+  leaves such calls alone (`rma gain`: `rule-on-rewrite`).
+- `rma init --global` recognises RTK's hook in the forms proposed upstream (rtk-ai/rtk
+  #2577, #3483): a quoted path, `rtk.exe` with backslashes, and `"command": "rtk"` with
+  `"args": ["hook", "claude"]`. Before, it missed them and both hooks ran on Bash.
+  Uninstall restores RTK's hook object as it was (`args`, `timeout`, …).
+
 ## [0.2.11] - 2026-12-17
 
 ### Added

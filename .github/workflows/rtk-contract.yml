@@ -1,0 +1,36 @@
+name: RTK contract
+
+# The behaviour of `rtk hook claude` and RTK's history.db that rma builds on
+# (crates/rma-hook/tests/rtk_contract.rs, crates/rma-daemon/tests/rtk_history_contract.rs),
+# checked weekly against RTK's develop branch, so an upstream change shows up before a
+# release does. A failure names the assumption and the upstream issue to look at.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: install rtk-oss from develop
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/develop/install.sh | RTK_EDITION=oss sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: rtk --version
+      - name: contract tests
+        env:
+          RMA_REQUIRE_RTK: "1"
+        run: >
+          cargo test --locked
+          -p rtk-mult-agent-hook --test rtk_contract
+          -p rtk-mult-agent-daemon --test rtk_history_contract
+          -- --nocapture

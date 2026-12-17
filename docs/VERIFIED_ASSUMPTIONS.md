@@ -143,6 +143,22 @@ Probed with `rtk hook claude` against a scratch project's `.claude/settings.json
 - `tail -n 5 f` with `Bash(tail *)` → `allow`, rewritten to `rtk read f --tail-lines 5`:
   RTK matches rules against the **original** command, not its rewrite.
 
+### Rules on the rewritten command [PROBE] (rtk 1.3.0, 2026-12-17)
+
+Pinned by `crates/rma-hook/tests/rtk_contract.rs`. With an allow rule for `git status`:
+
+| extra rule | RTK's answer for `git status` |
+|---|---|
+| ask `Bash(git status*)` (original form) | rewrite, no decision |
+| ask `Bash(rtk git *)` (rewritten form) | rewrite + `allow` (rtk-ai/rtk#4646) |
+| deny `Bash(git status*)` | no output |
+
+RTK reads rules from `$CLAUDE_CONFIG_DIR/settings.json` and the project's
+`.claude/settings.json` and `.claude/settings.local.json`. Under `bypassPermissions` it
+rewrites without a decision. An env prefix is kept (`FOO=1 rtk git status`) and leaves the
+call undecided even with a rule for `git status`. rma checks deny/ask rules against the
+rewritten form itself before wrapping or allowing (ledger note `rule-on-rewrite`).
+
 ### Auto mode and rewrites (rtk-ai/rtk#4627) [PROBE] (Claude Code 2.1.350, 2026-12-17)
 `scripts/probe-4627.sh` (haiku and sonnet, 2–3 rounds per mode). The debug log
 (`--debug-file`) marks each local classifier request with `classifier_request_started`,

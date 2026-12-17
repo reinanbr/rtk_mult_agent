@@ -85,8 +85,10 @@ Reproductions in these issues were not verified unless noted.
   (hook registered without shell wrapper / absolute path: `is_rtk_hook`), #4450/#4786/
   #5021 (permission lexer changes), #5113/#5079/#5080/#5117/#4493 (rewrites of
   compounds), #4909/#4375/#2615 (history.db creation, tracking opt-out, retention).
-  To do: tests for bypass with no decision, ask rules on rewritten commands, absolute
-  hook path; a contract test for the `commands` columns rma reads.
+  Covered by contract tests against the real rtk (v0.2.12): bypass with no decision,
+  ask/deny on original and rewritten commands (rma now checks the rewritten form itself),
+  hook paths and the `args` form in `is_rtk_hook`, the `commands` columns. Weekly run
+  against RTK develop: `.github/workflows/rtk-contract.yml`.
 - **RTK bugs that touch rma:** #3764 (assignment prefixed with `rtk`), #5090/#3644
   (backslash-newline and heredocs), #1347 (pipe target without rule → ask), #3431/#2915
   (concurrent tee/curl writes, multi-agent), #3339/#2805 (`rtk gain` over-counts).

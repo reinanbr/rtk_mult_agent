@@ -862,3 +862,59 @@ fn long_handback_denied_only_on_first_attempt() {
     };
     assert!(handle(p.as_bytes(), &ctx).stdout.is_empty());
 }
+
+/// RTK checks deny/ask rules against the original command only (rtk-ai/rtk#4646). A rule
+/// the user wrote for the rewritten form must not be defeated by rma's wrap or `allow`.
+#[test]
+fn ask_or_deny_rule_on_the_rewritten_form_blocks_wrap_and_allow() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = repo();
+    std::fs::create_dir(r.path().join(".claude")).unwrap();
+    let go = |rules: &str, mode: &str, rewrite: &str, original: &str| {
+        std::fs::write(r.path().join(".claude/settings.json"), rules).unwrap();
+        let cfg = cfg_with(fake_rtk(
+            dir.path(),
+            &rtk_rewrite(rewrite, Some("allow")),
+            0,
+        ));
+        let mut v: Value = serde_json::from_str(&pre(r.path(), original)).unwrap();
+        v["permission_mode"] = mode.into();
+        let rec = Recorder::default();
+        let out = run(&v.to_string(), &cfg, &rec);
+        let ops = rec.ops.borrow();
+        let Some(Op::LedgerPre(e)) = ops.last() else {
+            panic!("{ops:?}")
+        };
+        (updated_command(&out), e.note.clone())
+    };
+    let allow = r#""allow":["Bash(git status*)","Bash(git log *)"]"#;
+    for blocking in [
+        r#""ask":["Bash(rtk git *)"]"#,
+        r#""deny":["Bash(rtk git status)"]"#,
+        r#""ask":["Bash(rtk:*)"]"#,
+    ] {
+        let rules = format!(r#"{{"permissions":{{{allow},{blocking}}}}}"#);
+        let (cmd, note) = go(&rules, "default", "rtk git status", "git status");
+        assert_eq!(cmd, "rtk git status", "{blocking}: not wrapped");
+        assert_eq!(note.as_deref(), Some("rule-on-rewrite"), "{blocking}");
+    }
+    // Same rule, another rewritten command: unaffected.
+    let rules = format!(r#"{{"permissions":{{{allow},"ask":["Bash(rtk git status)"]}}}}"#);
+    let (cmd, note) = go(&rules, "default", "rtk git log -3", "git log -3");
+    assert!(cmd.contains("rma exec"), "{cmd} {note:?}");
+    // Auto mode, undecided rewrite that rma's own check would allow: left as Claude sent it.
+    std::fs::write(r.path().join(".claude/settings.json"), &rules).unwrap();
+    let cfg = cfg_with(fake_rtk(
+        dir.path(),
+        &rtk_rewrite("rtk git status", None),
+        0,
+    ));
+    let mut v: Value = serde_json::from_str(&pre(r.path(), "git status")).unwrap();
+    v["permission_mode"] = "auto".into();
+    let out = run(&v.to_string(), &cfg, &Recorder::default());
+    assert!(
+        out.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}

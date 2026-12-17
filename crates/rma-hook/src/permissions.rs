@@ -155,6 +155,23 @@ fn path_ok(arg: &str, project: &Path) -> bool {
     !path.components().any(|c| matches!(c, Prefix(_) | RootDir))
 }
 
+/// Does a deny or ask rule match a segment of `parsed` as written? Used on RTK's rewritten
+/// line (`rtk git status`): RTK checks those rules against the original command only
+/// (rtk-ai/rtk#4646), and once rma wraps the line in `rma exec …`, or answers `allow`,
+/// a rule written for the rewritten form would no longer apply.
+pub fn ask_or_deny_matches(parsed: &Parsed, rules: &Rules) -> bool {
+    let blocking: Vec<&str> = rules
+        .deny
+        .iter()
+        .chain(&rules.ask)
+        .filter_map(|r| bash_rule(r))
+        .collect();
+    parsed.segments.iter().any(|seg| {
+        let text = seg.words.join(" ");
+        blocking.iter().any(|c| allow_matches(c, &text))
+    })
+}
+
 /// May rma itself allow (and wrap) this read-only line? `cwd` must be inside `project`.
 pub fn own_allow(
     parsed: &Parsed,

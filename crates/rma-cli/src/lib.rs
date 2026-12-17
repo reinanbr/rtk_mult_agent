@@ -706,6 +706,7 @@ fn bypass_reason_text(note: &str) -> &'static str {
         "not-allowed" => "no allow rule covers them (rma caches only allowed calls)",
         "unsupported-syntax" => "$( ), subshells or { } groups it can't check",
         "no-rewrite" => "RTK left them unchanged",
+        "rule-on-rewrite" => "a deny/ask rule matches RTK's rewritten command (not cached)",
         "auto-unrewritten" => {
             "auto mode: RTK's rewrite skipped, no allow rule (each would cost a classifier request)"
         }
