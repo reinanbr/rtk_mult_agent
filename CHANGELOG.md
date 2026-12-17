@@ -5,6 +5,8 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.11] - 2026-12-17
+
 ### Added
 - Claude Code auto mode (rtk-ai/rtk#4627): `[rtk] auto_mode_rewrites = "allowed-only"`
   (default). A rewrite with no `permissionDecision` loses the server's review and costs a

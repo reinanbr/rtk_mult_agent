@@ -6,6 +6,7 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 
 | Version | Date | Bugs fixed | Area |
 |---|---|---|---|
+| [0.2.11](#0211--2026-12-17) | 2026-12-17 | 0 | (feature release: auto mode keeps only allowed rewrites, rtk-ai/rtk#4627) |
 | [0.2.10](#0210--2026-12-16) | 2026-12-16 | 2 | Windows permission tests, expanding arguments in own check |
 | [0.2.9](#029--2026-12-16) | 2026-12-16 | 1 | own permission check refused regex arguments |
 | [0.2.8](#028--2026-12-16) | 2026-12-16 | 1 | `rma gain` label for `unsupported-syntax` |
@@ -19,6 +20,11 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 | [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
 
 ---
+
+## 0.2.11 — 2026-12-17
+
+No bugs fixed. Auto mode keeps only allowed RTK rewrites (`e5973e7`, see CHANGELOG and the
+README section "Claude Code auto mode").
 
 ## 0.2.10 — 2026-12-16
 
