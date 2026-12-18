@@ -6,6 +6,7 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 
 | Version | Date | Bugs fixed | Area |
 |---|---|---|---|
+| [0.2.14](#0214--2026-12-18) | 2026-12-18 | 1 | peers channel not loaded from `--mcp-config` (found before release) |
 | [0.2.13](#0213--2026-12-17) | 2026-12-17 | 1 | proxy refused to start after an update |
 | [0.2.12](#0212--2026-12-17) | 2026-12-17 | 2 | rules on rewritten commands; RTK hook forms from upstream PRs |
 | [0.2.11](#0211--2026-12-17) | 2026-12-17 | 0 | (feature release: auto mode keeps only allowed rewrites, rtk-ai/rtk#4627) |
@@ -22,6 +23,17 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 | [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
 
 ---
+
+## 0.2.14 — 2026-12-18
+
+1. **`rma account run --channel` loaded no channel** (`c73be98`, fixed before release).
+   The peers server came through `--mcp-config`. Claude Code's
+   `--dangerously-load-development-channels server:rma-peers` doesn't count those, and
+   printed "no MCP server configured with that name". Found in the live test with an
+   interactive session in tmux. Messages still arrived in that run, so the warning is
+   misleading rather than fatal. Fixed: `rma account add`/`run` now register the server in
+   the account (`claude mcp add --scope user`); `default` keeps `--mcp-config`, because rma
+   doesn't edit the user's own `~/.claude.json`.
 
 ## 0.2.13 — 2026-12-17
 

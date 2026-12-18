@@ -5,6 +5,8 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.14] - 2026-12-18
+
 ### Added
 - `rma account`: several Claude accounts on one machine, one per terminal. Each account is
   a `CLAUDE_CONFIG_DIR` with its own sign-in. Settings, instructions, agents, skills,
