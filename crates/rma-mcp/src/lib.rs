@@ -9,6 +9,8 @@
 //! Tools: `rma_map`, `rma_deps_map` (M7), `rma_board_post`, `rma_board_query`, `rma_handoff`, `rma_recall`,
 //! `rma_budget`, `rma_bulk_read` (shared cache in front of `rtk bulk-read`).
 
+pub mod peers;
+
 use rma_core::protocol::{
     b64, unb64, BoardEntry, BoardPost, BoardQuery, CacheBegin, CacheEnd, CacheReply, Op,
 };

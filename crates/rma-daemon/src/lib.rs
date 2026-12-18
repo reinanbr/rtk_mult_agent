@@ -500,6 +500,22 @@ async fn dispatch(op: Op, state: &Arc<State>, conn: &mut Conn) -> (Response, boo
         Op::ProxyUsage(u) => respond(blocking(move || lock(&st.store).proxy_usage(&u)).await),
         Op::ProxyGain(q) => respond(blocking(move || lock(&st.store).proxy_gain(&q)).await),
         Op::ReadCheck(r) => respond(Ok(lock(&st.cache).read_check(&r))),
+        Op::PeerBeat(b) => respond(blocking(move || lock(&st.store).peer_beat(&b, now_ms())).await),
+        Op::PeerBye { pid } => respond(blocking(move || lock(&st.store).peer_bye(pid)).await),
+        Op::PeerList => respond(blocking(move || lock(&st.store).peer_list(now_ms())).await),
+        Op::MsgSend(mut m) => respond(
+            blocking(move || {
+                // Peers may run under different accounts and repos: never relay secrets.
+                let (text, redacted) = rma_core::redact::redact(&m.text);
+                m.text = text;
+                let to = lock(&st.store).msg_send(&m, now_ms())?;
+                Ok(rma_core::protocol::MsgSent { to, redacted })
+            })
+            .await,
+        ),
+        Op::MsgFetch { pid } => {
+            respond(blocking(move || lock(&st.store).msg_fetch(pid, now_ms())).await)
+        }
         Op::ReadDelivered(r) => {
             lock(&st.cache).read_delivered(&r, now_ms());
             Response::ok(serde_json::Value::Null)

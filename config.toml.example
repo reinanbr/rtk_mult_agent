@@ -170,3 +170,13 @@ main = false
 # One line with branch, working-tree state and top-level layout when no map is injected
 # (saves the `git status` / `ls` an agent would run to orient itself).
 orientation = true
+
+[peers]
+# Messages between Claude Code sessions on this machine, one account each or not
+# (`rma account`, `rma send`, MCP tools rma_peers / rma_send / rma_inbox; docs/ACCOUNTS.md).
+# Hooks hand waiting messages to the agent on its next prompt or tool call.
+enabled = true
+# `rma account run` loads the peers MCP server as a development channel: messages then
+# arrive at once, even in an idle session. Claude Code asks to confirm development
+# channels at startup; Team/Enterprise orgs must allow channels. Same as `run --channel`.
+channel = false

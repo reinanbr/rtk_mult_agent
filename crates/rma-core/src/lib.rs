@@ -12,6 +12,7 @@ pub mod cmdline;
 pub mod config;
 pub mod paths;
 pub mod payload;
+pub mod peers;
 pub mod protocol;
 pub mod redact;
 pub mod transport;

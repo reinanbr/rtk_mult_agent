@@ -5,6 +5,21 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `rma account`: several Claude accounts on one machine, one per terminal. Each account is
+  a `CLAUDE_CONFIG_DIR` with its own sign-in. Settings, instructions, agents, skills,
+  plugins and project memory are linked from `~/.claude`. `add`, `list`, `run`, `env`,
+  `path`, `remove`. See docs/ACCOUNTS.md.
+- Peers: Claude Code sessions message each other, whatever account each uses.
+  `rma mcp --peers` (tools `rma_peers`, `rma_send`, `rma_inbox`), `rma peers`,
+  `rma send`. Delivery by channel notification (`rma account run --channel`, at once) or
+  by hook (next prompt or tool call). New `[peers]` config section.
+
+### Changed
+- Daemon protocol v5, database schema v8 (tables `peers`, `messages`). A running older
+  daemon is replaced on the next hook, as before.
+- Settings writes follow a symlinked `settings.json` instead of replacing the link.
+
 ## [0.2.13] - 2026-12-17
 
 ### Fixed

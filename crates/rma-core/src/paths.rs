@@ -113,6 +113,11 @@ pub fn socket_dir_is_private(sock: &Path) -> bool {
 }
 
 /// Repo maps shared by every session on the same repo state (`rma_map::build_shared`).
+/// `rma account` config dirs (each one is a `CLAUDE_CONFIG_DIR`).
+pub fn accounts_dir() -> PathBuf {
+    data_dir().join("accounts")
+}
+
 pub fn maps_dir() -> PathBuf {
     data_dir().join("maps")
 }

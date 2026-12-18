@@ -1,5 +1,6 @@
 //! `rtk_mult_agent` / `rma` command line.
 
+pub mod account;
 pub mod install;
 pub mod proxy_cmd;
 pub mod settings;
@@ -147,7 +148,27 @@ enum Cmd {
         api: Option<String>,
     },
     /// Stdio MCP server (register with: claude mcp add rma -- rtk_mult_agent mcp).
-    Mcp,
+    Mcp {
+        /// Serve only the peer tools (rma_peers, rma_send, rma_inbox) and keep this Claude
+        /// Code process listed as a peer. `rma account run` adds it on its own; for plain
+        /// `claude`: claude mcp add rma-peers -- rma mcp --peers
+        #[arg(long)]
+        peers: bool,
+    },
+    /// Several Claude accounts on one machine, one per terminal (see docs/ACCOUNTS.md).
+    Account {
+        #[command(subcommand)]
+        action: account::AccountAction,
+    },
+    /// Claude Code sessions on this machine that can message each other (any account).
+    Peers {
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
+    /// Send a message to Claude Code sessions: a peer id (`work:1234`), an account name,
+    /// a pid or `*`. It reaches the agent on its next prompt or tool call (at once with
+    /// `rma account run --channel`).
+    Send { to: String, text: Vec<String> },
     /// Per-agent tool-output spend against the [budgets] limits (F3).
     Budget {
         #[arg(long)]
@@ -320,11 +341,19 @@ fn run(cli: Cli) -> Result<i32> {
             print!("{}", m.text);
             Ok(0)
         }
-        Cmd::Mcp => {
+        Cmd::Mcp { peers: true } => {
+            let cfg = Config::load_or_default();
+            rma_mcp::peers::serve(cfg, std::io::stdin().lock(), Box::new(std::io::stdout()))?;
+            Ok(0)
+        }
+        Cmd::Mcp { peers: false } => {
             let cfg = Config::load_or_default();
             rma_mcp::serve(cfg, std::io::stdin().lock(), std::io::stdout().lock())?;
             Ok(0)
         }
+        Cmd::Account { action } => account::run(action),
+        Cmd::Peers { format } => peers(format),
+        Cmd::Send { to, text } => send(&to, &text.join(" ")),
         Cmd::Sessions { project } => sessions(project),
         Cmd::Restore { session, project } => restore(session, project),
         Cmd::Daemon { action } => daemon(action),
@@ -1179,6 +1208,57 @@ fn doctor() -> Result<i32> {
         }
     );
     Ok(if problems == 0 { 0 } else { 1 })
+}
+
+fn daemon_request(op: Op) -> Result<serde_json::Value> {
+    let cfg = Config::load_or_default();
+    let mut conn =
+        rma_hook::daemon::connect(&cfg).context("the rtk_mult_agent daemon is not reachable")?;
+    let r = conn.request(op)?;
+    if !r.ok {
+        anyhow::bail!(r.error.unwrap_or_else(|| "daemon error".into()));
+    }
+    Ok(r.data)
+}
+
+fn peers(format: Format) -> Result<i32> {
+    let list = daemon_request(Op::PeerList)?;
+    if format == Format::Json {
+        println!("{}", serde_json::to_string_pretty(&list)?);
+        return Ok(0);
+    }
+    let list: Vec<rma_core::protocol::Peer> = serde_json::from_value(list)?;
+    let me = std::env::var("CLAUDE_PID")
+        .ok()
+        .and_then(|p| p.parse().ok());
+    println!("{}", rma_mcp::peers::render_peers(&list, me));
+    Ok(0)
+}
+
+fn send(to: &str, text: &str) -> Result<i32> {
+    if text.trim().is_empty() {
+        anyhow::bail!("nothing to send");
+    }
+    // From inside a Claude Code session (its Bash tool) the sender is that session.
+    let from_pid = std::env::var("CLAUDE_PID")
+        .ok()
+        .and_then(|p| p.parse().ok());
+    let sent: rma_core::protocol::MsgSent =
+        serde_json::from_value(daemon_request(Op::MsgSend(rma_core::protocol::MsgSend {
+            from_pid,
+            to: to.into(),
+            text: text.into(),
+        }))?)?;
+    match rma_mcp::peers::sent_line(&sent, to) {
+        Ok(line) => {
+            println!("{line}");
+            Ok(0)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            Ok(1)
+        }
+    }
 }
 
 #[cfg(test)]

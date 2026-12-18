@@ -70,53 +70,61 @@ pub fn handle(stdin: &[u8], ctx: &Ctx) -> HookOutput {
         // Best effort, silent: a failed copy must never affect the agent.
         let _ = checkpoint::on_event(&p, &ctx.cfg.checkpoint.dir, now_ms());
     }
+    let out = route(stdin, &p, ctx);
+    match p.event() {
+        "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure" => with_inbox(out, &p, ctx),
+        _ => out,
+    }
+}
+
+fn route(stdin: &[u8], p: &HookPayload, ctx: &Ctx) -> HookOutput {
     match (p.event(), p.tool()) {
         ("PreToolUse", "Bash") => {
-            let b = budget(&p, ctx, false);
+            let b = budget(p, ctx, false);
             if let Some(deny) = hard_deny(&b, ctx) {
                 return deny;
             }
-            pre_bash(stdin, &p, ctx)
+            pre_bash(stdin, p, ctx)
         }
         ("PostToolUse" | "PostToolUseFailure", "Bash") => {
-            post_bash(&p, ctx);
-            post_budget(&p, ctx)
+            post_bash(p, ctx);
+            post_budget(p, ctx)
         }
         ("PreToolUse", "Edit" | "Write" | "NotebookEdit") => {
-            if let Some(w) = edit_writer(&p) {
+            if let Some(w) = edit_writer(p) {
                 ctx.sink.send(Op::WriterBegin(w));
             }
             HookOutput::default()
         }
         ("PostToolUse" | "PostToolUseFailure", "Edit" | "Write" | "NotebookEdit") => {
-            if let Some(w) = edit_writer(&p) {
+            if let Some(w) = edit_writer(p) {
                 ctx.sink.send(Op::WriterEnd(w));
             }
             HookOutput::default()
         }
         ("PreToolUse", "Read") => {
-            let b = budget(&p, ctx, false);
+            let b = budget(p, ctx, false);
             if let Some(deny) = hard_deny(&b, ctx) {
                 return deny;
             }
             // Adaptive intensity: past a soft limit, read dedup is on for this agent.
             if ctx.cfg.cache.read_dedup || b.level >= Level::Soft {
-                pre_read(&p, ctx)
+                pre_read(p, ctx)
             } else {
                 HookOutput::default()
             }
         }
         ("PostToolUse" | "PostToolUseFailure", "Read") => {
             if ctx.cfg.cache.read_dedup || ctx.cfg.budgets.any() {
-                if let Some(r) = read_event(&p).filter(|_| p.event() == "PostToolUse") {
+                if let Some(r) = read_event(p).filter(|_| p.event() == "PostToolUse") {
                     ctx.sink.send(Op::ReadDelivered(r));
                 }
             }
-            ledger_post(&p, ctx, None);
-            post_budget(&p, ctx)
+            ledger_post(p, ctx, None);
+            post_budget(p, ctx)
         }
         ("PreCompact", _) => {
-            compacted(&p, ctx);
+            compacted(p, ctx);
             HookOutput::default()
         }
         ("SessionStart", _) => {
@@ -124,25 +132,82 @@ pub fn handle(stdin: &[u8], ctx: &Ctx) -> HookOutput {
                 p.source.as_deref(),
                 Some("compact" | "clear" | "resume" | "fork")
             ) {
-                compacted(&p, ctx);
+                compacted(p, ctx);
             }
-            start_context(
-                &p,
-                ctx,
-                "SessionStart",
-                ctx.cfg.map.inject == MapInject::All,
-            )
+            start_context(p, ctx, "SessionStart", ctx.cfg.map.inject == MapInject::All)
         }
         ("SubagentStart", _) => start_context(
-            &p,
+            p,
             ctx,
             "SubagentStart",
             ctx.cfg.map.inject != MapInject::Off,
         ),
-        ("SubagentStop", _) => subagent_stop(&p, ctx),
-        ("PreToolUse", "SubagentHandback") => handback(&p, ctx),
+        ("SubagentStop", _) => subagent_stop(p, ctx),
+        ("PreToolUse", "SubagentHandback") => handback(p, ctx),
         _ => HookOutput::default(),
     }
+}
+
+/// Marker of a Claude Code process whose `rma mcp --peers` server is running: the hook
+/// only asks the daemon for messages when it exists (one `stat` otherwise).
+pub fn peer_marker(pid: u32) -> PathBuf {
+    rma_core::paths::runtime_dir()
+        .join("peers")
+        .join(pid.to_string())
+}
+
+/// Messages other sessions sent to this one, as added context for the main agent.
+fn with_inbox(out: HookOutput, p: &HookPayload, ctx: &Ctx) -> HookOutput {
+    if !ctx.cfg.peers.enabled || p.agent_id.is_some() || out.code != 0 {
+        return out;
+    }
+    match rma_core::peers::claude_pid(None).filter(|&pid| peer_marker(pid).exists()) {
+        Some(pid) => inbox_for(out, p, ctx, pid),
+        None => out,
+    }
+}
+
+/// [`with_inbox`] once the peer is known.
+pub fn inbox_for(out: HookOutput, p: &HookPayload, ctx: &Ctx, pid: u32) -> HookOutput {
+    // Only fetch (which marks messages delivered) when the output can carry them.
+    let mut v: Value = if out.stdout.is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_slice(&out.stdout) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => return out,
+        }
+    };
+    let msgs: Vec<rma_core::protocol::Msg> = ctx
+        .sink
+        .send(Op::MsgFetch { pid })
+        .filter(|r| r.ok)
+        .and_then(|r| serde_json::from_value(r.data).ok())
+        .unwrap_or_default();
+    if msgs.is_empty() {
+        return out;
+    }
+    add_context(&mut v, p.event(), &rma_core::peers::format_inbox(&msgs));
+    HookOutput {
+        stdout: serde_json::to_vec(&v).unwrap_or_default(),
+        ..out
+    }
+}
+
+/// Appends `text` to `hookSpecificOutput.additionalContext` of a hook's JSON output.
+pub fn add_context(v: &mut Value, event: &str, text: &str) {
+    let hso = &mut v["hookSpecificOutput"];
+    if !hso.is_object() {
+        *hso = serde_json::json!({});
+    }
+    if hso.get("hookEventName").is_none() {
+        hso["hookEventName"] = Value::from(event);
+    }
+    let joined = match hso.get("additionalContext").and_then(Value::as_str) {
+        Some(prev) if !prev.is_empty() => format!("{prev}\n{text}"),
+        _ => text.to_string(),
+    };
+    hso["additionalContext"] = Value::from(joined);
 }
 
 fn json_out(v: Value) -> HookOutput {

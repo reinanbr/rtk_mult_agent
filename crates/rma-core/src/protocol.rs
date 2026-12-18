@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Request {
@@ -68,7 +68,78 @@ pub enum Op {
     ProxyUsage(ProxyUsage),
     /// Real usage per agent (`gain --usage`). Reply data: `Vec<`[`UsageGain`]`>`.
     ProxyGain(GainQuery),
+    /// A Claude Code process (one terminal, any account) is alive. Sent every few seconds
+    /// by its `rma mcp --peers` server. Reply data: [`Peer`].
+    PeerBeat(PeerBeat),
+    /// The peer left (its MCP server's stdin closed).
+    PeerBye {
+        pid: u32,
+    },
+    /// Live peers, oldest first. Reply data: `Vec<`[`Peer`]`>`.
+    PeerList,
+    /// Message to other peers. Reply data: [`MsgSent`].
+    MsgSend(MsgSend),
+    /// Undelivered messages for this peer, oldest first, marked delivered.
+    /// Reply data: `Vec<`[`Msg`]`>`.
+    MsgFetch {
+        pid: u32,
+    },
     Shutdown,
+}
+
+/// How long after its last beat a peer counts as gone.
+pub const PEER_TTL_MS: i64 = 30_000;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PeerBeat {
+    /// The Claude Code process (`$CLAUDE_PID`, else the MCP server's parent). Stable across
+    /// `/clear`, unlike the session id.
+    pub pid: u32,
+    pub session_id: Option<String>,
+    /// `rma account` name (`default` for `~/.claude`).
+    pub account: String,
+    pub cwd: Option<String>,
+    /// True when messages reach this peer as channel notifications (its MCP server pushes
+    /// them); false when they wait for its next hook or `rma_inbox` call.
+    pub push: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Peer {
+    /// Address: `<account>:<pid>`.
+    pub id: String,
+    pub pid: u32,
+    pub session_id: Option<String>,
+    pub account: String,
+    pub cwd: Option<String>,
+    pub push: bool,
+    pub started_ms: i64,
+    pub last_seen_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MsgSend {
+    /// Sender's pid; `None` for a person (`rma send`).
+    pub from_pid: Option<u32>,
+    /// `*`/`all`, an account name, a peer id (`work:1234`), a pid, or a session id prefix.
+    pub to: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MsgSent {
+    /// Recipient peer ids.
+    pub to: Vec<String>,
+    pub redacted: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Msg {
+    pub id: i64,
+    pub ts_ms: i64,
+    /// Sender's peer id, or `you` for a person at a terminal.
+    pub from: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -407,7 +478,7 @@ mod tests {
     fn request_round_trip_is_flat_json() {
         let req = Request::new(Op::Ping);
         let line = serde_json::to_string(&req).unwrap();
-        assert_eq!(line, r#"{"v":4,"op":"ping"}"#);
+        assert_eq!(line, r#"{"v":5,"op":"ping"}"#);
         assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), req);
     }
 

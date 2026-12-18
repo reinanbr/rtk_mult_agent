@@ -19,6 +19,30 @@ pub struct Config {
     pub deps: DepsConfig,
     pub proxy: ProxyConfig,
     pub guidance: GuidanceConfig,
+    pub peers: PeersConfig,
+}
+
+/// Messages between Claude Code sessions on this machine, whatever account each one uses
+/// (`rma account`, `rma mcp --peers`, docs/ACCOUNTS.md).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PeersConfig {
+    /// Hooks deliver waiting messages (on the next prompt or tool call) to sessions whose
+    /// MCP server does not push them.
+    pub enabled: bool,
+    /// `rma account run` starts Claude Code with the peers MCP server as a development
+    /// channel, so messages arrive at once, even in an idle session. Claude Code asks to
+    /// confirm development channels; Team/Enterprise orgs must allow channels.
+    pub channel: bool,
+}
+
+impl Default for PeersConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            channel: false,
+        }
+    }
 }
 
 /// Short notes injected when an agent starts, aimed at the two largest costs in

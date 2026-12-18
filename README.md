@@ -331,6 +331,9 @@ rma map                     # shared repo map
 rma sessions / rma restore  # session checkpoints, if [checkpoint] is enabled
 rma uninstall               # restore the settings file
 claude mcp add rma -- rma mcp   # optional MCP tools: map, dependency API maps, findings board, handoff, recall, cached bulk-read
+rma account add work        # several Claude accounts, one per terminal (docs/ACCOUNTS.md)
+rma account run work        # Claude Code as "work", able to message the other sessions
+rma peers / rma send ID MSG # sessions on this machine (any account) and messages to them
 rma proxy start             # optional API proxy (see [proxy] in config.toml.example), then:
 export ANTHROPIC_BASE_URL=$(rma proxy env | cut -d= -f2)
 rma gain --usage            # real API usage per session and agent, from the proxy

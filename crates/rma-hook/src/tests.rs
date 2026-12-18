@@ -918,3 +918,50 @@ fn ask_or_deny_rule_on_the_rewritten_form_blocks_wrap_and_allow() {
         String::from_utf8_lossy(&out.stdout)
     );
 }
+
+#[test]
+fn inbox_merges_into_existing_context_and_skips_subagents() {
+    struct Inbox;
+    impl Sink for Inbox {
+        fn send(&self, op: Op) -> Option<Response> {
+            match op {
+                Op::MsgFetch { pid: 7 } => Some(Response::ok(serde_json::json!([
+                    { "id": 1, "ts_ms": 0, "from": "work:9", "text": "tests pass on main" }
+                ]))),
+                _ => Some(Response::ok(Value::Null)),
+            }
+        }
+    }
+    let cfg = Config::default();
+    let ctx = Ctx {
+        cfg: &cfg,
+        sink: &Inbox,
+        rma_bin: PathBuf::from("rma"),
+    };
+    let p: HookPayload = serde_json::from_value(serde_json::json!({
+        "session_id": "s", "hook_event_name": "PostToolUse", "tool_name": "Bash"
+    }))
+    .unwrap();
+    let prior = HookOutput {
+        stdout: br#"{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"budget"}}"#.to_vec(),
+        ..Default::default()
+    };
+    let out = crate::inbox_for(prior, &p, &ctx, 7);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let c = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(c.starts_with("budget\n[rma] Messages"), "{c}");
+    assert!(c.contains("from work:9: tests pass on main"));
+
+    // Nothing waiting: output untouched.
+    let out = crate::inbox_for(HookOutput::default(), &p, &ctx, 8);
+    assert_eq!(out, HookOutput::default());
+
+    // Unparseable prior output is never rewritten (and nothing is fetched).
+    let raw = HookOutput {
+        stdout: b"plain".to_vec(),
+        ..Default::default()
+    };
+    assert_eq!(crate::inbox_for(raw, &p, &ctx, 7).stdout, b"plain");
+}

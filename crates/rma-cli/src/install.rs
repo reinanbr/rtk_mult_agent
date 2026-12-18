@@ -111,6 +111,10 @@ fn render(v: &Value) -> Result<String> {
 }
 
 fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    // `rma account` dirs link settings.json to ~/.claude: write through the link, or the
+    // rename would turn it into this account's own copy.
+    let resolved = std::fs::canonicalize(path).ok();
+    let path = resolved.as_deref().unwrap_or(path);
     let dir = path.parent().context("settings path has no parent")?;
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(

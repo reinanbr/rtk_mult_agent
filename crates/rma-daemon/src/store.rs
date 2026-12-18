@@ -5,7 +5,8 @@
 use anyhow::{Context, Result};
 use rma_core::budget::Spent;
 use rma_core::protocol::{
-    AgentGain, Attribution, GainQuery, LedgerPost, LedgerPre, ProxyUsage, UsageGain,
+    AgentGain, Attribution, GainQuery, LedgerPost, LedgerPre, Msg, MsgSend, Peer, PeerBeat,
+    ProxyUsage, UsageGain, PEER_TTL_MS,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
@@ -21,7 +22,7 @@ fn repo_of(cwd: Option<&str>) -> Option<String> {
     Some(root.canonicalize().unwrap_or(root).display().to_string())
 }
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 pub struct Store {
     conn: Connection,
@@ -196,6 +197,31 @@ impl Store {
                 PRAGMA user_version = 7;",
             )?;
         }
+        if version < 8 {
+            // Peers (one row per Claude Code process, any account) and their messages.
+            self.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS peers (
+                    pid          INTEGER PRIMARY KEY,
+                    session_id   TEXT,
+                    account      TEXT    NOT NULL,
+                    cwd          TEXT,
+                    push         INTEGER NOT NULL,
+                    started_ms   INTEGER NOT NULL,
+                    last_seen_ms INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS messages (
+                    id           INTEGER PRIMARY KEY,
+                    ts_ms        INTEGER NOT NULL,
+                    to_pid       INTEGER NOT NULL,
+                    to_started   INTEGER NOT NULL,
+                    sender       TEXT    NOT NULL,
+                    text         TEXT    NOT NULL,
+                    delivered_ms INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS messages_to ON messages (to_pid, delivered_ms);
+                PRAGMA user_version = 8;",
+            )?;
+        }
         Ok(())
     }
 
@@ -263,6 +289,174 @@ impl Store {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+// ---------------------------------------------------------------- peers
+
+const PEER_COLS: &str = "pid, session_id, account, cwd, push, started_ms, last_seen_ms";
+
+fn peer_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Peer> {
+    let pid: u32 = r.get(0)?;
+    let account: String = r.get(2)?;
+    Ok(Peer {
+        id: format!("{account}:{pid}"),
+        pid,
+        session_id: r.get(1)?,
+        account,
+        cwd: r.get(3)?,
+        push: r.get(4)?,
+        started_ms: r.get(5)?,
+        last_seen_ms: r.get(6)?,
+    })
+}
+
+impl Store {
+    /// Upsert a live peer. A pid seen again after its TTL is a new process (pid reuse):
+    /// it gets a new `started_ms`, so messages queued for the old one are not delivered.
+    pub fn peer_beat(&self, b: &PeerBeat, now_ms: i64) -> Result<Peer> {
+        self.conn.execute(
+            "INSERT INTO peers (pid, session_id, account, cwd, push, started_ms, last_seen_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT (pid) DO UPDATE SET
+               session_id = COALESCE(excluded.session_id, peers.session_id),
+               account = excluded.account,
+               cwd = COALESCE(excluded.cwd, peers.cwd),
+               push = excluded.push,
+               started_ms = CASE WHEN peers.last_seen_ms < ?7 OR peers.account <> excluded.account
+                                 THEN excluded.started_ms ELSE peers.started_ms END,
+               last_seen_ms = excluded.last_seen_ms",
+            params![
+                b.pid,
+                b.session_id,
+                b.account,
+                b.cwd,
+                b.push,
+                now_ms,
+                now_ms - PEER_TTL_MS
+            ],
+        )?;
+        Ok(self.conn.query_row(
+            &format!("SELECT {PEER_COLS} FROM peers WHERE pid = ?1"),
+            [b.pid],
+            peer_row,
+        )?)
+    }
+
+    pub fn peer_bye(&self, pid: u32) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM peers WHERE pid = ?1", [pid])?;
+        Ok(())
+    }
+
+    /// Live peers, oldest first. Also forgets dead peers and old messages.
+    pub fn peer_list(&self, now_ms: i64) -> Result<Vec<Peer>> {
+        self.conn.execute(
+            "DELETE FROM peers WHERE last_seen_ms < ?1",
+            [now_ms - PEER_TTL_MS],
+        )?;
+        self.conn.execute(
+            "DELETE FROM messages WHERE ts_ms < ?1",
+            [now_ms - MSG_KEEP_MS],
+        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {PEER_COLS} FROM peers ORDER BY started_ms, pid"
+        ))?;
+        let rows = stmt.query_map([], peer_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Queue `m` for every live peer that `m.to` names (never the sender itself).
+    pub fn msg_send(&self, m: &MsgSend, now_ms: i64) -> Result<Vec<String>> {
+        let peers = self.peer_list(now_ms)?;
+        let from = match m.from_pid {
+            Some(pid) => peers
+                .iter()
+                .find(|p| p.pid == pid)
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| format!("?:{pid}")),
+            None => "you".to_string(),
+        };
+        let to: Vec<&Peer> = resolve(&m.to, &peers)
+            .into_iter()
+            .filter(|p| Some(p.pid) != m.from_pid)
+            .collect();
+        for p in &to {
+            self.conn.execute(
+                "INSERT INTO messages (ts_ms, to_pid, to_started, sender, text)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![now_ms, p.pid, p.started_ms, from, m.text],
+            )?;
+        }
+        Ok(to.iter().map(|p| p.id.clone()).collect())
+    }
+
+    /// Undelivered messages for the current process behind `pid`, marked delivered.
+    pub fn msg_fetch(&self, pid: u32, now_ms: i64) -> Result<Vec<Msg>> {
+        let started: Option<i64> = self
+            .conn
+            .query_row("SELECT started_ms FROM peers WHERE pid = ?1", [pid], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(started) = started else {
+            return Ok(Vec::new());
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        let msgs: Vec<Msg> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, ts_ms, sender, text FROM messages
+                 WHERE to_pid = ?1 AND to_started = ?2 AND delivered_ms IS NULL
+                 ORDER BY id",
+            )?;
+            let rows = stmt.query_map(params![pid, started], |r| {
+                Ok(Msg {
+                    id: r.get(0)?,
+                    ts_ms: r.get(1)?,
+                    from: r.get(2)?,
+                    text: r.get(3)?,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if let Some(last) = msgs.last() {
+            tx.execute(
+                "UPDATE messages SET delivered_ms = ?1
+                 WHERE to_pid = ?2 AND to_started = ?3 AND delivered_ms IS NULL AND id <= ?4",
+                params![now_ms, pid, started, last.id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(msgs)
+    }
+}
+
+/// Undelivered messages are dropped after a day.
+const MSG_KEEP_MS: i64 = 86_400_000;
+
+/// Peers named by `to`: `*`/`all`, a peer id, a pid, an account, or a session id prefix
+/// (4+ characters). The first form that matches anything wins.
+pub fn resolve<'a>(to: &str, peers: &'a [Peer]) -> Vec<&'a Peer> {
+    let to = to.trim();
+    if to == "*" || to.eq_ignore_ascii_case("all") {
+        return peers.iter().collect();
+    }
+    let by =
+        |f: &dyn Fn(&Peer) -> bool| -> Vec<&'a Peer> { peers.iter().filter(|p| f(p)).collect() };
+    for found in [
+        by(&|p| p.id == to),
+        by(&|p| to.parse::<u32>() == Ok(p.pid)),
+        by(&|p| p.account == to),
+        if to.len() >= 4 {
+            by(&|p| p.session_id.as_deref().is_some_and(|s| s.starts_with(to)))
+        } else {
+            Vec::new()
+        },
+    ] {
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    Vec::new()
 }
 
 fn entry_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
@@ -1194,5 +1388,85 @@ mod tests {
             })
             .unwrap()
             .is_empty());
+    }
+
+    fn beat(pid: u32, account: &str) -> rma_core::protocol::PeerBeat {
+        rma_core::protocol::PeerBeat {
+            pid,
+            session_id: Some(format!("sess-{pid}")),
+            account: account.into(),
+            cwd: Some("/p".into()),
+            push: false,
+        }
+    }
+
+    fn msg(from: Option<u32>, to: &str) -> rma_core::protocol::MsgSend {
+        rma_core::protocol::MsgSend {
+            from_pid: from,
+            to: to.into(),
+            text: "hi".into(),
+        }
+    }
+
+    #[test]
+    fn peers_route_messages_across_accounts() {
+        let s = Store::open_in_memory().unwrap();
+        s.peer_beat(&beat(10, "work"), 1_000).unwrap();
+        s.peer_beat(&beat(20, "perso"), 1_000).unwrap();
+        s.peer_beat(&beat(21, "perso"), 1_000).unwrap();
+        let ids: Vec<_> = s
+            .peer_list(2_000)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids, ["work:10", "perso:20", "perso:21"]);
+
+        // By account: both sessions of it; never back to the sender.
+        assert_eq!(
+            s.msg_send(&msg(Some(10), "perso"), 2_000).unwrap(),
+            ["perso:20", "perso:21"]
+        );
+        assert_eq!(
+            s.msg_send(&msg(Some(20), "*"), 2_000).unwrap(),
+            ["work:10", "perso:21"]
+        );
+        assert_eq!(
+            s.msg_send(&msg(None, "perso:21"), 2_000).unwrap(),
+            ["perso:21"]
+        );
+        assert_eq!(
+            s.msg_send(&msg(None, "sess-1"), 2_000).unwrap(),
+            ["work:10"]
+        );
+        assert!(s.msg_send(&msg(None, "nobody"), 2_000).unwrap().is_empty());
+
+        let got = s.msg_fetch(21, 3_000).unwrap();
+        let from: Vec<_> = got.iter().map(|m| m.from.as_str()).collect();
+        assert_eq!(from, ["work:10", "perso:20", "you"]);
+        assert!(s.msg_fetch(21, 3_000).unwrap().is_empty(), "delivered once");
+    }
+
+    #[test]
+    fn dead_peers_vanish_and_a_reused_pid_gets_nothing_old() {
+        let s = Store::open_in_memory().unwrap();
+        s.peer_beat(&beat(10, "work"), 1_000).unwrap();
+        s.peer_beat(&beat(20, "perso"), 1_000).unwrap();
+        s.msg_send(&msg(Some(10), "perso"), 1_000).unwrap();
+        // perso:20 stops beating; work:10 keeps going.
+        s.peer_beat(&beat(10, "work"), 1_000 + PEER_TTL_MS).unwrap();
+        let ids: Vec<_> = s
+            .peer_list(2_000 + PEER_TTL_MS)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids, ["work:10"]);
+        // A new process with the same pid must not receive the old one's mail.
+        s.peer_beat(&beat(20, "perso"), 3_000 + PEER_TTL_MS)
+            .unwrap();
+        assert!(s.msg_fetch(20, 3_000 + PEER_TTL_MS).unwrap().is_empty());
+        s.peer_bye(10).unwrap();
+        assert_eq!(s.peer_list(3_000 + PEER_TTL_MS).unwrap().len(), 1);
     }
 }
