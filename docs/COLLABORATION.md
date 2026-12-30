@@ -1,0 +1,162 @@
+# Conversations with multiple agents
+
+Run `rma chat --agents claude,codex` after signing in to the two CLIs.
+Check the displayed providers before typing. A prompt can charge both accounts.
+The executable must come from this checkout while developing:
+
+```sh
+cargo build -p rtk-mult-agent --bin rma
+target/debug/rma chat --title "Cache design" --mode debate
+```
+
+Try these one line at a time:
+
+```text
+/debate Should we share cache entries across worktrees?
+/round
+/codex Which of Claude's objections has the strongest evidence?
+/summary
+/history
+/checkpoint design
+```
+
+Start another chat for an unrelated or confidential topic. A directed message
+selects who answers. Treat the conversation as shared with its participants.
+
+In a terminal you can type a correction during a response. It is stored
+for the next turn. A new `/ask`, `/reply`, `/debate` or `/AGENT` interrupts
+current work and redirects the conversation. Already completed messages stay
+in history. Use `/stop` to cancel without sending another prompt.
+
+## Scripts
+
+```sh
+rma chat send --agents claude,codex --json /debate "How should we test this?"
+rma chat send --session ID /round
+rma chat show -s ID from=codex round=2
+rma chat import web answer.txt -s ID --reply-to m0001 --origin "ChatGPT Web"
+```
+
+Use `--auto --rounds 3` on a new chat or on `send` to authorize automatic
+rounds. Each agent invocation may cost tokens. `--anonymize` persists for
+that conversation, including prompts exported after a restart. For sensitive
+text prefer interactive input, since script arguments can appear in shell
+history and process listings. Use `--agents` to select an explicit group.
+Omitting it selects enabled agents whose executables are installed, plus
+enabled manual participants. Resuming keeps the original participants.
+
+## Local history
+
+```sh
+rma chat list
+rma chat --resume                 # most recently updated
+rma chat --resume ID
+rma chat export ID --json --output review.json
+rma chat export ID --output review.md
+rma chat restore ID design      # prints the new ID
+rma chat delete ID --yes        # includes local checkpoints
+```
+
+Choose a private output directory outside version control. Export files are
+created exclusively. The default data location is
+`~/.local/share/rtk_mult_agent/chats/ID` on Linux, subject to the existing
+`RMA_HOME` and XDG overrides. Local history and exports are plaintext. Avoid
+placing the data directory inside a repository. Deletion leaves independent
+exports, restored copies and the CLIs' own records alone.
+
+## Architecture
+
+The CLI owns the terminal. The collaboration library routes messages, projects
+context for each recipient and invokes adapters. The existing peers mailbox
+addresses live Claude processes and expires messages. Hook checkpoints still
+restore Claude transcripts with `rma sessions` and `rma restore`. Conversation
+checkpoints live alongside the chat and include every participant.
+
+- `session.json` tracks the active run. The engine holds an OS lock while
+  coordinating agents. A separate lock protects short writes by other processes.
+- `messages.jsonl` keeps original contributions with local IDs, reply links,
+  recipients and round. `context.jsonl` records incremental changes. Incomplete
+  trailing lines are ignored after interruption and removed on the next append.
+- `context.md` and category files are derived views. Only the user can establish
+  facts and decisions. Agent notes remain attributed claims.
+- Each agent has its own delivery cursor, token counters and native session.
+  A checkpoint restore creates a new conversation and clears native session
+  references to prevent later messages leaking into the restored branch.
+- The [Claude Code CLI](https://code.claude.com/docs/en/headless) returns JSON
+  with a session ID. [Codex exec](https://developers.openai.com/codex/noninteractive/)
+  returns JSON Lines with a thread ID. Resume uses that specific ID. Both run
+  as separate processes. No ChatGPT Web login or cookie is used.
+
+## Data and permissions
+
+By default the broker sends text, including selected messages and context, to
+the configured CLIs. It does not attach the project tree. Keep agent access at
+`none` for sensitive discussions. Read access can expose files beyond this
+repository. A custom command is a trusted program running under your OS account.
+Only configure binaries you trust. The broker never interprets an agent reply
+as shell input. Treat suggestions, links and exported Markdown as untrusted.
+
+Secret detection is best effort. Optional pseudonyms replace common identifiers
+and configured words in prompts. The local lookup table and history still
+contain personal data. Use anonymization from the start of a new conversation.
+Changing the setting cannot retract earlier data. Provider retention, login,
+billing and model limits are controlled by each provider.
+
+## Commands
+
+Use `/mode NAME` to change how plain text is routed. The name is one of
+`independent`, `collaborative`, `debate`, `directed` or `moderator`.
+Independent gives each agent a separate turn. Collaborative lets later
+speakers read earlier replies. Debate freezes the input for each round.
+Directed requires a named recipient. Moderator adds a moderator turn each
+round. Choose a participating moderator in [config.toml.example](../config.toml.example).
+
+- `/all TEXT` requests one independent round. `/debate TEXT` starts a debate.
+  By default, `/round` approves the next round. After the configured maximum
+  it explicitly extends a debate by one, up to 20. A moderator can speak at
+  the end of the debate. `/summary` also invokes an agent.
+- `/claude TEXT`, `/codex TEXT`, `/ask codex m0002 TEXT` and `/reply m0002 TEXT`
+  select a speaker or reference a message. Use `/show m0002` to inspect one.
+- `/pause` waits for current work, `/stop` cancels it, `/resume` continues
+  or retries missing replies, and `/quit` leaves the chat. After a crash,
+  run `rma chat --resume ID` and check `/history` before retrying. The CLI
+  processes piped commands sequentially. Use a terminal for live interruption.
+- `/agents` shows providers and reported usage. `/history from=codex to=claude
+  round=2 type=critique` combines filters. Omit any filter or use `last=5`.
+- `/context`, `/pending`, `/consensus` and `/disagreements` show structured notes.
+  Agreements are attributed statements, not a vote. `/fact TEXT`,
+  `/hypothesis TEXT`, `/decide TEXT`, `/accept c1` and `/close c1 TEXT`
+  update the context. `/attach PATH` shares a single text file up to 256 KiB.
+- `/export review.json` or `/export review.md` writes a new file.
+  `/checkpoint NAME` snapshots the conversation. `/help` prints the guide.
+
+The broker sends unseen records when resuming. Lost or oversized native
+sessions restart from a snapshot. The snapshot uses a summary when available
+and lists older contributions by ID. The session token budget checks reported
+usage before each turn. Concurrent requests can exceed that threshold. Agents
+without usage reports, including manual imports, cannot supply an exact cost.
+
+## Manual and HTTP bridges
+
+For a one-off guest, use `rma chat prompt web -s ID -o question.md`. Inspect the
+file before sharing it. Save the external reply as UTF-8 and enter
+`/import web answer.txt` in the chat. Use `/round` to incorporate the reply.
+For recurring exchanges enable the manual agent in the example configuration,
+start with `--agents claude,codex,web` and paste each indicated outbox file into
+the same external conversation. `/prompt web` prints a self-contained snapshot.
+
+For an authorized local integration, run
+`rma chat serve -s ID --token-file /private/new-file`. The server binds to
+127.0.0.1 and prints the chosen port. Keep this process in a separate terminal.
+The new file contains a bearer token granting access to the entire history,
+including original personal data. Keep it outside the project. Use the
+`Authorization: Bearer TOKEN` header for every request.
+
+- `GET /v1/messages?after=m0003` returns newer records.
+- `GET /v1/prompt?agent=web` returns Markdown.
+- `POST /v1/messages` accepts JSON such as
+  `{"sender":"web","content":"A second hypothesis","reply_to":"m0001"}`.
+  Importing a reply does not start a paid turn.
+
+Stop the server with Ctrl+C to invalidate its token. Delete the token file
+afterwards. Stop the server before deleting its conversation.

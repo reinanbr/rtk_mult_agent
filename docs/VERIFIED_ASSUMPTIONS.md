@@ -295,3 +295,26 @@ Claude Code PreToolUse(Bash) ──▶ rma hook (only Bash rewriter)
 5. ~~Do subagent transcripts carry per-message `usage`?~~ **Answered in M5: yes** (see M5 checks).
 6. `PostCompact` / `SessionStart(compact)` inside a subagent: does it carry `agent_id`? (M2, for the "seen" reset)
 7. `SubagentHandback` path under auto mode (documented, not probed). Implemented (deny once per agent, M4) and unit-tested; still not probed live.
+
+## 8. Running agents without a terminal (`rma chat`)
+
+Probed on 2026-12-29 with Claude Code 2.1.358 and codex-cli 0.180.0 (ChatGPT login) [PROBE].
+
+- **Claude Code.** `claude -p --output-format json` reads the prompt on stdin and prints one
+  object: `result`, `session_id`, `is_error`, `usage` (this turn only; `input_tokens`
+  excludes cached tokens). `--resume ID` keeps the id. An unknown id: exit 1, stderr `No
+  conversation found with session ID`. `--safe-mode --tools "" --strict-mcp-config
+  --system-prompt …` leaves about 620 tokens of overhead.
+- **Codex.** `codex exec --json … -` prints JSONL: `thread.started` (`thread_id`),
+  `item.completed` (`agent_message`; `phase` is `commentary` or `final_answer`),
+  `turn.completed` (`usage`), `turn.failed`. `codex exec resume … ID -` continues it and has
+  no `--sandbox` flag (`-c sandbox_mode="read-only"` works on both). An unknown id: exit 1,
+  stderr `no rollout found for thread id`.
+- **Codex's `usage` is the thread's running total**, not the turn's: 9,515 input tokens,
+  then 19,061 after a second one-line turn. rma counts the difference.
+- **Codex's read-only sandbox reads the whole disk**: it printed a file outside its working
+  directory. With `shell_tool`, `unified_exec`, `code_mode_host` and `view_image` disabled it
+  could not read it by any tool. That is what `access = "none"` does.
+- Codex has about 9,400 tokens of overhead per turn, mostly cached.
+- A real debate (2 rounds and a moderator, one short question) used 6.1k input tokens for
+  Claude (Haiku) and 18.9k for Codex, and took about 30 s.

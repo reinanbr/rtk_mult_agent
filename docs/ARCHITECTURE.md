@@ -46,6 +46,7 @@ hook time.
 | `rma-cli` | bin `rtk_mult_agent` **and** short alias bin `rma` | `init/uninstall/doctor/status/gain/map/budget`, plus the hot-path subcommands `hook claude` and `exec` |
 | `rma-mcp` | lib, served by `rtk_mult_agent mcp` | stdio MCP server written from scratch (JSON-RPC 2.0), a client of `rmad`: map, findings board, handoff, recall, budget, cached `rtk bulk-read` |
 | `rma-proxy` | — | phase 2, design only |
+| `rma-collab` | lib, used by `rma chat` | conversations between the user and several agents: messages, shared context, adapters, rounds (§4g) |
 
 **Change from the brief:** `rma-hook` becomes a library used by the CLI binary instead of a
 separate tiny binary. Reasons: (a) the rewritten command `rma exec … -- rtk git status` is
@@ -276,6 +277,38 @@ repo. M7 adds only what doesn't depend on the repo.
   `rma map --api NAME|DIR`; the injected session map lists the related repos.
 - **Hit headers** say "another session's identical run" when the producer was another
   session (its agent names mean nothing to the reader).
+
+## 4g. Conversations with several agents (`rma chat`)
+
+Usage, storage layout and privacy: [COLLABORATION.md](COLLABORATION.md). Why it is built
+this way:
+
+- **Reused:** `rma_core::{config, paths, redact, transport::new_token}`, account dirs
+  (`[collaboration.agents.X] account`), the CLI's styling. **Not the daemon:** a
+  conversation is a foreground process, the daemon exits when idle, and its peer mailbox
+  drops messages after a day. **Not the hook checkpoints:** they copy one Claude session's
+  transcript; a conversation has several agents. Both features work as before.
+- **Files with a lock, not SQLite.** `messages.jsonl` and `context.jsonl` are append-only
+  and readable without rma. Appends hold an OS lock on `lock`; a line cut short by a crash
+  has no newline, so readers skip it and the next writer removes it. `engine.lock` lets
+  one process run the agents while others import answers.
+- **No loop is possible.** Agents speak only inside an operation the user started. A run
+  has `max_rounds` (never over 20), and an agent's question to another waits in the shared
+  context for the next round.
+- **Independence.** Round 1 shows nothing said after the question, also when an agent is
+  retried after the others answered. Independent mode withholds other agents' messages and
+  context entries without marking them delivered, so a later mode still sends them.
+- **Tokens.** Each agent keeps its own CLI session, and gets only undelivered messages and
+  context changes. A lost session, or one past `max_agent_tokens`, restarts from a
+  snapshot: open context, last summary, recent messages, ids of the older ones, which the
+  agent can ask for with a `need` note.
+- **Opinions aren't facts.** Agents record notes in a `<notes>` block. `fact` from an agent
+  is filed as an interpretation; the store refuses facts and decisions from anyone but the
+  user. A moderator's or summary's notes are ignored except questions.
+- **Untrusted replies.** Agents' text goes to the others inside tags it can't close, under
+  a rule to judge it and not obey it; it is never run as a command, and control characters
+  are removed before printing. Imported answers can't be signed as the user or as an agent
+  rma runs, nor be a summary (snapshots rely on those).
 
 ## 5. Failure model
 

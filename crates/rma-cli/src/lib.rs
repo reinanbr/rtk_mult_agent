@@ -1,6 +1,7 @@
 //! `rtk_mult_agent` / `rma` command line.
 
 pub mod account;
+pub mod chat;
 pub mod install;
 pub mod proxy_cmd;
 pub mod settings;
@@ -169,6 +170,18 @@ enum Cmd {
     /// a pid or `*`. It reaches the agent on its next prompt or tool call (at once with
     /// `rma account run --channel`).
     Send { to: String, text: Vec<String> },
+    /// One conversation with several agents (Claude Code, Codex, …): they answer you, and
+    /// read, question and answer each other. See docs/COLLABORATION.md.
+    #[command(args_conflicts_with_subcommands = true)]
+    Chat {
+        #[command(subcommand)]
+        action: Option<chat::ChatAction>,
+        #[command(flatten)]
+        opts: chat::StartOpts,
+        /// Continue a conversation: an id, a unique prefix, or nothing for the last one.
+        #[arg(long, value_name = "ID", num_args = 0..=1)]
+        resume: Option<Option<String>>,
+    },
     /// Per-agent tool-output spend against the [budgets] limits (F3).
     Budget {
         #[arg(long)]
@@ -352,6 +365,11 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Account { action } => account::run(action),
+        Cmd::Chat {
+            action,
+            opts,
+            resume,
+        } => chat::run(action, opts, resume),
         Cmd::Peers { format } => peers(format),
         Cmd::Send { to, text } => send(&to, &text.join(" ")),
         Cmd::Sessions { project } => sessions(project),

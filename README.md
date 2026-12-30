@@ -315,6 +315,13 @@ session), but the requests left came from the last row of the table (1.5 per ses
 both arms), which any rewrite, allowed or not, can cause when the model runs Bash calls
 in parallel. Parallel Bash calls were rare in the real ledger (6 such calls in 1500).
 
+## Conversations
+
+Run `rma chat --agents claude,codex` to start a persistent conversation. Enter
+`/debate QUESTION` for independent answers, then `/round` for cross-critique.
+`rma chat --resume` continues the latest conversation. Both CLIs use their own
+accounts and may incur charges. See [commands, storage and privacy](docs/COLLABORATION.md).
+
 ## Command reference
 
 ```bash
@@ -368,7 +375,7 @@ The daemon starts on demand and exits after 30 idle minutes. See
 - **Several terminals share one daemon**, but each needs the hook: install per project, or
   `rma init --global` (opt-in, see Install).
 - **Handoff compression does not apply to independent sessions**: they don't report to a
-  parent. Only Claude Code is supported; Codex and Cursor are not.
+  parent. Hook integration supports Claude Code. The chat command also supports Codex CLI.
 - **Different repos share little.** Command results are keyed by repo state; across repos
   only dependency-store reads, `--version`/`--help` and opt-in external queries are shared.
 - **The proxy transforms change behaviour.** `subagent_model` and `subagent_effort` trade

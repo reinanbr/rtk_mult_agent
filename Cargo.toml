@@ -8,6 +8,7 @@ members = [
     "crates/rma-map",
     "crates/rma-mcp",
     "crates/rma-proxy",
+    "crates/rma-collab",
     "crates/rma-cli",
 ]
 
@@ -28,6 +29,7 @@ rma-handoff = { path = "crates/rma-handoff", package = "rtk-mult-agent-handoff",
 rma-map = { path = "crates/rma-map", package = "rtk-mult-agent-map", version = "0.2.14" }
 rma-proxy = { path = "crates/rma-proxy", package = "rtk-mult-agent-proxy", version = "0.2.14" }
 rma-mcp = { path = "crates/rma-mcp", package = "rtk-mult-agent-mcp", version = "0.2.14" }
+rma-collab = { path = "crates/rma-collab", package = "rtk-mult-agent-collab", version = "0.2.14" }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http-body-util = "0.1"

@@ -118,6 +118,11 @@ pub fn accounts_dir() -> PathBuf {
     data_dir().join("accounts")
 }
 
+/// Conversations of `rma chat`, one directory each.
+pub fn chats_dir() -> PathBuf {
+    data_dir().join("chats")
+}
+
 pub fn maps_dir() -> PathBuf {
     data_dir().join("maps")
 }

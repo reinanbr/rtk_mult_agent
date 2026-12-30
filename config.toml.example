@@ -180,3 +180,44 @@ enabled = true
 # arrive at once, even in an idle session. Claude Code asks to confirm development
 # channels at startup; Team/Enterprise orgs must allow channels. Same as `run --channel`.
 channel = false
+
+# rma chat. Applies only when explicitly starting a conversation.
+[collaboration]
+enabled = true
+mode = "debate" # independent | collaborative | debate | directed | moderator
+max_rounds = 3
+parallel = true
+require_user_approval = true
+stop_on_consensus = false
+moderator = "claude"
+turn_timeout_secs = 600
+max_session_tokens = 0 # 0 disables the session budget
+
+[collaboration.context]
+incremental = true
+summarize = true
+max_agent_tokens = 100000
+snapshot_chars = 24000
+
+[collaboration.privacy]
+anonymize = false
+terms = [] # additional words to hide in outgoing prompts
+
+[collaboration.agents.claude]
+adapter = "claude_code"
+access = "none"
+
+[collaboration.agents.codex]
+adapter = "codex_cli"
+access = "none"
+
+# [collaboration.agents.web]
+# adapter = "manual_bridge"
+# provider = "ChatGPT Web"
+
+# Optional trusted program. Receives a prompt on stdin, returns text on stdout.
+# Runs under your OS account with its own permissions. No shell is added.
+# [collaboration.agents.local]
+# adapter = "command"
+# command = ["/absolute/path/to/chat-program", "--plain"]
+# provider = "Local model"

@@ -1000,6 +1000,7 @@ version = "0.2.14"
 dependencies = [
  "anyhow",
  "clap",
+ "rtk-mult-agent-collab",
  "rtk-mult-agent-core",
  "rtk-mult-agent-daemon",
  "rtk-mult-agent-hook",
@@ -1010,6 +1011,19 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "rtk-mult-agent-collab"
+version = "0.2.14"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "regex",
+ "rtk-mult-agent-core",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

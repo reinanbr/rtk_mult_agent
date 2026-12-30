@@ -31,6 +31,7 @@ name = "rma-proxy"
 path = "src/bin/rma-proxy.rs"
 
 [dependencies]
+rma-collab.workspace = true
 rma-core.workspace = true
 rma-daemon.workspace = true
 rma-hook.workspace = true

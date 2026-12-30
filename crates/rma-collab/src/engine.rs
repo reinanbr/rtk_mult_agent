@@ -1,0 +1,1119 @@
+//! Who speaks when. The engine runs one operation at a time and returns; nothing makes
+//! agents answer each other outside a run, and a run has a fixed number of rounds, so a
+//! conversation cannot loop on its own.
+
+use crate::adapter::{self, Adapter, AdapterError, Turn};
+use crate::context::{parse_reply, Change, Context, Note, Topic};
+use crate::message::{Draft, Kind, Message, Usage, SYSTEM, USER};
+use crate::prompt::{self, Input, Task};
+use crate::store::{self, AgentState, EngineLock, Run, RunStatus, Store};
+use anyhow::{bail, Context as _, Result};
+use rma_core::config::{AgentAccess, CollabMode, CollaborationConfig};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Rounds a single run can ever have, whatever the configuration says.
+pub const HARD_MAX_ROUNDS: u32 = 20;
+/// Largest file `/attach` takes.
+pub const MAX_ATTACHMENT: u64 = 256 * 1024;
+
+/// Set from another thread while the engine works.
+#[derive(Debug, Default)]
+pub struct Control {
+    /// Kill the agents now.
+    pub cancel: AtomicBool,
+    /// Let the agents finish, then hold the run.
+    pub pause: AtomicBool,
+}
+
+#[derive(Debug, Clone)]
+pub enum Event {
+    Message(Box<Message>),
+    Round {
+        round: u32,
+        max: u32,
+    },
+    Started {
+        agent: String,
+    },
+    Finished {
+        agent: String,
+        usage: Usage,
+        secs: u64,
+    },
+    Failed {
+        agent: String,
+        error: String,
+    },
+    /// A prompt to paste by hand.
+    PromptReady {
+        agent: String,
+        path: PathBuf,
+    },
+    Notice(String),
+}
+
+type Sink = Box<dyn Fn(Event) + Send + Sync>;
+
+pub struct Engine {
+    pub store: Store,
+    pub control: Arc<Control>,
+    cfg: CollaborationConfig,
+    adapters: BTreeMap<String, Arc<dyn Adapter>>,
+    sink: Sink,
+    _lock: EngineLock,
+}
+
+struct Speak<'a> {
+    agent: &'a str,
+    task: Task,
+    kind: Kind,
+    run: u32,
+    round: u32,
+    upto: (u32, usize),
+    blind: bool,
+    reply_to: Option<String>,
+    dedup: Option<String>,
+}
+
+impl Engine {
+    pub fn new(store: Store, cfg: CollaborationConfig, sink: Sink) -> Result<Self> {
+        let adapters = cfg
+            .resolved_agents()?
+            .iter()
+            .filter(|(_, a)| a.enabled)
+            .map(|(n, a)| (n.clone(), adapter::build(n, a)))
+            .collect();
+        Self::with_adapters(store, cfg, adapters, sink)
+    }
+
+    pub fn with_adapters(
+        store: Store,
+        cfg: CollaborationConfig,
+        adapters: BTreeMap<String, Arc<dyn Adapter>>,
+        sink: Sink,
+    ) -> Result<Self> {
+        let lock = store.engine_lock()?;
+        let mut cfg = cfg;
+        if store.meta()?.anonymize {
+            cfg.privacy.anonymize = true;
+        } else if cfg.privacy.anonymize {
+            store.update_meta(|m| m.anonymize = true)?;
+        }
+        for a in store.meta()?.agents {
+            if !adapters.contains_key(&a) {
+                bail!("agent {a:?} of this conversation is not configured or not enabled");
+            }
+        }
+        Ok(Self {
+            store,
+            control: Arc::default(),
+            cfg,
+            adapters,
+            sink,
+            _lock: lock,
+        })
+    }
+
+    pub fn config(&self) -> &CollaborationConfig {
+        &self.cfg
+    }
+
+    fn emit(&self, e: Event) {
+        (self.sink)(e)
+    }
+
+    fn agents(&self) -> Result<Vec<String>> {
+        Ok(self.store.meta()?.agents)
+    }
+
+    fn check_agent(&self, name: &str) -> Result<()> {
+        let all = self.agents()?;
+        if !all.iter().any(|a| a == name) {
+            bail!("no agent {name:?} here (agents: {})", all.join(", "));
+        }
+        Ok(())
+    }
+
+    /// Agent → who receives what it is sent, and what it can read.
+    pub fn disclosure(&self) -> Result<Vec<(String, String)>> {
+        let meta = self.store.meta()?;
+        let conf = self.cfg.resolved_agents()?;
+        Ok(meta
+            .agents
+            .iter()
+            .map(|a| {
+                let access = match conf.get(a).map(|c| c.access) {
+                    Some(AgentAccess::Read) => format!(
+                        "may read files, starting in {}",
+                        meta.project.as_deref().unwrap_or(Path::new("?")).display()
+                    ),
+                    _ => "text only".into(),
+                };
+                (
+                    a.clone(),
+                    format!("{} ({access})", self.adapters[a].provider()),
+                )
+            })
+            .collect())
+    }
+
+    // ------------------------------------------------------------ the user's side
+
+    /// Record a user message without starting anyone. It reaches its recipients with
+    /// their next turn.
+    pub fn post_user(
+        &self,
+        to: &[String],
+        kind: Kind,
+        reply_to: Option<String>,
+        text: &str,
+    ) -> Result<Message> {
+        if text.trim().is_empty() {
+            bail!("empty message");
+        }
+        let m = self
+            .store
+            .post(Draft::new(USER, to.to_vec(), kind, text).reply_to(reply_to))?
+            .context("duplicate message")?;
+        if self.store.meta()?.title.is_empty() {
+            let t: String = m
+                .content
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(80)
+                .collect();
+            self.store.update_meta(|m| m.title = t)?;
+        }
+        Ok(m)
+    }
+
+    pub fn post_to_all(&self, text: &str) -> Result<Message> {
+        self.post_user(&self.agents()?, Kind::UserMessage, None, text)
+    }
+
+    /// Add to the shared context in the user's name.
+    pub fn note(&self, topic: Topic, text: &str) -> Result<Context> {
+        let c = self.store.change(Change::Add {
+            topic,
+            author: USER.into(),
+            text: text.trim().into(),
+            source: None,
+            about: None,
+            to: None,
+        })?;
+        // For the history only: agents get it as a context change.
+        self.store.post(Draft::new(
+            USER,
+            vec![SYSTEM.into()],
+            Kind::ContextUpdate,
+            &format!("{} c{}: {}", topic.as_str(), c.version, text.trim()),
+        ))?;
+        Ok(c)
+    }
+
+    /// The user adopts an entry of the context as a decision.
+    pub fn accept(&self, id: &str) -> Result<Context> {
+        let c = self.store.context()?;
+        let e = c
+            .get(id)
+            .with_context(|| format!("no context entry {id}"))?;
+        let c = self.note(
+            Topic::Decision,
+            &format!("{} (from {id}, {})", e.text, e.author),
+        )?;
+        self.store.change(Change::Close {
+            id: id.into(),
+            author: USER.into(),
+            note: Some(format!("accepted as c{}", c.version)),
+        })
+    }
+
+    pub fn close(&self, id: &str, note: Option<String>) -> Result<Context> {
+        self.store.change(Change::Close {
+            id: id.into(),
+            author: USER.into(),
+            note,
+        })
+    }
+
+    /// Put one text file, chosen by the user, into the conversation.
+    pub fn attach(&self, path: &Path) -> Result<Message> {
+        let len = std::fs::metadata(path)
+            .with_context(|| path.display().to_string())?
+            .len();
+        if len > MAX_ATTACHMENT {
+            bail!(
+                "{} is larger than {} KiB",
+                path.display(),
+                MAX_ATTACHMENT / 1024
+            );
+        }
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("{} is not a text file", path.display()))?;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let m = self.post_user(
+            &self.agents()?,
+            Kind::Evidence,
+            None,
+            &format!("File {name}:\n\n{text}"),
+        )?;
+        self.store.change(Change::Add {
+            topic: Topic::Evidence,
+            author: USER.into(),
+            text: format!("file {name}"),
+            source: Some(m.id.clone()),
+            about: Some(m.id.clone()),
+            to: None,
+        })?;
+        Ok(m)
+    }
+
+    // ------------------------------------------------------------ operations
+
+    /// Start discussing `text` in `mode`. `single`: one round only.
+    pub fn discuss(&self, mode: CollabMode, text: &str, single: bool) -> Result<()> {
+        if mode == CollabMode::Directed {
+            bail!("directed mode: say who should answer, with /<agent> or /ask");
+        }
+        let agents = self.agents()?;
+        let topic = self.post_user(&agents, Kind::UserMessage, None, text)?;
+        let single = single || mode == CollabMode::Independent;
+        self.store.update_meta(|m| {
+            m.runs += 1;
+            m.run = Some(Run {
+                id: m.runs,
+                mode,
+                topic: topic.id.clone(),
+                agents,
+                round: 0,
+                max_rounds: if single {
+                    1
+                } else {
+                    self.cfg.max_rounds.clamp(1, HARD_MAX_ROUNDS)
+                },
+                single,
+                status: RunStatus::Open,
+            });
+        })?;
+        self.advance(None)
+    }
+
+    /// `/round`: finish an interrupted round, or do the next one. Past the maximum this
+    /// adds a single round.
+    pub fn round(&self) -> Result<()> {
+        let run = self.current_run()?;
+        if self.unanswered(&run)?.is_empty() {
+            if run.mode == CollabMode::Independent {
+                bail!("independent mode has one round: use /debate, or /mode to change");
+            }
+            if run.round >= HARD_MAX_ROUNDS {
+                bail!("this discussion has had {HARD_MAX_ROUNDS} rounds, the most allowed");
+            }
+            if run.round >= run.max_rounds {
+                self.update_run(|r| r.max_rounds = r.round + 1)?;
+            }
+        }
+        self.update_run(|r| r.status = RunStatus::Open)?;
+        self.advance(Some(1))
+    }
+
+    /// `/resume`: go on after a pause, stop, crash or failure. Agents that failed in the
+    /// last round get another try.
+    pub fn resume(&self) -> Result<()> {
+        let run = self.current_run()?;
+        let missing = self.without_reply(&run)?;
+        if missing.is_empty() && run.status == RunStatus::Done {
+            bail!("nothing to resume: /round adds a round");
+        }
+        self.update_run(|r| r.status = RunStatus::Open)?;
+        if missing.is_empty() {
+            return self.advance(None);
+        }
+        self.begin();
+        self.do_round(&self.current_run()?, &missing)?;
+        self.continue_run(self.cfg.require_user_approval.then_some(0))
+    }
+
+    /// One agent answers `text`; with `about`, it answers that message.
+    pub fn direct(
+        &self,
+        agent: &str,
+        about: Option<&str>,
+        question: bool,
+        text: &str,
+    ) -> Result<()> {
+        self.check_agent(agent)?;
+        let about = about.map(|id| self.store.message(id)).transpose()?;
+        let kind = if question {
+            Kind::Question
+        } else {
+            Kind::UserMessage
+        };
+        let target = about.as_ref().map(|m| m.id.clone());
+        // Agent-to-agent: the target may have been addressed to others only.
+        if let Some(m) = about
+            .as_ref()
+            .filter(|m| m.sender != agent && !m.is_for(agent))
+        {
+            bail!("{} was not addressed to {agent}", m.id);
+        }
+        let asked = self.post_user(&[agent.to_string()], kind, target.clone(), text)?;
+        self.begin();
+        // Answering another agent's message counts as a reply to that agent.
+        let reply_to = match &about {
+            Some(m) if m.sender != USER && m.sender != agent => m.id.clone(),
+            _ => asked.id.clone(),
+        };
+        self.speak(Speak {
+            agent,
+            task: Task::Direct,
+            kind: if question || about.is_some() {
+                Kind::Answer
+            } else {
+                Kind::AgentResponse
+            },
+            run: 0,
+            round: 0,
+            upto: self.horizon()?,
+            blind: false,
+            reply_to: Some(reply_to),
+            dedup: None,
+        })?;
+        Ok(())
+    }
+
+    /// `/reply`: the user answers a message; if an agent wrote it, that agent goes next.
+    pub fn reply(&self, id: &str, text: &str) -> Result<()> {
+        let m = self.store.message(id)?;
+        if self.agents()?.contains(&m.sender) {
+            return self.direct(&m.sender, Some(&m.id), false, text);
+        }
+        let m = self.post_user(&self.agents()?, Kind::UserMessage, Some(m.id), text)?;
+        self.emit(Event::Notice(format!(
+            "{} recorded; the agents see it with their next turn",
+            m.id
+        )));
+        Ok(())
+    }
+
+    pub fn summary(&self) -> Result<()> {
+        let agent = self.moderator()?.map_or_else(
+            || self.agents().map(|a| a.first().cloned()),
+            |m| Ok(Some(m)),
+        )?;
+        let agent = agent.context("no agent to write a summary")?;
+        self.begin();
+        self.speak(Speak {
+            agent: &agent,
+            task: Task::Summarize,
+            kind: Kind::Summary,
+            run: 0,
+            round: 0,
+            upto: self.horizon()?,
+            blind: false,
+            reply_to: None,
+            dedup: None,
+        })?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ rounds
+
+    fn begin(&self) {
+        self.control.cancel.store(false, Ordering::SeqCst);
+        self.control.pause.store(false, Ordering::SeqCst);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.control.cancel.load(Ordering::SeqCst)
+    }
+
+    fn current_run(&self) -> Result<Run> {
+        self.store
+            .meta()?
+            .run
+            .context("no discussion yet: write a message, or /debate <subject>")
+    }
+
+    fn update_run(&self, f: impl FnOnce(&mut Run)) -> Result<Run> {
+        self.store
+            .update_meta(|m| {
+                if let Some(r) = &mut m.run {
+                    f(r)
+                }
+            })?
+            .run
+            .context("no discussion")
+    }
+
+    /// The newest message and context version right now.
+    fn horizon(&self) -> Result<(u32, usize)> {
+        Ok((
+            self.store.messages()?.last().map_or(0, Message::seq),
+            self.store.context()?.version,
+        ))
+    }
+
+    fn moderator(&self) -> Result<Option<String>> {
+        let m = &self.cfg.moderator;
+        Ok((!m.is_empty()
+            && self.agents()?.contains(m)
+            && self.adapters.get(m).is_some_and(|a| !a.manual()))
+        .then(|| m.clone()))
+    }
+
+    /// Agents rma runs that have no message of this round for which `count` holds.
+    fn lacking(&self, run: &Run, count: impl Fn(&Message) -> bool) -> Result<Vec<String>> {
+        if run.round == 0 {
+            return Ok(vec![]);
+        }
+        let ms = self.store.messages()?;
+        Ok(run
+            .agents
+            .iter()
+            .filter(|a| self.adapters.get(*a).is_some_and(|x| !x.manual()))
+            .filter(|a| {
+                !ms.iter().any(|m| {
+                    &m.sender == *a
+                        && (m.run, m.round) == (run.id, run.round)
+                        && m.kind != Kind::Moderation
+                        && count(m)
+                })
+            })
+            .cloned()
+            .collect())
+    }
+
+    /// Neither a reply nor an error: the round was cut short.
+    fn unanswered(&self, run: &Run) -> Result<Vec<String>> {
+        self.lacking(run, |_| true)
+    }
+
+    fn without_reply(&self, run: &Run) -> Result<Vec<String>> {
+        self.lacking(run, |m| m.kind != Kind::Error)
+    }
+
+    /// Do up to `limit` rounds, or as many as the run and the approval setting allow.
+    fn advance(&self, limit: Option<u32>) -> Result<()> {
+        self.begin();
+        self.continue_run(limit)
+    }
+
+    fn continue_run(&self, limit: Option<u32>) -> Result<()> {
+        let limit = limit.unwrap_or(if self.cfg.require_user_approval {
+            1
+        } else {
+            HARD_MAX_ROUNDS
+        });
+        let mut done = 0;
+        loop {
+            let mut run = self.current_run()?;
+            let missing = self.unanswered(&run)?;
+            if missing.is_empty() && run.round > 0 {
+                let failed = self.without_reply(&run)?;
+                if done > 0 && !failed.is_empty() && failed.len() == run.agents.len() {
+                    self.emit(Event::Notice("no agent could answer".into()));
+                    return self.hold();
+                }
+                // The round is complete: does the discussion go on?
+                let consensus = self.cfg.stop_on_consensus && self.consensus(&run)?;
+                let last = run.round >= run.max_rounds || consensus;
+                if !run.single && !self.moderate(&run, last)? {
+                    return self.hold();
+                }
+                if last {
+                    if consensus && run.round < run.max_rounds {
+                        self.emit(Event::Notice("the agents agree: discussion closed".into()));
+                    }
+                    self.update_run(|r| r.status = RunStatus::Done)?;
+                    return Ok(());
+                }
+            }
+            if self.cancelled() || self.control.pause.load(Ordering::SeqCst) {
+                return self.hold();
+            }
+            if done >= limit {
+                if !missing.is_empty() {
+                    return self.hold();
+                }
+                self.emit(Event::Notice(format!(
+                    "round {}/{} done: /round for the next one, or write to add something first",
+                    run.round, run.max_rounds
+                )));
+                return Ok(());
+            }
+            let who = if missing.is_empty() {
+                run = self.update_run(|r| r.round += 1)?;
+                run.agents.clone()
+            } else {
+                missing
+            };
+            self.do_round(&run, &who)?;
+            done += 1;
+        }
+    }
+
+    /// Leave the run where it is, to be resumed.
+    fn hold(&self) -> Result<()> {
+        let status = if self.cancelled() {
+            RunStatus::Stopped
+        } else {
+            RunStatus::Paused
+        };
+        self.update_run(|r| r.status = status)?;
+        self.emit(Event::Notice(
+            match status {
+                RunStatus::Stopped => "stopped: /resume to go on",
+                _ => "paused: /resume to go on",
+            }
+            .into(),
+        ));
+        Ok(())
+    }
+
+    fn do_round(&self, run: &Run, who: &[String]) -> Result<()> {
+        self.emit(Event::Round {
+            round: run.round,
+            max: run.max_rounds,
+        });
+        let task = match (run.mode, run.round) {
+            (CollabMode::Collaborative, _) if !run.single => Task::Build,
+            (_, 0 | 1) => Task::Alone,
+            (CollabMode::Collaborative | CollabMode::Moderator, _) => Task::Build,
+            (_, 2) => Task::Critique,
+            _ => Task::Revise,
+        };
+        let sequential =
+            !self.cfg.parallel || (run.mode == CollabMode::Collaborative && !run.single);
+        // Round 1 shows nothing said after the question; later rounds, everything said
+        // before the round. A round being completed after an interruption still hides what
+        // the others said in it.
+        let ms = self.store.messages()?;
+        let first_of_round = ms
+            .iter()
+            .find(|m| {
+                (m.run, m.round) == (run.id, run.round) && m.sender != USER && m.kind != Kind::Error
+            })
+            .map(Message::seq);
+        let now = self.horizon()?;
+        let upto = match first_of_round {
+            Some(s) => {
+                // Context changes of this round come after its first message.
+                let changes = self.store.changes()?;
+                let ctx = changes
+                    .iter()
+                    .position(|c| {
+                        matches!(c, Change::Add { source: Some(m), .. }
+                            if crate::message::parse_id(m).is_some_and(|n| n >= s))
+                    })
+                    .unwrap_or(changes.len());
+                (s - 1, ctx)
+            }
+            None => now,
+        };
+        let speak = |agent: &str, upto| {
+            self.speak(Speak {
+                agent,
+                task,
+                kind: match task {
+                    Task::Critique | Task::Revise => Kind::Critique,
+                    _ => Kind::AgentResponse,
+                },
+                run: run.id,
+                round: run.round,
+                upto,
+                blind: run.mode == CollabMode::Independent,
+                reply_to: Some(run.topic.clone()),
+                dedup: Some(format!("run{}-round{}-{agent}", run.id, run.round)),
+            })
+        };
+        if sequential {
+            for a in who {
+                if self.cancelled() || self.control.pause.load(Ordering::SeqCst) {
+                    break;
+                }
+                let upto = if run.mode == CollabMode::Collaborative {
+                    self.horizon()?
+                } else {
+                    upto
+                };
+                speak(a, upto)?;
+            }
+            return Ok(());
+        }
+        std::thread::scope(|s| {
+            let hs: Vec<_> = who.iter().map(|a| s.spawn(|| speak(a, upto))).collect();
+            hs.into_iter().try_for_each(|h| {
+                h.join()
+                    .unwrap_or_else(|_| bail!("internal error in an agent's thread"))
+                    .map(|_| ())
+            })
+        })
+    }
+
+    /// The moderator's turn after a round, where the mode has one. False if interrupted.
+    fn moderate(&self, run: &Run, last: bool) -> Result<bool> {
+        let due = match run.mode {
+            CollabMode::Moderator => true,
+            CollabMode::Debate => last,
+            _ => false,
+        };
+        let Some(m) = self.moderator()?.filter(|_| due) else {
+            return Ok(true);
+        };
+        let key = format!("run{}-round{}-moderator", run.id, run.round);
+        let ms = self.store.messages()?;
+        if ms.iter().any(|m| m.dedup_key.as_deref() == Some(&key)) {
+            return Ok(true);
+        }
+        if self.cancelled() || self.control.pause.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        self.speak(Speak {
+            agent: &m,
+            task: Task::Moderate,
+            kind: Kind::Moderation,
+            run: run.id,
+            round: run.round,
+            upto: self.horizon()?,
+            blind: false,
+            reply_to: Some(run.topic.clone()),
+            dedup: Some(key),
+        })?;
+        Ok(!self.cancelled())
+    }
+
+    /// Every agent that answered recorded agreement, and none a disagreement.
+    fn consensus(&self, run: &Run) -> Result<bool> {
+        if run.round < 2 {
+            return Ok(false);
+        }
+        let ms = self.store.messages()?;
+        let replies: Vec<_> = ms
+            .iter()
+            .filter(|m| {
+                (m.run, m.round) == (run.id, run.round)
+                    && run.agents.contains(&m.sender)
+                    && !matches!(m.kind, Kind::Error | Kind::Moderation)
+            })
+            .collect();
+        let ctx = self.store.context()?;
+        let noted = |m: &Message, t| {
+            ctx.entries
+                .iter()
+                .any(|e| e.topic == t && e.source.as_deref() == Some(&m.id))
+        };
+        Ok(replies.len() >= 2
+            && run
+                .agents
+                .iter()
+                .all(|a| replies.iter().any(|m| &m.sender == a))
+            && replies
+                .iter()
+                .all(|m| noted(m, Topic::Agreement) && !noted(m, Topic::Disagreement)))
+    }
+
+    // ------------------------------------------------------------ one turn
+
+    fn prompt_for(
+        &self,
+        s: &Speak,
+        state: &AgentState,
+        fresh: bool,
+    ) -> Result<(String, prompt::Prompt)> {
+        let mut p = prompt::build(&Input {
+            me: s.agent,
+            messages: &self.store.messages()?,
+            changes: &self.store.changes()?,
+            state,
+            upto: s.upto,
+            blind: s.blind,
+            fresh,
+            summarize: self.cfg.context.summarize,
+            snapshot_chars: self.cfg.context.snapshot_chars,
+            task: s.task,
+            target: (s.task == Task::Direct)
+                .then_some(s.reply_to.as_deref())
+                .flatten(),
+        });
+        let others: Vec<_> = self
+            .agents()?
+            .into_iter()
+            .filter(|a| a != s.agent)
+            .collect();
+        let system = prompt::system(s.agent, &others);
+        if self.cfg.privacy.anonymize {
+            p.text = self.store.hide(&p.text, &self.cfg.privacy.terms)?;
+        }
+        Ok((system, p))
+    }
+
+    /// Run one agent once. Its failures are recorded and don't fail the conversation;
+    /// `Err` is a problem of rma's own (disk, configuration).
+    fn speak(&self, s: Speak) -> Result<bool> {
+        let adapter = self.adapters[s.agent].clone();
+        let limit = self.cfg.max_session_tokens;
+        if limit > 0 && self.store.total_usage()?.total() >= limit {
+            self.fail(
+                &s,
+                &format!("not run: the conversation used its {limit} tokens (max_session_tokens)"),
+            )?;
+            return Ok(false);
+        }
+        let dir = self.store.agent_dir(s.agent)?;
+        let mut state = self.store.agent(s.agent)?;
+        if adapter.manual() {
+            let (system, p) = self.prompt_for(&s, &state, state.turns == 0)?;
+            let outbox = dir.join("outbox");
+            store::private_dir(&outbox)?;
+            let path = outbox.join(format!("{:03}.md", state.turns + 1));
+            let head = if state.turns == 0 {
+                system + "\n\n"
+            } else {
+                String::new()
+            };
+            store::write_private(&path, format!("{head}{}", p.text).as_bytes())?;
+            self.store.update_agent(s.agent, |st| {
+                st.turns += 1;
+                delivered(st, p);
+            })?;
+            self.emit(Event::PromptReady {
+                agent: s.agent.into(),
+                path,
+            });
+            return Ok(true);
+        }
+        let ctx = &self.cfg.context;
+        if s.blind
+            || !ctx.incremental
+            || !adapter.resumes()
+            || (ctx.max_agent_tokens > 0 && state.last_input > ctx.max_agent_tokens)
+        {
+            forget(&mut state);
+        }
+        let conf = self.cfg.resolved_agents()?;
+        let reads = conf
+            .get(s.agent)
+            .is_some_and(|c| c.access == AgentAccess::Read);
+        let cwd = match self.store.meta()?.project.filter(|_| reads) {
+            Some(p) => p,
+            None => {
+                let d = dir.join("empty");
+                store::private_dir(&d)?;
+                d
+            }
+        };
+        self.emit(Event::Started {
+            agent: s.agent.into(),
+        });
+        let start = Instant::now();
+        let (reply, p) = loop {
+            let (system, p) = self.prompt_for(&s, &state, state.native_session.is_none())?;
+            store::write_private(&dir.join("last_prompt.md"), p.text.as_bytes())?;
+            let turn = Turn {
+                system,
+                prompt: p.text.clone(),
+                session: state.native_session.clone(),
+                cwd: cwd.clone(),
+                timeout: Duration::from_secs(self.cfg.turn_timeout_secs.max(1)),
+            };
+            match adapter.run(&turn, &self.control.cancel) {
+                Ok(r) => break (r, p),
+                // Once: the second try has no session to lose.
+                Err(AdapterError::SessionLost) if state.native_session.is_some() => {
+                    forget(&mut state)
+                }
+                Err(AdapterError::Cancelled) => {
+                    self.store.update_agent(s.agent, forget)?;
+                    self.emit(Event::Failed {
+                        agent: s.agent.into(),
+                        error: AdapterError::Cancelled.to_string(),
+                    });
+                    return Ok(false);
+                }
+                Err(e) => {
+                    self.fail(&s, &e.to_string())?;
+                    return Ok(false);
+                }
+            }
+        };
+        // A provider may finish between the last poll and a stop request.
+        if self.cancelled() {
+            self.store.update_agent(s.agent, forget)?;
+            return Ok(false);
+        }
+        let mut usage = reply.usage;
+        if reply.cumulative {
+            let t = state.native_total;
+            if usage.input >= t.input && usage.output >= t.output {
+                usage = Usage {
+                    input: usage.input - t.input,
+                    cached: usage.cached.saturating_sub(t.cached),
+                    output: usage.output - t.output,
+                };
+            }
+        }
+        let text = if self.cfg.privacy.anonymize {
+            self.store.pseudonyms()?.reveal(&reply.text)
+        } else {
+            reply.text.clone()
+        };
+        let posted = record_reply(
+            &self.store,
+            Contribution {
+                author: s.agent,
+                text: &text,
+                kind: s.kind,
+                run: s.run,
+                round: s.round,
+                reply_to: s.reply_to.clone(),
+                origin: None,
+                usage: Some(usage),
+                dedup: s.dedup.clone(),
+            },
+        )?;
+        self.store.update_agent(s.agent, |st| {
+            st.native_total = if reply.cumulative {
+                reply.usage
+            } else {
+                Usage::default()
+            };
+            st.native_session = reply.session.clone();
+            st.last_input = usage.input;
+            st.turns += 1;
+            st.usage.add(usage);
+            st.delivered = state.delivered.clone();
+            st.context_seen = state.context_seen.clone();
+            delivered(st, p);
+            for n in parse_reply(&text).1 {
+                if let Note::Need(id) = n {
+                    st.wanted.extend(crate::message::parse_id(&id));
+                }
+            }
+        })?;
+        self.emit(Event::Finished {
+            agent: s.agent.into(),
+            usage,
+            secs: start.elapsed().as_secs(),
+        });
+        if let Some(m) = posted {
+            self.emit(Event::Message(Box::new(m)));
+        }
+        Ok(true)
+    }
+
+    fn fail(&self, s: &Speak, error: &str) -> Result<()> {
+        self.store.post(
+            Draft::new(s.agent, vec![USER.into()], Kind::Error, error)
+                .at(s.run, s.round)
+                .reply_to(s.reply_to.clone()),
+        )?;
+        self.emit(Event::Failed {
+            agent: s.agent.into(),
+            error: error.into(),
+        });
+        Ok(())
+    }
+}
+
+fn delivered(st: &mut AgentState, p: prompt::Prompt) {
+    st.delivered.extend(p.delivered);
+    st.context_seen.extend(p.context_seen);
+    st.wanted.clear();
+}
+
+/// The next turn starts a new CLI session.
+fn forget(st: &mut AgentState) {
+    st.native_session = None;
+    st.native_total = Usage::default();
+    st.delivered.clear();
+    st.context_seen.clear();
+}
+
+pub struct Contribution<'a> {
+    pub author: &'a str,
+    pub text: &'a str,
+    pub kind: Kind,
+    pub run: u32,
+    pub round: u32,
+    pub reply_to: Option<String>,
+    pub origin: Option<String>,
+    pub usage: Option<Usage>,
+    pub dedup: Option<String>,
+}
+
+/// Store an agent's reply, addressed to everyone else, and file its notes in the shared
+/// context under its name.
+pub fn record_reply(store: &Store, c: Contribution) -> Result<Option<Message>> {
+    let (_, notes) = parse_reply(c.text);
+    let has = |t: Topic| {
+        notes
+            .iter()
+            .any(|n| matches!(n, Note::Entry { topic, .. } if *topic == t))
+    };
+    let kind = match (c.kind, has(Topic::Agreement), has(Topic::Disagreement)) {
+        (Kind::Critique, true, false) => Kind::Agreement,
+        (Kind::Critique, false, true) => Kind::Disagreement,
+        (k, ..) => k,
+    };
+    let mut to: Vec<String> = vec![USER.into()];
+    to.extend(store.meta()?.agents.into_iter().filter(|a| a != c.author));
+    let mut d = Draft::new(c.author, to, kind, c.text)
+        .at(c.run, c.round)
+        .reply_to(c.reply_to);
+    d.origin = c.origin;
+    d.usage = c.usage;
+    d.dedup_key = c.dedup;
+    let Some(m) = store.post(d)? else {
+        return Ok(None);
+    };
+    // Whoever sums up reports the others' positions: only its questions are its own.
+    let reporting = matches!(c.kind, Kind::Moderation | Kind::Summary);
+    for n in notes {
+        match n {
+            Note::Entry { topic, .. } if reporting && topic != Topic::Question => {}
+            Note::Entry {
+                topic,
+                text,
+                about,
+                to,
+            } => {
+                store.change(Change::Add {
+                    topic,
+                    author: c.author.into(),
+                    text,
+                    source: Some(m.id.clone()),
+                    about,
+                    to,
+                })?;
+            }
+            Note::Answers(id) => {
+                // Only open questions, whatever id the agent wrote.
+                let ctx = store.context()?;
+                if ctx
+                    .get(&id)
+                    .is_some_and(|e| e.open && e.topic == Topic::Question)
+                {
+                    store.change(Change::Close {
+                        id,
+                        author: c.author.into(),
+                        note: Some(format!("answered in {}", m.id)),
+                    })?;
+                }
+            }
+            Note::Need(_) => {}
+        }
+    }
+    Ok(Some(m))
+}
+
+/// Bring in an answer rma did not run: pasted, from a file, or over the HTTP bridge.
+/// `run_here`: names rma runs itself, which nobody else may sign as.
+pub fn import(
+    store: &Store,
+    run_here: &[String],
+    author: &str,
+    text: &str,
+    kind: Option<Kind>,
+    reply_to: Option<String>,
+    origin: Option<String>,
+) -> Result<Option<Message>> {
+    if !rma_core::peers::valid_name(author) || matches!(author, USER | SYSTEM | "all") {
+        bail!("{author:?} can't be the author of an imported answer");
+    }
+    if run_here.iter().any(|a| a == author) {
+        bail!("{author} is run by rma: import under another name");
+    }
+    if text.trim().is_empty() {
+        bail!("empty answer");
+    }
+    if let Some(
+        k @ (Kind::UserMessage
+        | Kind::Summary
+        | Kind::Moderation
+        | Kind::ContextUpdate
+        | Kind::Error),
+    ) = kind
+    {
+        // A summary stands in for older messages in snapshots: not from outside.
+        bail!("an imported answer can't be of type {k}");
+    }
+    if matches!(
+        kind,
+        Some(Kind::ContextUpdate | Kind::UserMessage | Kind::Error | Kind::Moderation)
+    ) {
+        bail!("reserved contribution type");
+    }
+    let run = store.meta()?.run;
+    let (id, round) = run.as_ref().map_or((0, 0), |r| (r.id, r.round));
+    let key = format!(
+        "{author}\0{id}\0{round}\0{}\0{}",
+        reply_to.as_deref().unwrap_or(""),
+        text.trim()
+    );
+    record_reply(
+        store,
+        Contribution {
+            author,
+            text,
+            kind: kind.unwrap_or(Kind::AgentResponse),
+            run: id,
+            round,
+            reply_to: reply_to.or(run.map(|r| r.topic)),
+            origin,
+            usage: None,
+            dedup: Some(format!(
+                "import-{}",
+                &blake3::hash(key.as_bytes()).to_hex()[..16]
+            )),
+        },
+    )
+}
+
+/// A self-contained prompt with the conversation so far, for a chat rma can't reach.
+pub fn export_prompt(
+    store: &Store,
+    cfg: &CollaborationConfig,
+    agent: &str,
+    task: Task,
+) -> Result<String> {
+    if !rma_core::peers::valid_name(agent) || matches!(agent, USER | SYSTEM | "all") {
+        bail!("invalid agent name");
+    }
+    let agents = store.meta()?.agents;
+    // Guests only receive messages shared with the entire group.
+    let mut messages = store.messages()?;
+    if !agents.iter().any(|a| a == agent) {
+        for m in &mut messages {
+            if agents.iter().all(|a| m.sender == *a || m.is_for(a)) && m.kind != Kind::Error {
+                m.recipients.push(agent.into());
+            }
+        }
+    }
+    let p = prompt::build(&Input {
+        me: agent,
+        messages: &messages,
+        changes: &store.changes()?,
+        state: &AgentState::default(),
+        upto: (u32::MAX, usize::MAX),
+        blind: false,
+        fresh: true,
+        summarize: cfg.context.summarize,
+        snapshot_chars: cfg.context.snapshot_chars,
+        task,
+        target: None,
+    });
+    let others: Vec<_> = agents.into_iter().filter(|a| a != agent).collect();
+    let text = if cfg.privacy.anonymize || store.meta()?.anonymize {
+        store.hide(&p.text, &cfg.privacy.terms)?
+    } else {
+        p.text
+    };
+    Ok(format!("{}\n\n{text}", prompt::system(agent, &others)))
+}

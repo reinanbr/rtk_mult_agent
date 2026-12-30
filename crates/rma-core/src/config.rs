@@ -20,6 +20,7 @@ pub struct Config {
     pub proxy: ProxyConfig,
     pub guidance: GuidanceConfig,
     pub peers: PeersConfig,
+    pub collaboration: CollaborationConfig,
 }
 
 /// Messages between Claude Code sessions on this machine, whatever account each one uses
@@ -42,6 +43,189 @@ impl Default for PeersConfig {
             enabled: true,
             channel: false,
         }
+    }
+}
+
+/// How a message to every agent is discussed (`rma chat`, docs/COLLABORATION.md).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CollabMode {
+    /// Everyone answers alone; nobody is shown the others' answers.
+    Independent,
+    /// One after the other, each building on what was said before.
+    Collaborative,
+    /// Round 1 alone, then criticism of each other's answers. No consensus required.
+    #[default]
+    Debate,
+    /// Messages go to one agent at a time.
+    Directed,
+    /// Everyone answers, then the moderator organises the answers.
+    Moderator,
+}
+
+/// `[collaboration]`: conversations between the user and several agents.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CollaborationConfig {
+    pub enabled: bool,
+    /// Mode of a new conversation.
+    pub mode: CollabMode,
+    /// A run never goes past this many rounds; `/round` adds one at a time.
+    pub max_rounds: u32,
+    /// Agents of a round answer at the same time (collaborative mode is sequential).
+    pub parallel: bool,
+    /// Stop after every round until the user types `/round`.
+    pub require_user_approval: bool,
+    /// End a run when every agent only recorded agreement in a round (from round 2).
+    pub stop_on_consensus: bool,
+    /// Agent that writes `/summary`, and closes debates and moderator-mode rounds.
+    /// "" = no moderator turn on its own; `/summary` then uses the first agent.
+    pub moderator: String,
+    /// An agent that takes longer than this is stopped; the others go on.
+    pub turn_timeout_secs: u64,
+    /// No new turn once the conversation has used this many tokens (0 = no limit).
+    pub max_session_tokens: u64,
+    pub context: CollabContextConfig,
+    pub privacy: CollabPrivacyConfig,
+    /// `claude` and `codex` exist without being listed; a section overrides or adds one.
+    pub agents: std::collections::BTreeMap<String, CollabAgentConfig>,
+}
+
+impl Default for CollaborationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: CollabMode::default(),
+            max_rounds: 3,
+            parallel: true,
+            require_user_approval: true,
+            stop_on_consensus: false,
+            moderator: "claude".into(),
+            turn_timeout_secs: 600,
+            max_session_tokens: 0,
+            context: CollabContextConfig::default(),
+            privacy: CollabPrivacyConfig::default(),
+            agents: Default::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CollabContextConfig {
+    /// Resume each agent's own CLI session and send only what it hasn't seen.
+    /// false: a new session with a snapshot on every turn.
+    pub incremental: bool,
+    /// Snapshots use the last summary in place of the messages before it. The original
+    /// messages are always kept on disk either way.
+    pub summarize: bool,
+    /// When an agent's turn reads more than this many tokens, its next turn starts a new
+    /// CLI session from a snapshot (0 = never).
+    pub max_agent_tokens: u64,
+    /// Most characters of past messages in a snapshot; older ones are listed by id.
+    pub snapshot_chars: usize,
+}
+
+impl Default for CollabContextConfig {
+    fn default() -> Self {
+        Self {
+            incremental: true,
+            summarize: true,
+            max_agent_tokens: 100_000,
+            snapshot_chars: 24_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CollabPrivacyConfig {
+    /// Replace e-mails, phones, CPF/CNPJ/SSN, IPs and `terms` by placeholders in what is
+    /// sent to agents. The local history keeps the real text.
+    pub anonymize: bool,
+    /// Names and other words to hide as well.
+    pub terms: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AdapterKind {
+    ClaudeCode,
+    CodexCli,
+    /// Any program: prompt on stdin, answer on stdout.
+    Command,
+    /// rma writes the prompt, the user brings the answer (`/import`).
+    ManualBridge,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentAccess {
+    /// Text only: no files, no commands.
+    #[default]
+    None,
+    /// May read the project. Codex's read-only sandbox can read any file you can.
+    Read,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CollabAgentConfig {
+    pub enabled: bool,
+    /// Default: by name for `claude` and `codex`; required for the others.
+    pub adapter: Option<AdapterKind>,
+    /// Program to run instead of `claude` / `codex`.
+    pub binary: String,
+    /// "" = the CLI's default.
+    pub model: String,
+    pub effort: String,
+    pub access: AgentAccess,
+    /// `claude_code`: account of `rma account` to use.
+    pub account: String,
+    /// `command` adapter: program and arguments.
+    pub command: Vec<String>,
+    /// Who receives the data, as shown to the user ("Google", "local model").
+    pub provider: String,
+}
+
+impl Default for CollabAgentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            adapter: None,
+            binary: String::new(),
+            model: String::new(),
+            effort: String::new(),
+            access: AgentAccess::None,
+            account: String::new(),
+            command: vec![],
+            provider: String::new(),
+        }
+    }
+}
+
+impl CollaborationConfig {
+    /// Every known agent, with the built-in ones filled in and `adapter` always set.
+    pub fn resolved_agents(&self) -> Result<std::collections::BTreeMap<String, CollabAgentConfig>> {
+        let mut out = self.agents.clone();
+        out.entry("claude".into()).or_default();
+        out.entry("codex".into()).or_default();
+        for (name, a) in &mut out {
+            if !crate::peers::valid_name(name) || matches!(name.as_str(), "user" | "rma" | "all") {
+                anyhow::bail!("[collaboration.agents.{name}]: not a usable agent name");
+            }
+            if a.adapter.is_none() {
+                a.adapter = match name.as_str() {
+                    "claude" => Some(AdapterKind::ClaudeCode),
+                    "codex" => Some(AdapterKind::CodexCli),
+                    _ => anyhow::bail!("[collaboration.agents.{name}] needs an adapter"),
+                };
+            }
+            if a.adapter == Some(AdapterKind::Command) && a.command.is_empty() {
+                anyhow::bail!("[collaboration.agents.{name}] needs a command");
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -551,6 +735,28 @@ mod tests {
     #[test]
     fn unknown_keys_are_rejected() {
         assert!(Config::from_toml("[daemon]\nautostrat = true\n").is_err());
+    }
+
+    #[test]
+    fn collaboration_agents_are_merged_with_the_built_in_ones() {
+        let c = Config::from_toml(
+            "[collaboration]\nmode = \"moderator\"\n[collaboration.agents.codex]\nmodel = \"m\"\n\
+             [collaboration.agents.web]\nadapter = \"manual_bridge\"\n",
+        )
+        .unwrap();
+        let a = c.collaboration.resolved_agents().unwrap();
+        assert_eq!(a.keys().collect::<Vec<_>>(), ["claude", "codex", "web"]);
+        assert_eq!(a["codex"].adapter, Some(AdapterKind::CodexCli));
+        assert_eq!(a["codex"].model, "m");
+        assert_eq!(a["claude"].access, AgentAccess::None);
+        for bad in [
+            "[collaboration.agents.x]\n",
+            "[collaboration.agents.user]\nadapter = \"manual_bridge\"\n",
+            "[collaboration.agents.x]\nadapter = \"command\"\n",
+        ] {
+            let c = Config::from_toml(bad).unwrap();
+            assert!(c.collaboration.resolved_agents().is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -1,0 +1,29 @@
+[package]
+name = "rtk-mult-agent-collab"
+description = "Conversations between the user and several AI agents (Claude Code, Codex, others) for rtk_mult_agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[lib]
+name = "rma_collab"
+path = "src/lib.rs"
+
+[dependencies]
+rma-core.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,275 @@
+#![cfg(unix)]
+//! Run the real command against local stand-ins. No provider credentials or network.
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Command, Stdio},
+};
+
+fn executable(home: &Path, name: &str, body: &str) {
+    let path = home.join(name);
+    fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    executable(
+        root,
+        "claude",
+        r#"
+echo "$@" > "$RMA_HOME/claude.args"
+cat > "$RMA_HOME/claude.prompt"
+printf '%s\n' '{"type":"result","session_id":"claude-test","result":"CLAUDE_VIEW","usage":{"input_tokens":10,"output_tokens":2}}'
+"#,
+    );
+    executable(
+        root,
+        "codex",
+        r#"
+echo "$@" > "$RMA_HOME/codex.args"
+cat > "$RMA_HOME/codex.prompt"
+printf '%s\n' '{"type":"thread.started","thread_id":"codex-test"}' '{"type":"item.completed","item":{"type":"agent_message","text":"CODEX_VIEW"}}' '{"type":"turn.completed","usage":{"input_tokens":11,"cached_input_tokens":1,"output_tokens":3}}'
+"#,
+    );
+    dir
+}
+fn run(root: &Path, args: &[&str], input: &str) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rma"))
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+        .env("HOME", root)
+        .env("RMA_HOME", root)
+        .current_dir(root)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let output = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{output}");
+    output
+}
+#[test]
+fn independent_then_critique_after_restart() {
+    let dir = fixture();
+    let root = dir.path();
+    let session = &["chat", "--resume"];
+    let out = run(root, &["chat"], "/debate Is this a good plan?\n");
+    assert!(
+        out.contains("CLAUDE_VIEW") && out.contains("CODEX_VIEW"),
+        "{out}"
+    );
+    let prompt = |name: &str| fs::read_to_string(root.join(format!("{name}.prompt"))).unwrap();
+    for a in ["claude", "codex"] {
+        let p = prompt(a);
+        assert!(p.contains("good plan") && !p.contains("_VIEW"), "{p}");
+    }
+    let out = run(root, session, "/round\n");
+    assert!(prompt("claude").contains("CODEX_VIEW"), "{out}");
+    assert!(prompt("codex").contains("CLAUDE_VIEW"), "{out}");
+    for agent in ["claude", "codex"] {
+        let args = fs::read_to_string(root.join(format!("{agent}.args"))).unwrap();
+        assert!(
+            args.contains("resume") && args.contains(&format!("{agent}-test")),
+            "{args}"
+        );
+        assert!(!prompt(agent).contains("PRIVATE_ROOM_A"));
+    }
+    let out = run(root, session, "/history\n");
+    assert!(
+        out.contains("CLAUDE_VIEW") && out.contains("CODEX_VIEW"),
+        "{out}"
+    );
+}
+#[test]
+fn directed_message_redacts_and_isolates_failure() {
+    let dir = fixture();
+    let root = dir.path();
+    let session = &["chat", "--resume"];
+    let out = run(root, &["chat"], "/ask claude api_key=0123456789abcdef\n");
+    assert!(!out.contains("0123456789abcdef"));
+    assert!(!root.join("codex.prompt").exists());
+    let prompt = fs::read_to_string(root.join("claude.prompt")).unwrap();
+    assert!(!prompt.contains("0123456789abcdef"));
+    executable(root, "claude", "echo secret-diagnostic >&2; exit 1");
+    let out = run(root, session, "/all Hello\n");
+    assert!(
+        out.contains("CODEX_VIEW") && !out.contains("secret-diagnostic"),
+        "{out}"
+    );
+}
+
+#[test]
+fn canary_stays_in_its_conversation() {
+    let dir = fixture();
+    let root = dir.path();
+    let canary = "PRIVATE_ROOM_A_7473";
+    run(root, &["chat"], &format!("/all {canary}\n"));
+    let prompt = |name: &str| fs::read_to_string(root.join(format!("{name}.prompt"))).unwrap();
+    assert!(prompt("claude").contains(canary));
+    for input in ["/debate Public question\n", "/round\n", "/history\n"] {
+        let command: &[&str] = if input.starts_with("/debate") {
+            &["chat"]
+        } else {
+            &["chat", "--resume"]
+        };
+        let out = run(root, command, input);
+        assert!(!out.contains(canary));
+        for name in ["claude", "codex"] {
+            assert!(!prompt(name).contains(canary));
+        }
+    }
+}
+
+#[test]
+fn fork_preserves_history_without_reusing_native_sessions() {
+    let dir = fixture();
+    let root = dir.path();
+    run(
+        root,
+        &["chat"],
+        "/debate first\n/checkpoint begin\n/round\n",
+    );
+    let list = run(root, &["chat", "list"], "");
+    let id = list.split_whitespace().next().unwrap();
+    let result = run(root, &["chat", "restore", id, "begin"], "");
+    let fork = result.split_whitespace().last().unwrap();
+    assert_ne!(fork, id);
+    let json = run(root, &["chat", "export", fork, "--json"], "");
+    let data: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let messages = data["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert!(messages
+        .iter()
+        .all(|m| m["conversation_id"] == fork && m["round"].as_u64().unwrap() <= 1));
+    run(root, &["chat", "--resume", fork], "/round\n");
+    for name in ["claude", "codex"] {
+        let args = fs::read_to_string(root.join(format!("{name}.args"))).unwrap();
+        assert!(!args.contains("resume"), "{args}");
+    }
+    let md = run(root, &["chat", "export", id], "");
+    assert!(md.contains("CLAUDE_VIEW") && md.contains("CODEX_VIEW"));
+    run(root, &["chat", "delete", fork, "--yes"], "");
+    let list = run(root, &["chat", "list"], "");
+    assert!(!list.contains(fork) && list.contains(id));
+}
+
+#[test]
+fn manual_prompt_honors_session_privacy_after_restart() {
+    let dir = fixture();
+    let root = dir.path();
+    run(
+        root,
+        &["chat", "--anonymize"],
+        "/all Contact ana@example.org\n/claude private_canary\n",
+    );
+    run(
+        root,
+        &["chat", "--resume"],
+        "/codex Contact ana@example.org\n",
+    );
+    run(
+        root,
+        &["chat", "prompt", "web", "--output", "request.md"],
+        "",
+    );
+    for path in ["request.md", "codex.prompt"] {
+        let p = fs::read_to_string(root.join(path)).unwrap();
+        assert!(
+            !p.contains("private_canary") && !p.contains("ana@example.org"),
+            "{p}"
+        );
+        assert!(p.contains("[EMAIL_1]"), "{p}");
+    }
+    let out = run(root, &["chat", "import", "web", "-"], "WEB_VIEW");
+    assert!(out.contains("added"), "{out}");
+    run(root, &["chat", "--resume"], "/round\n");
+    assert!(fs::read_to_string(root.join("codex.prompt"))
+        .unwrap()
+        .contains("WEB_VIEW"));
+}
+
+#[test]
+fn automatic_rounds_end_with_one_moderator_and_filter_by_recipient() {
+    let dir = fixture();
+    let root = dir.path();
+    run(
+        root,
+        &[
+            "chat",
+            "send",
+            "--auto",
+            "--rounds",
+            "2",
+            "/debate",
+            "One question",
+        ],
+        "",
+    );
+    let json = run(root, &["chat", "export", "--json"], "");
+    let data: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let ms = data["messages"].as_array().unwrap();
+    assert_eq!(ms.len(), 6, "{json}");
+    assert_eq!(ms[5]["type"], "moderation");
+    assert_eq!(ms[5]["round"], 2);
+    let out = run(
+        root,
+        &[
+            "chat",
+            "show",
+            "from=codex",
+            "to=claude",
+            "round=2",
+            "type=critique",
+        ],
+        "",
+    );
+    assert!(
+        out.contains("CODEX_VIEW") && !out.contains("CLAUDE_VIEW"),
+        "{out}"
+    );
+}
+
+#[test]
+fn resume_cannot_silently_broadcast_to_unselected_agents() {
+    let dir = fixture();
+    let root = dir.path();
+    run(root, &["chat"], "/all old question\n");
+    let out = Command::new(env!("CARGO_BIN_EXE_rma"))
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+        .env("HOME", root)
+        .env("RMA_HOME", root)
+        .current_dir(root)
+        .args([
+            "chat",
+            "send",
+            "-s",
+            "last",
+            "--agents",
+            "claude",
+            "private follow-up",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("participants differ"));
+    let history = run(root, &["chat", "export", "--json"], "");
+    assert!(!history.contains("private follow-up"));
+}

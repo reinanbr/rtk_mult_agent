@@ -5,6 +5,15 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `rma chat`: one conversation between you and several agents (Claude Code, Codex CLI, any
+  command, or a chat you paste into by hand). Modes: independent, collaborative, debate,
+  directed, moderator. Agents get only what they haven't seen, in their own CLI session.
+  Agents get no file access or commands unless `access = "read"`. Rounds are bounded and
+  wait for `/round` by default. History, shared context, checkpoints and export (Markdown,
+  JSON) stay on this machine. New crate `rtk-mult-agent-collab`, new `[collaboration]`
+  config section. See docs/COLLABORATION.md.
+
 ## [0.2.14] - 2026-12-18
 
 ### Added

@@ -1,0 +1,701 @@
+//! Conversations with simulated agents: no CLI is run and no token spent.
+
+use rma_collab::adapter::{Adapter, AdapterError, Reply, Turn};
+use rma_collab::context::Topic;
+use rma_collab::engine::{export_prompt, import, Engine, Event};
+use rma_collab::message::{Draft, Kind, Message, Usage};
+use rma_collab::prompt::Task;
+use rma_collab::store::{self, RunStatus, Store};
+use rma_core::config::{CollabMode, CollaborationConfig};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+type Script = Box<dyn Fn(usize, &Turn, &AtomicBool) -> Result<String, AdapterError> + Send + Sync>;
+
+/// Answers with a script and remembers every turn it got.
+struct Mock {
+    name: &'static str,
+    script: Script,
+    seen: Mutex<Vec<Turn>>,
+    manual: bool,
+    cumulative: bool,
+}
+
+impl Mock {
+    fn new(
+        name: &'static str,
+        f: impl Fn(usize, &Turn, &AtomicBool) -> Result<String, AdapterError> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            script: Box::new(f),
+            seen: Mutex::default(),
+            manual: false,
+            cumulative: false,
+        })
+    }
+    /// `<name>-says-<turn>`
+    fn echo(name: &'static str) -> Arc<Self> {
+        Self::new(name, move |n, _, _| Ok(format!("{name}-says-{n}")))
+    }
+    fn prompt(&self, n: usize) -> String {
+        self.seen.lock().unwrap()[n - 1].prompt.clone()
+    }
+    fn session(&self, n: usize) -> Option<String> {
+        self.seen.lock().unwrap()[n - 1].session.clone()
+    }
+    fn turns(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+}
+
+impl Adapter for Mock {
+    fn provider(&self) -> String {
+        "nobody".into()
+    }
+    fn manual(&self) -> bool {
+        self.manual
+    }
+    fn run(&self, t: &Turn, cancel: &AtomicBool) -> Result<Reply, AdapterError> {
+        let n = {
+            let mut s = self.seen.lock().unwrap();
+            s.push(t.clone());
+            s.len()
+        };
+        let text = (self.script)(n, t, cancel)?;
+        let k = if self.cumulative { n as u64 } else { 1 };
+        Ok(Reply {
+            text,
+            session: Some(format!("{}-session", self.name)),
+            usage: Usage {
+                input: 100 * k,
+                cached: 0,
+                output: 10 * k,
+            },
+            cumulative: self.cumulative,
+        })
+    }
+}
+
+fn cfg() -> CollaborationConfig {
+    CollaborationConfig {
+        require_user_approval: false,
+        moderator: String::new(),
+        ..Default::default()
+    }
+}
+
+type Events = Arc<Mutex<Vec<Event>>>;
+
+fn engine_on(s: Store, cfg: CollaborationConfig, mocks: &[&Arc<Mock>]) -> (Engine, Events) {
+    let ev = Events::default();
+    let sink = ev.clone();
+    let adapters: BTreeMap<String, Arc<dyn Adapter>> = mocks
+        .iter()
+        .map(|m| (m.name.to_string(), (*m).clone() as Arc<dyn Adapter>))
+        .collect();
+    let e = Engine::with_adapters(
+        s,
+        cfg,
+        adapters,
+        Box::new(move |e| sink.lock().unwrap().push(e)),
+    )
+    .unwrap();
+    (e, ev)
+}
+
+fn engine(root: &Path, cfg: CollaborationConfig, mocks: &[&Arc<Mock>]) -> Engine {
+    let names = mocks.iter().map(|m| m.name.to_string()).collect();
+    let s = Store::create(root, "", cfg.mode, names, None).unwrap();
+    engine_on(s, cfg, mocks).0
+}
+
+fn by(ms: &[Message], who: &str) -> Vec<Message> {
+    ms.iter().filter(|m| m.sender == who).cloned().collect()
+}
+
+#[test]
+fn a_message_reaches_every_agent_and_round_one_is_independent() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = (Mock::echo("claude"), Mock::echo("codex"));
+    let mut c = cfg();
+    c.parallel = false; // the second agent runs when the first has already answered
+    let e = engine(d.path(), c, &[&a, &b]);
+    e.discuss(CollabMode::Debate, "THE-QUESTION", true).unwrap();
+    for m in [&a, &b] {
+        assert_eq!(m.turns(), 1);
+        assert!(m.prompt(1).contains("THE-QUESTION"));
+        assert!(!m.prompt(1).contains("-says-"), "{}", m.prompt(1));
+    }
+    let ms = e.store.messages().unwrap();
+    assert_eq!(ms.len(), 3);
+    assert_eq!(ms[0].recipients, ["claude", "codex"]);
+    assert_eq!(ms[1].reply_to.as_deref(), Some("m0001"));
+    assert_eq!(e.store.meta().unwrap().run.unwrap().status, RunStatus::Done);
+}
+
+#[test]
+fn a_debate_goes_analysis_critique_revision_moderator() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = (Mock::echo("claude"), Mock::echo("codex"));
+    let mut c = cfg();
+    c.moderator = "claude".into();
+    let e = engine(d.path(), c, &[&a, &b]);
+    e.discuss(CollabMode::Debate, "Q", false).unwrap();
+    assert_eq!(
+        (a.turns(), b.turns()),
+        (4, 3),
+        "3 rounds, then the moderator"
+    );
+    assert!(a.prompt(2).contains("codex-says-1") && a.prompt(2).contains("critically"));
+    assert!(b.prompt(2).contains("claude-says-1"));
+    // Only what is new, in the CLI's own session.
+    assert!(!a.prompt(3).contains("codex-says-1") && a.prompt(3).contains("codex-says-2"));
+    assert_eq!(a.session(1), None);
+    assert_eq!(a.session(2).as_deref(), Some("claude-session"));
+    assert!(a.prompt(4).contains("moderator") && a.prompt(4).contains("codex-says-3"));
+    let ms = e.store.messages().unwrap();
+    let rounds: Vec<_> = by(&ms, "codex").iter().map(|m| (m.round, m.kind)).collect();
+    assert_eq!(
+        rounds,
+        [
+            (1, Kind::AgentResponse),
+            (2, Kind::Critique),
+            (3, Kind::Critique)
+        ]
+    );
+    assert_eq!(ms.last().unwrap().kind, Kind::Moderation);
+    assert_eq!(e.store.agent("claude").unwrap().usage.input, 400);
+}
+
+#[test]
+fn rounds_wait_for_approval_and_never_run_on_their_own() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = (Mock::echo("claude"), Mock::echo("codex"));
+    let mut c = cfg();
+    c.require_user_approval = true;
+    c.max_rounds = 2;
+    let e = engine(d.path(), c, &[&a, &b]);
+    e.discuss(CollabMode::Debate, "Q", false).unwrap();
+    assert_eq!(a.turns(), 1);
+    // The user steps in between rounds.
+    e.post_to_all("EXTRA-INFO").unwrap();
+    e.round().unwrap();
+    assert_eq!(a.turns(), 2);
+    assert!(a.prompt(2).contains("EXTRA-INFO"));
+    assert_eq!(e.store.meta().unwrap().run.unwrap().status, RunStatus::Done);
+    // Past the maximum: one more, on request.
+    e.round().unwrap();
+    assert_eq!(a.turns(), 3);
+    assert_eq!(e.store.meta().unwrap().run.unwrap().max_rounds, 3);
+}
+
+#[test]
+fn independent_answers_stay_hidden_until_another_mode() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = (Mock::echo("claude"), Mock::echo("codex"));
+    let e = engine(d.path(), cfg(), &[&a, &b]);
+    e.discuss(CollabMode::Independent, "Q1", false).unwrap();
+    e.discuss(CollabMode::Independent, "Q2", false).unwrap();
+    assert!(!a.prompt(2).contains("codex-says"));
+    assert!(e.round().is_err());
+    e.direct("codex", None, false, "Analise a última resposta do Claude")
+        .unwrap();
+    assert!(b.prompt(3).contains("claude-says-1") && b.prompt(3).contains("claude-says-2"));
+}
+
+#[test]
+fn collaborative_agents_build_on_the_same_round() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = (Mock::echo("claude"), Mock::echo("codex"));
+    let mut c = cfg();
+    c.max_rounds = 1;
+    let e = engine(d.path(), c, &[&a, &b]);
+    e.discuss(CollabMode::Collaborative, "Q", false).unwrap();
+    assert!(!a.prompt(1).contains("codex-says"));
+    assert!(b.prompt(1).contains("claude-says-1"));
+}
+
+#[test]
+fn an_agent_answers_another_directly() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = (Mock::echo("claude"), Mock::echo("codex"));
+    let e = engine(d.path(), cfg(), &[&a, &b]);
+    e.discuss(CollabMode::Debate, "Q", true).unwrap();
+    let theirs = by(&e.store.messages().unwrap(), "claude")[0].id.clone();
+    e.direct("codex", Some(&theirs), true, "Concorda?").unwrap();
+    let last = e.store.messages().unwrap().pop().unwrap();
+    assert_eq!((last.sender.as_str(), last.kind), ("codex", Kind::Answer));
+    assert_eq!(last.reply_to.as_ref(), Some(&theirs));
+    assert!(last.is_for("claude"));
+    assert_eq!(a.turns(), 1, "nobody else runs");
+    // /reply: the author of the message goes next.
+    e.reply(&last.id, "por quê?").unwrap();
+    assert_eq!(b.turns(), 3);
+    assert!(e.direct("gemini", None, false, "x").is_err());
+}
+
+#[test]
+fn one_failure_does_not_stop_the_others_and_resume_retries_it() {
+    let d = tempfile::tempdir().unwrap();
+    let a = Mock::echo("claude");
+    let b = Mock::new("codex", |n, _, _| match n {
+        1 => Err(AdapterError::Failed("usage limit".into())),
+        _ => Ok("RECOVERED".into()),
+    });
+    let mut c = cfg();
+    c.require_user_approval = true;
+    let e = engine(d.path(), c, &[&a, &b]);
+    e.discuss(CollabMode::Debate, "Q", false).unwrap();
+    let ms = e.store.messages().unwrap();
+    assert_eq!(by(&ms, "claude")[0].kind, Kind::AgentResponse);
+    assert_eq!(by(&ms, "codex")[0].kind, Kind::Error);
+    e.resume().unwrap();
+    assert_eq!((a.turns(), b.turns()), (1, 2));
+    // Late, but still an independent answer.
+    assert!(!b.prompt(2).contains("claude-says"), "{}", b.prompt(2));
+    e.round().unwrap();
+    assert!(a.prompt(2).contains("RECOVERED") && !a.prompt(2).contains("usage limit"));
+}
+
+#[test]
+fn a_run_stops_when_nobody_can_answer() {
+    let d = tempfile::tempdir().unwrap();
+    let a = Mock::new("claude", |_, _, _| Err(AdapterError::TimedOut(1)));
+    let e = engine(d.path(), cfg(), &[&a]);
+    e.discuss(CollabMode::Debate, "Q", false).unwrap();
+    assert_eq!(a.turns(), 1);
+    assert_eq!(
+        e.store.meta().unwrap().run.unwrap().status,
+        RunStatus::Paused
+    );
+}
+
+#[test]
+fn stop_cancels_running_agents_and_resume_goes_on() {
+    let d = tempfile::tempdir().unwrap();
+    let a = Mock::echo("claude");
+    let b = Mock::new("codex", |n, _, cancel| {
+        let t = Instant::now();
+        while n == 1 && t.elapsed() < Duration::from_secs(20) {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(AdapterError::Cancelled);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok("B".into())
+    });
+    let e = engine(d.path(), cfg(), &[&a, &b]);
+    std::thread::scope(|s| {
+        s.spawn(|| e.discuss(CollabMode::Debate, "Q", false).unwrap());
+        while b.turns() == 0 || e.store.messages().unwrap().len() < 2 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        e.control.cancel.store(true, Ordering::SeqCst);
+    });
+    let run = e.store.meta().unwrap().run.unwrap();
+    assert_eq!((run.status, run.round), (RunStatus::Stopped, 1));
+    e.resume().unwrap();
+    assert_eq!((a.turns(), b.turns()), (3, 4));
+    assert_eq!(e.store.meta().unwrap().run.unwrap().status, RunStatus::Done);
+}
+
+#[test]
+fn pause_lets_the_round_finish() {
+    let d = tempfile::tempdir().unwrap();
+    let slot: Arc<Mutex<Option<Arc<rma_collab::Control>>>> = Arc::default();
+    let s2 = slot.clone();
+    let a = Mock::new("claude", move |_, _, _| {
+        let c = s2.lock().unwrap().clone().unwrap();
+        c.pause.store(true, Ordering::SeqCst);
+        Ok("A".into())
+    });
+    let b = Mock::echo("codex");
+    let e = engine(d.path(), cfg(), &[&a, &b]);
+    *slot.lock().unwrap() = Some(e.control.clone());
+    e.discuss(CollabMode::Debate, "Q", false).unwrap();
+    assert_eq!((a.turns(), b.turns()), (1, 1));
+    assert_eq!(
+        e.store.meta().unwrap().run.unwrap().status,
+        RunStatus::Paused
+    );
+}
+
+#[test]
+fn a_conversation_survives_a_crash_mid_round() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = (Mock::echo("claude"), Mock::echo("codex"));
+    let mut c = cfg();
+    c.require_user_approval = true;
+    let e = engine(d.path(), c.clone(), &[&a, &b]);
+    e.discuss(CollabMode::Debate, "Q", false).unwrap();
+    let id = e.store.id().to_string();
+    let log = e.store.dir().join("messages.jsonl");
+    assert!(Store::open(d.path(), &id).unwrap().engine_lock().is_err());
+    drop(e);
+    // As if killed while writing the second answer.
+    let text = std::fs::read_to_string(&log).unwrap();
+    std::fs::write(&log, &text[..text.len() - 20]).unwrap();
+
+    let s = Store::open(d.path(), &id).unwrap();
+    assert_eq!(s.messages().unwrap().len(), 2);
+    let missing = if by(&s.messages().unwrap(), "claude").is_empty() {
+        &a
+    } else {
+        &b
+    };
+    let before = (a.turns(), b.turns());
+    let (e, _) = engine_on(s, c, &[&a, &b]);
+    e.round().unwrap();
+    assert_eq!(missing.turns(), 2, "only the lost answer is asked again");
+    assert_eq!(a.turns() + b.turns(), before.0 + before.1 + 1);
+    let ids: Vec<_> = e
+        .store
+        .messages()
+        .unwrap()
+        .iter()
+        .map(|m| m.id.clone())
+        .collect();
+    assert_eq!(ids, ["m0001", "m0002", "m0003"]);
+}
+
+#[test]
+fn lost_and_oversized_cli_sessions_restart_from_a_snapshot() {
+    let d = tempfile::tempdir().unwrap();
+    let a = Mock::new("claude", |n, t, _| {
+        if n == 2 {
+            assert!(t.session.is_some());
+            return Err(AdapterError::SessionLost);
+        }
+        Ok(format!("A{n}"))
+    });
+    let mut c = cfg();
+    c.context.max_agent_tokens = 1_000;
+    let e = engine(d.path(), c.clone(), &[&a]);
+    e.direct("claude", None, false, "FIRST").unwrap();
+    e.direct("claude", None, false, "SECOND").unwrap();
+    assert_eq!(a.turns(), 3);
+    assert_eq!(a.session(3), None);
+    assert!(a.prompt(3).contains("FIRST") && a.prompt(3).contains("SECOND"));
+    drop(e);
+
+    let a = Mock::echo("claude");
+    c.context.max_agent_tokens = 99; // each mock turn reads 100
+    let e = engine(d.path(), c, &[&a]);
+    e.direct("claude", None, false, "FIRST").unwrap();
+    e.direct("claude", None, false, "SECOND").unwrap();
+    assert_eq!(a.session(2), None);
+    assert!(a.prompt(2).contains("FIRST"));
+}
+
+#[test]
+fn token_limit_and_cumulative_usage() {
+    let d = tempfile::tempdir().unwrap();
+    let mut m = Arc::into_inner(Mock::echo("codex")).unwrap();
+    m.cumulative = true;
+    let a = Arc::new(m);
+    let mut c = cfg();
+    c.max_session_tokens = 300;
+    let e = engine(d.path(), c, &[&a]);
+    for _ in 0..4 {
+        e.direct("codex", None, false, "x").unwrap();
+    }
+    // 110 a turn, not 110 + 220 + …; the limit is reached after the third.
+    assert_eq!(e.store.total_usage().unwrap().total(), 330);
+    assert_eq!(a.turns(), 3);
+    assert_eq!(
+        e.store.messages().unwrap().last().unwrap().kind,
+        Kind::Error
+    );
+}
+
+#[test]
+fn notes_feed_the_context_but_never_as_facts() {
+    let d = tempfile::tempdir().unwrap();
+    let a = Mock::new("claude", |n, _, _| {
+        Ok(match n {
+            1 => "x\n<notes>\nfact: CLAIMED\nquestion @codex: WHY?\n</notes>".into(),
+            _ => "ok\n<notes>\nagreement m0003: yes\n</notes>".to_string(),
+        })
+    });
+    let b = Mock::new("codex", |n, t, _| {
+        if n == 2 {
+            assert!(t.prompt.contains("WHY?") && t.prompt.contains("CLAIMED"));
+        }
+        Ok(match n {
+            1 => "y".into(),
+            _ => "z\n<notes>\nanswers c3\nagreement m0002: right\n</notes>".to_string(),
+        })
+    });
+    let mut c = cfg();
+    c.max_rounds = 5;
+    c.stop_on_consensus = true;
+    let e = engine(d.path(), c, &[&a, &b]);
+    e.note(Topic::Fact, "FROM-USER").unwrap();
+    e.discuss(CollabMode::Debate, "Q", false).unwrap();
+    assert!(a.prompt(1).contains("FROM-USER"));
+    let ctx = e.store.context().unwrap();
+    let facts: Vec<_> = ctx.open(Topic::Fact).map(|e| e.text.as_str()).collect();
+    assert_eq!(facts, ["FROM-USER"]);
+    assert_eq!(ctx.open(Topic::Interpretation).count(), 1);
+    assert_eq!(ctx.open(Topic::Question).count(), 0, "answered in round 2");
+    assert_eq!(a.turns(), 2, "stopped on consensus");
+    e.accept("c2").unwrap();
+    let v = std::fs::read_to_string(e.store.dir().join("decisions.json")).unwrap();
+    assert!(v.contains("CLAIMED"));
+}
+
+#[test]
+fn a_moderator_records_questions_but_no_positions() {
+    let d = tempfile::tempdir().unwrap();
+    let a = Mock::new("claude", |_, _, _| {
+        Ok("sum\n<notes>\ndisagreement m0001: X\nquestion @user: Y\n</notes>".into())
+    });
+    let e = engine(d.path(), cfg(), &[&a]);
+    e.post_to_all("Q").unwrap();
+    e.summary().unwrap();
+    let c = e.store.context().unwrap();
+    assert_eq!(c.open(Topic::Disagreement).count(), 0);
+    assert_eq!(c.open(Topic::Question).count(), 1);
+}
+
+#[test]
+fn anonymized_outside_real_inside() {
+    let d = tempfile::tempdir().unwrap();
+    let a = Mock::new("claude", |_, t, _| {
+        assert!(!t.prompt.contains("Maria") && !t.prompt.contains("m@x.org"));
+        Ok("Fale com [NAME_1]".into())
+    });
+    let mut c = cfg();
+    c.privacy.anonymize = true;
+    c.privacy.terms = vec!["Maria Lima".into()];
+    let e = engine(d.path(), c, &[&a]);
+    e.direct(
+        "claude",
+        None,
+        false,
+        "Maria Lima, m@x.org, password=hunter2hunter2",
+    )
+    .unwrap();
+    let ms = e.store.messages().unwrap();
+    assert!(ms[0].content.contains("Maria Lima") && !ms[0].content.contains("hunter2"));
+    assert_eq!(ms[1].content, "Fale com Maria Lima");
+}
+
+#[test]
+fn manual_agents_get_a_prompt_and_their_answer_joins_the_round() {
+    let d = tempfile::tempdir().unwrap();
+    let a = Mock::echo("claude");
+    let mut w = Arc::into_inner(Mock::echo("web")).unwrap();
+    w.manual = true;
+    let w = Arc::new(w);
+    let mut c = cfg();
+    c.require_user_approval = true;
+    let s = Store::create(
+        d.path(),
+        "",
+        c.mode,
+        vec!["claude".into(), "web".into()],
+        None,
+    )
+    .unwrap();
+    let (e, ev) = engine_on(s, c.clone(), &[&a, &w]);
+    e.discuss(CollabMode::Debate, "Q", false).unwrap();
+    assert_eq!(w.turns(), 0);
+    let path = ev
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|e| match e {
+            Event::PromptReady { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(std::fs::read_to_string(path).unwrap().contains("Q"));
+
+    let here = ["claude".to_string()];
+    let bring = |who: &str, kind| {
+        import(
+            &e.store,
+            &here,
+            who,
+            "WEB-ANSWER",
+            kind,
+            None,
+            Some("ChatGPT Web".into()),
+        )
+    };
+    let m = bring("web", None).unwrap().unwrap();
+    assert_eq!((m.round, m.origin.as_deref()), (1, Some("ChatGPT Web")));
+    assert!(
+        bring("web", None).unwrap().is_none(),
+        "the same answer twice"
+    );
+    assert!(bring("claude", None).is_err() && bring("user", None).is_err());
+    assert!(bring("guest", Some(Kind::Summary)).is_err());
+    e.round().unwrap();
+    assert!(a.prompt(2).contains("WEB-ANSWER"));
+    let p = export_prompt(&e.store, &c, "guest", Task::Build).unwrap();
+    assert!(p.contains("WEB-ANSWER") && p.contains("claude-says-1"));
+}
+
+#[test]
+fn concurrent_writers_lose_and_duplicate_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Store::create(
+        d.path(),
+        "",
+        CollabMode::Debate,
+        vec!["claude".into()],
+        None,
+    )
+    .unwrap();
+    let id = s.id().to_string();
+    // Separate `Store`s, as separate processes would have.
+    std::thread::scope(|sc| {
+        for w in 0..4 {
+            let (root, id) = (d.path(), &id);
+            sc.spawn(move || {
+                let s = Store::open(root, id).unwrap();
+                for n in 0..15 {
+                    let mut m = Draft::new("user", vec![], Kind::UserMessage, &format!("{w}-{n}"));
+                    // Two writers share each key.
+                    m.dedup_key = Some(format!("{}-{n}", w / 2));
+                    s.post(m).unwrap();
+                    s.update_meta(|m| m.runs += 1).unwrap();
+                }
+            });
+        }
+    });
+    let ms = s.messages().unwrap();
+    assert_eq!(ms.len(), 30);
+    assert!(ms
+        .iter()
+        .enumerate()
+        .all(|(i, m)| m.seq() as usize == i + 1));
+    assert_eq!(s.meta().unwrap().runs, 60);
+}
+
+#[test]
+fn checkpoints_restore_into_a_new_conversation() {
+    let d = tempfile::tempdir().unwrap();
+    let a = Mock::echo("claude");
+    let e = engine(d.path(), cfg(), &[&a]);
+    e.direct("claude", None, false, "BEFORE").unwrap();
+    e.store.checkpoint(Some("cp")).unwrap();
+    assert!(e.store.checkpoint(Some("cp")).is_err());
+    assert!(e.store.checkpoint(Some("../x")).is_err());
+    e.direct("claude", None, false, "AFTER").unwrap();
+    let r = e.store.restore(d.path(), "cp").unwrap();
+    assert_ne!(r.id(), e.store.id());
+    assert_eq!(r.messages().unwrap().len(), 2);
+    assert_eq!(r.agent("claude").unwrap().native_session, None);
+    assert_eq!(e.store.messages().unwrap().len(), 4);
+
+    let old = e.store.id().to_string();
+    assert!(store::delete(d.path(), &old).is_err(), "in use");
+    drop(e);
+    store::delete(d.path(), &old).unwrap();
+    assert_eq!(store::list(d.path()).len(), 1);
+    assert!(store::delete(d.path(), "../x").is_err());
+}
+
+#[test]
+fn exports_keep_every_original() {
+    let d = tempfile::tempdir().unwrap();
+    let a = Mock::echo("claude");
+    let e = engine(d.path(), cfg(), &[&a]);
+    e.direct("claude", None, false, "Olá").unwrap();
+    e.summary().unwrap();
+    let j: serde_json::Value = serde_json::from_str(&e.store.export_json().unwrap()).unwrap();
+    assert_eq!(j["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(j["messages"][2]["type"], "summary");
+    assert_eq!(j["usage"]["claude"]["input"], 200);
+    let md = e.store.export_markdown().unwrap();
+    assert!(md.contains("Olá") && md.contains("claude-says-2") && md.contains("re m0001"));
+}
+
+#[cfg(unix)]
+#[test]
+fn everything_is_private_to_the_user() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let a = Mock::echo("claude");
+    let e = engine(d.path(), cfg(), &[&a]);
+    e.direct("claude", None, false, "x").unwrap();
+    let mut todo = vec![e.store.dir().to_path_buf()];
+    while let Some(p) = todo.pop() {
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{}", p.display());
+        if p.is_dir() {
+            todo.extend(std::fs::read_dir(p).unwrap().map(|e| e.unwrap().path()));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- real processes
+
+#[cfg(unix)]
+mod processes {
+    use super::*;
+    use rma_collab::adapter::build;
+    use rma_core::config::{AdapterKind, CollabAgentConfig};
+
+    fn turn(cwd: &Path, secs: u64) -> Turn {
+        Turn {
+            system: "SYS".into(),
+            prompt: "PROMPT".into(),
+            session: None,
+            cwd: cwd.into(),
+            timeout: Duration::from_secs(secs),
+        }
+    }
+
+    fn sh(script: &str) -> Arc<dyn Adapter> {
+        build(
+            "x",
+            &CollabAgentConfig {
+                adapter: Some(AdapterKind::Command),
+                command: ["sh", "-c", script].map(String::from).to_vec(),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn command_agents() {
+        let d = tempfile::tempdir().unwrap();
+        let no = AtomicBool::new(false);
+        let r = sh("cat; pwd").run(&turn(d.path(), 10), &no).unwrap();
+        assert!(r.text.starts_with("SYS\n\nPROMPT"), "{}", r.text);
+        let e = sh("echo token=abcdefghijkl >&2; echo auth_token=abcdefghijkl >&2; exit 3")
+            .run(&turn(d.path(), 10), &no)
+            .unwrap_err();
+        assert!(
+            matches!(&e, AdapterError::Failed(s) if s.contains("[REDACTED]")),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn slow_agents_are_stopped() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Instant::now();
+        let no = AtomicBool::new(false);
+        let r = sh("exec sleep 30").run(&turn(d.path(), 1), &no);
+        assert_eq!(r.unwrap_err(), AdapterError::TimedOut(1));
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                cancel.store(true, Ordering::SeqCst);
+            });
+            let r = sh("exec sleep 30").run(&turn(d.path(), 25), &cancel);
+            assert_eq!(r.unwrap_err(), AdapterError::Cancelled);
+        });
+        assert!(t.elapsed() < Duration::from_secs(15));
+    }
+}
