@@ -14,6 +14,14 @@ Versions follow [SemVer](https://semver.org/).
   its time, files changed and tokens.
 - Permission questions of Claude Code are put to you in the chat instead of being refused.
 - `/allow network`: Codex's commands may use the network and local ports.
+- The agents think together before work starts. In `rma one` both look at a request for work at
+  the same time and propose what to do, then each answers the other's proposal, and the plan is
+  made from that exchange; it is shown as one voice thinking, a few lines from each (`/show <id>`
+  for all). In `rma chat` team mode they all propose at the same time and the plan takes the best
+  of every proposal.
+- The panel shows each agent of the team on its own: its task, its time, its last three steps in
+  plain words ("reads lib/a.dart", "runs flutter analyze") and, for one that waits, what it waits
+  for. The task being worked on is marked in the list.
 
 ### Changed
 - A team works in parallel on tasks that touch different files (`parallel = false`: as before).
@@ -21,6 +29,7 @@ Versions follow [SemVer](https://semver.org/).
 - Agents asked for work finish and check it instead of starting further improvements, and a
   discussion ends when all that is left waits for the user.
 - `--mode fusion` also works on the project. `/think` stays read-only.
+- Plans avoid a first task that every other agent has to wait for.
 
 ### Fixed
 - Text typed while the agents worked was mixed with their output and could be sent half written.

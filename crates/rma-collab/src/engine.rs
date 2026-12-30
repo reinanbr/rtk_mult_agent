@@ -5,6 +5,7 @@
 
 mod fusion;
 mod team;
+pub use fusion::{CRITICISM as FUSION_REPLIES, DRAFTS as FUSION_DRAFTS};
 pub use team::HARD_MAX_TURNS;
 
 use crate::adapter::{self, Adapter, AdapterError, Turn};
@@ -62,6 +63,8 @@ pub enum Event {
         max: u32,
         agent: String,
         what: String,
+        /// Board entries the turn is about.
+        ids: Vec<String>,
     },
     /// The team's tasks, after a change.
     Board(Vec<Entry>),

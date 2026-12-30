@@ -1226,7 +1226,8 @@ impl Quiet {
             return false;
         }
         match ev {
-            Event::Message(m) => m.sender != USER && m.sender != FUSION,
+            // What each one proposes stays in sight, in short.
+            Event::Message(m) => m.sender != USER && m.sender != FUSION && m.kind != Kind::Draft,
             Event::Round { .. } | Event::Step { .. } | Event::Started { .. } => true,
             Event::Finished { .. } => true,
             // Without the panel: the board when it is made and when a task is through.
@@ -1261,10 +1262,28 @@ fn on_screen(screen: &mut Option<Screen>, ev: &Event) -> Option<String> {
         }
         // In the panel while they work; once more when they are done.
         Event::Board(t) => {
-            s.tasks = board(t).lines().map(String::from).collect();
+            s.board = t.clone();
+            s.tasks = board(t, &s.working_ids())
+                .lines()
+                .map(String::from)
+                .collect();
+        }
+        Event::Step {
+            agent, what, ids, ..
+        } => {
+            s.step(agent, what, ids);
+            s.tasks = board(&s.board, &s.working_ids())
+                .lines()
+                .map(String::from)
+                .collect();
+            return event_line(ev);
         }
         Event::Finished { agent, usage, secs } => {
             let did = s.finished(agent);
+            s.tasks = board(&s.board, &s.working_ids())
+                .lines()
+                .map(String::from)
+                .collect();
             let did = if did.is_empty() {
                 did
             } else {
@@ -1279,6 +1298,10 @@ fn on_screen(screen: &mut Option<Screen>, ev: &Event) -> Option<String> {
         }
         Event::Failed { agent, .. } => {
             s.finished(agent);
+            s.tasks = board(&s.board, &s.working_ids())
+                .lines()
+                .map(String::from)
+                .collect();
             return event_line(ev);
         }
         ev => return event_line(ev),
@@ -1419,7 +1442,7 @@ fn local(e: &Engine, c: Command) -> Result<()> {
         Command::Diff(f) => diff(e, f.as_deref())?,
         Command::Tasks => match e.board()? {
             b if b.is_empty() => println!("no tasks: /team <goal> gives the agents one"),
-            b => println!("{}", board(&b)),
+            b => println!("{}", board(&b, &[])),
         },
         Command::History(f) => {
             for m in f.apply(&s.messages()?) {
@@ -1618,8 +1641,8 @@ fn note_line(n: &Note) -> Option<(String, String)> {
     Some((mark, printable(&text)))
 }
 
-/// The task board, one line per task.
-fn board(tasks: &[Entry]) -> String {
+/// The task board, one line per task; `working`: those an agent is on right now.
+fn board(tasks: &[Entry], working: &[String]) -> String {
     let done = tasks.iter().filter(|e| !e.open).count();
     let mut out = format!(
         "{} {}",
@@ -1632,6 +1655,14 @@ fn board(tasks: &[Entry]) -> String {
         let (mark, state) = match e.state {
             _ if !e.open && dropped => (ui::dim("✕"), "dropped"),
             _ if !e.open => (ui::green("✔"), ""),
+            _ if working.contains(&e.id) => (
+                ui::bold_cyan("▶"),
+                if e.state == Some(TaskState::Review) {
+                    "being reviewed"
+                } else {
+                    "in progress"
+                },
+            ),
             Some(TaskState::Review) => (ui::yellow("◐"), "in review"),
             Some(TaskState::Rework) => (ui::red("↺"), "sent back"),
             Some(TaskState::Blocked) => (ui::red("■"), "blocked"),
@@ -1663,8 +1694,10 @@ fn print_card(m: &Message) {
     if m.recipients.len() == 1 && m.recipients[0] != USER {
         info.push(format!("to {}", m.recipients[0]));
     }
-    if !matches!(m.kind, Kind::AgentResponse | Kind::UserMessage) {
-        info.push(m.kind.as_str().replace('_', " "));
+    match m.kind {
+        Kind::AgentResponse | Kind::UserMessage => {}
+        Kind::Hypothesis => info.push("ideas".into()),
+        k => info.push(k.as_str().replace('_', " ")),
     }
     info.push(m.id.clone());
     if let Some(o) = &m.origin {
@@ -1699,14 +1732,47 @@ fn print_card(m: &Message) {
     }
 }
 
-/// As the conversation goes: what lies behind a fused answer waits in /history.
+/// As the conversation goes. Of what lies behind a fused answer, what each agent proposed
+/// and what it answered the other, in short: the whole waits in /history.
 fn print_live(m: &Message) {
     let (prose, notes) = parse_reply(&m.content);
     let empty = prose.trim().is_empty() && notes.iter().all(|n| note_line(n).is_none());
-    if m.kind != Kind::Draft && !empty {
-        print_message(m);
+    if empty {
+        return;
+    }
+    if m.kind != Kind::Draft {
+        return print_message(m);
+    }
+    // One voice thinking: each agent's part in its color, under RMA.
+    let what = match m.round {
+        engine::FUSION_DRAFTS => "thinks",
+        engine::FUSION_REPLIES => "answers the other",
+        _ => return,
+    };
+    if !ui::enabled() {
+        return;
+    }
+    let edge = ui::dim("┆");
+    println!(
+        "\n{edge} {}  {} {}",
+        ui::bold("RMA"),
+        tint(&m.sender, &format!("● {}", m.sender)),
+        ui::dim(&format!("{what} · {}", m.id))
+    );
+    let lines = markdown::render(&printable(&prose), ui::width() - 4);
+    for l in lines.iter().take(IDEA_LINES) {
+        println!("{edge}   {}", ui::dim(&l.replacen(markdown::COPY, "", 1)));
+    }
+    if lines.len() > IDEA_LINES {
+        println!(
+            "{edge}   {}",
+            ui::dim(&format!("… /show {} for all of it", m.id))
+        );
     }
 }
+
+/// Lines of a proposal shown as it comes.
+const IDEA_LINES: usize = 8;
 
 fn print_message(m: &Message) {
     if ui::enabled() {
@@ -1761,6 +1827,7 @@ fn event_line(e: &Event) -> Option<String> {
             max,
             agent,
             what,
+            ..
         } => heading(&format!("Turn {turn}/{max} · {agent} {what}")),
         Event::Activity { agent, text } => {
             let text: String = printable(text)
@@ -1770,7 +1837,7 @@ fn event_line(e: &Event) -> Option<String> {
             format!("{} {}", tint(agent, "  ›"), ui::dim(&text))
         }
         Event::Board(tasks) if tasks.is_empty() => return None,
-        Event::Board(tasks) => format!("\n{}", board(tasks)),
+        Event::Board(tasks) => format!("\n{}", board(tasks, &[])),
         Event::Started { agent } => ui::dim(&format!("{agent} is thinking…")),
         Event::Finished { agent, usage, secs } => ui::dim(&format!(
             "{agent} answered in {secs} s ({} tokens in, {} out)",

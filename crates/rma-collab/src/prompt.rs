@@ -55,7 +55,8 @@ pub fn team_text(task: Task, b: &Brief) -> String {
     let ids = &b.ids;
     let what = match task {
         Task::Plan => format!(
-            "Plan the team's work. First look at what is there: files, conventions, how it is built, run and \
+            "Plan the team's work. If the agents proposed what to do above, the plan is made from the best of all \
+the proposals, whoever wrote them; where they disagree, decide by the evidence and say why. First look at what is there: files, conventions, how it is built, run and \
 checked. It can be any kind of project (software, text, data, research, design) or an empty directory. Don't do the \
 work yet. Write a short plan: what the result will be, how the team will know that it is reached (checks someone can \
 carry out), what is uncertain; settle doubts with a stated assumption. Then record the tasks in the order to do them, \
@@ -66,7 +67,9 @@ goal: one) and share them out among {}.\n\
 Time matters: agents work at the same time on tasks that begin with [parallel] (`task @agent: [parallel] ...`), and \
 on the others one after the other. Split the work so that each agent has some of these from the start. Mark only tasks \
 that change different files and don't need each other's result, name the files each may change, and leave what they \
-have in common (a changelog, a manifest, the final build) to a later task without the mark.",
+have in common (a changelog, a manifest, the final build) to a later task without the mark. A first task without the \
+mark keeps every other agent waiting until it is done: avoid it. Rather than a shared base built first, let each agent \
+make what its own files need, and leave bringing it together to a later task.",
             b.team
         ),
         Task::PlanReview => "Examine the plan against the goal and the project itself, before work starts: what is \

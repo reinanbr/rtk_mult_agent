@@ -765,7 +765,9 @@ fn member(name: &'static str, f: Box<TeamScript>) -> Arc<Mock> {
             let rest = p.split_once(a).unwrap().1;
             rest.split_once(b).unwrap().0.to_string()
         };
-        let (kind, ids) = if p.contains("Plan the team's work") {
+        let (kind, ids) = if p.contains("Before anyone plans") {
+            ("ideas", String::new())
+        } else if p.contains("Plan the team's work") {
             ("plan", String::new())
         } else if p.contains("Examine the plan") {
             ("plan review", String::new())
@@ -789,6 +791,7 @@ fn routine(kind: &str, ids: &str) -> Result<String, AdapterError> {
         "work" => format!("finished {ids}: ran it"),
         "review" => format!("approve {ids}: looked"),
         "check" => "achieved".into(),
+        "ideas" => "build A and B".into(),
         _ => "done".into(),
     })
 }
@@ -797,7 +800,8 @@ fn routine(kind: &str, ids: &str) -> Result<String, AdapterError> {
 fn turns(e: &Engine) -> Vec<String> {
     let ms = e.store.messages().unwrap();
     ms.iter()
-        .filter(|m| m.sender != "user" && m.kind != Kind::Error)
+        // The ideas before the plan: `the_team_proposes_together_before_the_plan`.
+        .filter(|m| m.sender != "user" && !matches!(m.kind, Kind::Error | Kind::Hypothesis))
         .map(|m| format!("{}:{}", m.sender, m.kind))
         .collect()
 }
@@ -829,11 +833,16 @@ fn a_team_plans_works_reviews_and_checks() {
         ]
     );
     assert_eq!(status(&e), RunStatus::Done);
-    assert!(a.prompt(1).contains("THE-GOAL") && a.prompt(1).contains("@claude, @codex"));
+    // Each one's first turn is its ideas, both seen by the planner.
     assert!(
-        b.prompt(2).contains("[in review] @claude: build A"),
+        a.prompt(1).contains("Before anyone plans") && b.prompt(1).contains("Before anyone plans")
+    );
+    assert!(a.prompt(2).contains("THE-GOAL") && a.prompt(2).contains("@claude, @codex"));
+    assert!(a.prompt(2).contains("codex ideas"), "{}", a.prompt(2));
+    assert!(
+        b.prompt(3).contains("[in review] @claude: build A"),
         "{}",
-        b.prompt(2)
+        b.prompt(3)
     );
     let board = e.board().unwrap();
     assert!(board.len() == 2 && board.iter().all(|t| !t.open));
@@ -866,7 +875,7 @@ fn work_sent_back_is_done_again_and_changes_hands() {
     let e = engine(d.path(), cfg(), &[&a, &b]);
     e.team("Q").unwrap();
     // Three tries by claude; then codex does it and claude reviews.
-    assert!(a.prompt(3).contains("sent back by codex: NOT-YET"));
+    assert!(a.prompt(4).contains("sent back by codex: NOT-YET"));
     assert_eq!(
         turns(&e)[2..],
         [
@@ -942,7 +951,7 @@ fn a_blocked_task_goes_round_and_then_to_the_user() {
     e.discuss(CollabMode::Team, "USE-THIS-ONE", false).unwrap();
     assert_eq!(status(&e), RunStatus::Done);
     assert_eq!(e.store.meta().unwrap().runs, 1);
-    assert!(b.prompt(2).contains("USE-THIS-ONE"));
+    assert!(b.prompt(3).contains("USE-THIS-ONE"));
 }
 
 #[test]
@@ -970,7 +979,8 @@ fn a_team_without_progress_or_turns_stops() {
     c.team_max_turns = 5;
     let e = engine(d.path(), c, &[&a, &b]);
     e.team("Q").unwrap();
-    assert_eq!((turns(&e).len(), status(&e)), (5, RunStatus::Paused));
+    // The ideas, both at once, are the first of the five.
+    assert_eq!((turns(&e).len(), status(&e)), (4, RunStatus::Paused));
     // Another process picks it up where it was.
     let s = Store::open(d.path(), &e.store.meta().unwrap().id).unwrap();
     drop(e);
@@ -1251,7 +1261,7 @@ fn independent_tasks_are_done_at_the_same_time() {
         .messages()
         .unwrap()
         .iter()
-        .filter(|m| m.sender != "user")
+        .filter(|m| m.sender != "user" && m.kind != Kind::Hypothesis)
         .map(|m| m.round)
         .collect();
     let n = rounds.len();

@@ -6,6 +6,7 @@ use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::{cursor, event, execute, queue, terminal};
 use rma_collab::command;
+use rma_collab::context::Entry;
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -333,7 +334,8 @@ impl Editor {
 /// An agent at work.
 struct Live {
     since: Instant,
-    last: String,
+    /// The last steps, in plain words, and when each began.
+    recent: Vec<(String, Instant)>,
     /// Reads, edits, commands, others.
     did: [usize; 4],
 }
@@ -358,7 +360,10 @@ impl Live {
             _ => 3,
         };
         self.did[i] += 1;
-        self.last = text.into();
+        if self.recent.len() >= STEPS {
+            self.recent.remove(0);
+        }
+        self.recent.push((plain(text), Instant::now()));
     }
 
     fn summary(&self) -> String {
@@ -368,6 +373,115 @@ impl Live {
             .flatten()
             .collect::<Vec<_>>()
             .join(", ")
+    }
+}
+
+/// Steps of each agent at work kept on the screen.
+const STEPS: usize = 3;
+
+/// A step as the user would say it: "reads lib/a.dart", "runs flutter analyze".
+fn plain(text: &str) -> String {
+    let (verb, what) = text.split_once(' ').unwrap_or((text, ""));
+    let what = what.trim();
+    let file = |w: &str| w.trim_start_matches("./").to_string();
+    match verb {
+        "Read" => format!("reads {}", file(what)),
+        "Write" => format!("writes {}", file(what)),
+        "Edit" | "MultiEdit" | "NotebookEdit" => format!("edits {}", file(what)),
+        "Grep" | "Glob" | "Search" => format!("searches {what}"),
+        "Bash" | "Run" => format!("runs {}", command_words(what)),
+        "WebFetch" | "WebSearch" => format!("looks up {what}"),
+        "Task" | "Agent" => format!("hands off: {what}"),
+        "TodoWrite" => "updates its to-do list".into(),
+        "" | "thinking" => "thinks".into(),
+        v if v.chars().next().is_some_and(char::is_uppercase) => {
+            format!("uses {v} {what}").trim_end().into()
+        }
+        // Codex says what it thinks in words.
+        _ => format!("thinks: {text}"),
+    }
+}
+
+/// The programs a command runs, with their first argument: no `cd`, no shell wrapper.
+fn command_words(cmd: &str) -> String {
+    let mut cmd = cmd.trim();
+    for wrap in [
+        "/bin/bash -lc ",
+        "bash -lc ",
+        "/bin/sh -c ",
+        "sh -c ",
+        "zsh -lc ",
+    ] {
+        if let Some(rest) = cmd.strip_prefix(wrap) {
+            cmd = rest.trim_matches(['"', '\'']);
+        }
+    }
+    // Words of each program in the line; quoted text stays one word.
+    let mut segs: Vec<Vec<String>> = vec![vec![]];
+    let (mut word, mut quote, mut to_file) = (String::new(), None, false);
+    let flush = |word: &mut String, segs: &mut Vec<Vec<String>>, to_file: &mut bool| {
+        if !word.is_empty() {
+            if !std::mem::take(to_file) {
+                if let Some(s) = segs.last_mut() {
+                    s.push(std::mem::take(word));
+                }
+            }
+            word.clear();
+        }
+    };
+    for c in cmd.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => word.push(c),
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '|' | ';' | '&' | '\n' | '(' | ')' => {
+                    flush(&mut word, &mut segs, &mut to_file);
+                    if segs.last().is_some_and(|s| !s.is_empty()) {
+                        segs.push(vec![]);
+                    }
+                }
+                // What follows a redirection is a file; `2>` names a stream.
+                '>' | '<' => {
+                    if word.chars().all(|c| c.is_ascii_digit()) {
+                        word.clear();
+                    }
+                    flush(&mut word, &mut segs, &mut to_file);
+                    to_file = true;
+                }
+                c if c.is_whitespace() => flush(&mut word, &mut segs, &mut to_file),
+                c => word.push(c),
+            },
+        }
+    }
+    flush(&mut word, &mut segs, &mut to_file);
+    let parts: Vec<String> = segs
+        .iter()
+        .filter_map(|words| {
+            let (prog, args) = words.split_first()?;
+            if matches!(prog.as_str(), "cd" | "echo" | "true" | "set" | "export") {
+                return None;
+            }
+            let prog = prog.rsplit('/').next().unwrap_or(prog);
+            let arg = args
+                .iter()
+                .find(|a| !a.starts_with('-') && !a.is_empty() && a.len() <= 30);
+            Some(match arg {
+                Some(a) => format!("{prog} {a}"),
+                None => prog.to_string(),
+            })
+        })
+        .collect();
+    let mut shown: Vec<String> = vec![];
+    for p in parts {
+        if !shown.contains(&p) {
+            shown.push(p);
+        }
+    }
+    match shown.len() {
+        0 => cmd.split_whitespace().next().unwrap_or("a command").into(),
+        1..=3 => shown.join(", "),
+        n => format!("{} and {} more", shown[..3].join(", "), n - 3),
     }
 }
 
@@ -408,6 +522,10 @@ pub struct Screen {
     asked: Instant,
     /// The team's tasks, a line each, kept up to date in place.
     pub tasks: Vec<String>,
+    /// The team's tasks as they were last sent.
+    pub board: Vec<Entry>,
+    /// The team turn each agent is in: what it does, and the tasks it is about.
+    working: BTreeMap<String, (String, Vec<String>)>,
     /// Name on the box.
     title: String,
     opened: Instant,
@@ -449,6 +567,8 @@ impl Screen {
             answer: 0,
             asked: Instant::now(),
             tasks: vec![],
+            board: vec![],
+            working: BTreeMap::new(),
             title: title.into(),
             opened: Instant::now(),
             drawn: vec![],
@@ -470,7 +590,7 @@ impl Screen {
     pub fn started(&mut self, agent: &str) {
         let l = Live {
             since: Instant::now(),
-            last: "thinking".into(),
+            recent: vec![],
             did: [0; 4],
         };
         self.live.insert(agent.into(), l);
@@ -482,8 +602,45 @@ impl Screen {
         }
     }
 
+    /// A team turn begins.
+    pub fn step(&mut self, agent: &str, what: &str, ids: &[String]) {
+        self.working
+            .insert(agent.into(), (what.into(), ids.to_vec()));
+    }
+
+    /// Tasks an agent is on now.
+    pub fn working_ids(&self) -> Vec<String> {
+        self.working.values().flat_map(|(_, i)| i.clone()).collect()
+    }
+
+    /// Why an agent of the team has nothing to do now.
+    fn waits(&self, agent: &str) -> String {
+        let busy: Vec<_> = self
+            .working
+            .iter()
+            .flat_map(|(a, (_, ids))| ids.iter().map(move |i| (i, a)))
+            .collect();
+        let mine = self
+            .board
+            .iter()
+            .find(|e| e.open && e.to.as_deref() == Some(agent));
+        let Some(mine) = mine else {
+            return "waiting: no task of its own left, it reviews and checks what is done".into();
+        };
+        let first = self
+            .board
+            .iter()
+            .take_while(|e| e.id != mine.id)
+            .find_map(|e| busy.iter().find(|(i, _)| **i == e.id));
+        match first {
+            Some((i, a)) => format!("waiting: {} comes after {i}, which {a} is on", mine.id),
+            None => format!("waiting: {} is next", mine.id),
+        }
+    }
+
     /// The agent's turn is over: what it did, in a few words.
     pub fn finished(&mut self, agent: &str) -> String {
+        self.working.remove(agent);
         self.live
             .remove(agent)
             .map_or(String::new(), |l| l.summary())
@@ -492,6 +649,8 @@ impl Screen {
     pub fn idle(&mut self) {
         self.unpin();
         self.tasks.clear();
+        self.board.clear();
+        self.working.clear();
         self.busy = false;
         self.live.clear();
     }
@@ -538,7 +697,18 @@ impl Screen {
         let mut out = vec![];
         let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let spin = spin[(self.opened.elapsed().as_millis() / 250) as usize % spin.len()];
-        let names = self.live.keys().map(|a| a.width()).max().unwrap_or(0);
+        // The team's agents that are not at work, and why.
+        let mut team: Vec<&str> = self.board.iter().filter_map(|e| e.to.as_deref()).collect();
+        team.sort_unstable();
+        team.dedup();
+        team.retain(|a| !self.live.contains_key(*a));
+        let names = self
+            .live
+            .keys()
+            .map(|a| a.width())
+            .chain(team.iter().map(|a| a.width()))
+            .max()
+            .unwrap_or(0);
         // Room for the agents, a question and the box comes first.
         let space = rows.saturating_sub(16).min(8);
         if space >= 2 && !self.tasks.is_empty() {
@@ -549,21 +719,67 @@ impl Screen {
                 out.push(ui::dim(&format!("  … {} more: /tasks", more + 1)));
             }
         }
+        // Under each agent its last steps, as far as the terminal allows.
+        let steps = match rows {
+            0..20 => 0,
+            20..30 => 1,
+            _ => STEPS,
+        };
         for (a, l) in &self.live {
             let pad = " ".repeat(names - a.width());
-            let head = format!(" {spin} {a}{pad} ");
-            let done = Some(l.summary()).filter(|s| !s.is_empty());
-            let done = done.map_or(String::new(), |d| format!(" · {d}"));
-            let time = format!("{:>6}  ", took(l.since.elapsed()));
-            let room = w.saturating_sub(head.width() + time.width());
-            let act = cut(&l.last, room.saturating_sub(done.width()).max(room / 2));
-            let rest = cut(&done, room.saturating_sub(act.width()));
+            let mut info = vec![];
+            if let Some((what, _)) = self.working.get(a) {
+                info.push(what.clone());
+            }
+            info.push(took(l.since.elapsed()));
+            let done = l.summary();
+            if !done.is_empty() {
+                info.push(done);
+            }
+            if steps == 0 {
+                let now = l.recent.last().map_or("thinks", |(t, _)| t.as_str());
+                info.push(now.into());
+            }
+            let head = format!(" {spin} {a}{pad}  ");
+            let info = cut(&info.join(" · "), w.saturating_sub(head.width()));
             out.push(format!(
-                "{}{}{act}{}",
+                "{}{}",
                 super::tint(a, &cut(&head, w)),
-                ui::dim(&cut(&time, w.saturating_sub(head.width()))),
-                ui::dim(&rest)
+                ui::dim(&info)
             ));
+            let shown = l.recent.len().saturating_sub(steps);
+            let indent = " ".repeat(names + 4);
+            for (i, (t, at)) in l.recent.iter().enumerate().skip(shown) {
+                let current = i + 1 == l.recent.len();
+                let mark = if current { "›" } else { "✓" };
+                let wait = at.elapsed();
+                let age = if current && wait >= Duration::from_secs(10) {
+                    format!("  {}", took(wait))
+                } else {
+                    String::new()
+                };
+                let room = w.saturating_sub(indent.width() + 2 + age.width());
+                let line = format!("{indent}{mark} {}", cut(t, room));
+                out.push(if current {
+                    format!("{line}{}", ui::dim(&age))
+                } else {
+                    ui::dim(&line)
+                });
+            }
+            if steps > 0 && l.recent.is_empty() {
+                out.push(ui::dim(&format!("{indent}› thinks")));
+            }
+        }
+        if self.busy {
+            for a in &team {
+                let pad = " ".repeat(names - a.width());
+                let head = format!(" · {a}{pad}  ");
+                out.push(format!(
+                    "{}{}",
+                    super::tint(a, &cut(&head, w)),
+                    ui::dim(&cut(&self.waits(a), w.saturating_sub(head.width())))
+                ));
+            }
         }
         if self.busy && self.live.is_empty() {
             out.push(ui::dim(&format!(" {spin} starting")));
@@ -859,6 +1075,26 @@ mod tests {
     }
 
     #[test]
+    fn steps_read_as_plain_words() {
+        use super::plain;
+        assert_eq!(plain("Read lib/theme.dart"), "reads lib/theme.dart");
+        assert_eq!(
+            plain("Bash cd workstation; cat lib/theme.dart; (flutter analyze 2>&1 | tail -15)"),
+            "runs cat lib/theme.dart, flutter analyze, tail"
+        );
+        assert_eq!(
+            plain("Run /bin/bash -lc 'cd /x && rg -n foo lib | head -5'"),
+            "runs rg foo, head"
+        );
+        assert_eq!(
+            plain("Bash cat a.log | rg -o \"(Row|Column)\" 2>/dev/null | sort"),
+            "runs cat a.log, rg (Row|Column), sort"
+        );
+        assert_eq!(plain("thinking"), "thinks");
+        assert_eq!(plain("TodoWrite"), "updates its to-do list");
+    }
+
+    #[test]
     fn long_text_wraps_and_the_cursor_follows() {
         let e = typed("abcdef");
         assert_eq!(
@@ -882,6 +1118,8 @@ mod tests {
             answer: 0,
             asked: Instant::now(),
             tasks: vec![format!("\x1b[2m{}\x1b[0m", "t".repeat(300)); 30],
+            board: vec![],
+            working: BTreeMap::new(),
             title: "t".repeat(90),
             opened: Instant::now(),
             drawn: vec![],
@@ -895,7 +1133,15 @@ mod tests {
             assert!(row < lines.len() && col < cols);
             assert!(lines.len() < rows.max(8), "{} of {rows}", lines.len());
         }
-        assert_eq!(s.finished("claude"), "1 command");
+        s.step("claude", "works on c1", &["c1".into()]);
+        s.activity("claude", "Read lib/theme.dart");
+        for (cols, rows) in [(20, 6), (80, 24), (200, 50)] {
+            let (lines, _, _) = s.panel(cols, rows);
+            assert!(lines.iter().all(|l| visible(l) < cols), "{cols}");
+        }
+        assert_eq!(s.working_ids(), ["c1"]);
+        assert_eq!(s.finished("claude"), "1 read, 1 command");
+        assert!(s.working_ids().is_empty());
         // The arrows choose an answer only while nothing is being written, and an Enter
         // that was on its way doesn't choose.
         let key = |c| Event::Key(KeyEvent::new(c, KeyModifiers::NONE));

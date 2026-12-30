@@ -28,6 +28,13 @@ const MAX_IDLE: u32 = 3;
 /// In the text of a task: it can be done while others with the mark are.
 const PARALLEL: &str = "[parallel]";
 
+/// Before the plan: everyone looks at the goal, at the same time.
+const IDEAS: &str = "The user gave the team a goal. Before anyone plans, each agent looks at it on its own; the \
+others do the same right now. Look at the project as far as the goal needs: what is there, what is wrong or missing. \
+Then propose what to do, the most valuable to the user first, each with the files it concerns and how to check it, \
+and say what you are unsure of. Be concrete and short. Don't change anything and write no notes block: the plan comes \
+next, made from everybody's proposals.";
+
 /// A turn that is going on.
 struct Turned {
     round: u32,
@@ -47,6 +54,8 @@ struct Step {
 
 enum Next {
     Do(Step),
+    /// They all propose, before the plan.
+    Ideas(Vec<String>),
     Done(Vec<String>),
     /// Can't go on without the user.
     Stuck(String),
@@ -202,6 +211,12 @@ impl Engine {
                 }
                 step = match self.next(&run, &out)? {
                     Next::Do(s) => Some(s),
+                    Next::Ideas(who) => {
+                        if let Err(e) = self.ideas(&who, &mut out) {
+                            failed = Some(e);
+                        }
+                        continue;
+                    }
                     Next::Done(by) => {
                         if run.one {
                             self.report(&run)?;
@@ -306,6 +321,51 @@ impl Engine {
         })
     }
 
+    /// Everyone proposes what to do, at the same time; the plan is made from all of it.
+    fn ideas(&self, who: &[String], out: &mut BTreeSet<String>) -> Result<()> {
+        let run = self.update_run(|r| r.round += 1)?;
+        self.emit(Event::Notice(format!(
+            "{} look at the goal, each on its own, and propose what to do",
+            who.join(" and ")
+        )));
+        let upto = self.horizon()?;
+        let one = |a: &str| {
+            self.speak(Speak {
+                agent: a,
+                task: Task::Think,
+                kind: Kind::Hypothesis,
+                run: run.id,
+                round: run.round,
+                upto,
+                blind: false,
+                reply_to: Some(run.topic.clone()),
+                dedup: Some(format!("run{}-ideas-{a}", run.id)),
+                brief: Some(IDEAS.into()),
+                read_only: true,
+                shared: false,
+            })
+        };
+        let ok: Vec<Result<bool>> = if self.cfg.parallel {
+            std::thread::scope(|s| {
+                let hs: Vec<_> = who.iter().map(|a| s.spawn(|| one(a))).collect();
+                hs.into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| bail!("internal error in an agent's thread"))
+                    })
+                    .collect()
+            })
+        } else {
+            who.iter().map(|a| one(a)).collect()
+        };
+        for (a, ok) in who.iter().zip(ok) {
+            if !ok? && !self.cancelled() {
+                out.insert(a.clone());
+            }
+        }
+        Ok(())
+    }
+
     /// Open tasks that may be done at the same time: the leading ones marked so.
     fn lane(&self) -> Result<Vec<Entry>> {
         let mut v = self.board()?;
@@ -386,6 +446,12 @@ impl Engine {
             .filter(|m| workers.contains(m))
             .unwrap_or(&workers[0]);
         let planners: Vec<_> = ms.iter().filter(|m| m.kind == Kind::Plan).collect();
+        // Proposals came out of everybody's thinking in `rma one` already.
+        let proposed = ms.iter().any(|m| m.kind == Kind::Hypothesis);
+        if !run.one && planners.is_empty() && !proposed && able.len() >= 2 {
+            return Ok(Next::Ideas(able));
+        }
+        let said = ms.iter().filter(|m| m.kind != Kind::Hypothesis).count();
         let ctx = self.store.context()?;
         // A goal of one task: its review is the examination, and one check is enough.
         // So it is where the plan came out of everybody's thinking.
@@ -393,7 +459,7 @@ impl Engine {
         let small = run.one || planned == 1;
         match planners[..] {
             [] if !run.one || planned == 0 => return step(lead, Task::Plan, vec![]),
-            [p] if ms.len() == 1 && !small && able.iter().any(|a| *a != p.sender) => {
+            [p] if said == 1 && !small && able.iter().any(|a| *a != p.sender) => {
                 return step(&after(&able, &p.sender), Task::PlanReview, vec![]);
             }
             _ => {}
@@ -472,6 +538,7 @@ impl Engine {
             max: run.max_rounds,
             agent: s.agent.clone(),
             what,
+            ids: s.ids.clone(),
         });
         let board = self.board()?;
         let lane = self.lane()?;
