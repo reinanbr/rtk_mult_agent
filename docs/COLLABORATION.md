@@ -153,6 +153,27 @@ inside the project.
 
 Every turn is a full agent run, so a goal costs several times what one agent alone would.
 
+### From inside Claude Code or Codex (MCP)
+
+```bash
+claude mcp add --scope user rma-team -- rma mcp --team
+codex mcp add rma-team -- rma mcp --team
+```
+
+Then ask in your own words: "ask Codex what it thinks of this", "do this with the team".
+The tools are `ask_agent`, `team_start`, `team_status`, `team_say` and `team_stop`.
+
+- `ask_agent` never edits: the agent gets `access = "read"`, or less if you configured less.
+- `team_start` runs the team in the background with the rules above. Each one is an
+  ordinary conversation: `rma chat show --session ID`, or `rma chat --resume ID` once it has
+  stopped.
+- The agents stop when the session that started them ends. The next session on the project
+  can go on with `team_say`.
+- The assistant that calls the tools can't widen permissions: `/allow` and other commands
+  stay yours (`allow` in the config applies). It reaches only conversations started this way
+  on the same project, and what it writes for you is marked as such to the other agents.
+- One team works on a project at a time, and an agent of a team can't start another.
+
 ### Modes
 
 Use `/mode NAME` to change how plain text is routed. The name is one of

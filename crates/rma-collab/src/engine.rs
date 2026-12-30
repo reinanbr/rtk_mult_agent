@@ -79,6 +79,8 @@ type Sink = Box<dyn Fn(Event) + Send + Sync>;
 pub struct Engine {
     pub store: Store,
     pub control: Arc<Control>,
+    /// Origin of what is said in the user's name, when a program says it.
+    pub via: std::sync::OnceLock<String>,
     cfg: CollaborationConfig,
     adapters: BTreeMap<String, Arc<dyn Adapter>>,
     sink: Sink,
@@ -130,6 +132,7 @@ impl Engine {
         Ok(Self {
             store,
             control: Arc::default(),
+            via: Default::default(),
             cfg,
             adapters,
             sink,
@@ -198,10 +201,9 @@ impl Engine {
         if text.trim().is_empty() {
             bail!("empty message");
         }
-        let m = self
-            .store
-            .post(Draft::new(USER, to.to_vec(), kind, text).reply_to(reply_to))?
-            .context("duplicate message")?;
+        let mut d = Draft::new(USER, to.to_vec(), kind, text).reply_to(reply_to);
+        d.origin = self.via.get().cloned();
+        let m = self.store.post(d)?.context("duplicate message")?;
         if self.store.meta()?.title.is_empty() {
             let t: String = m
                 .content

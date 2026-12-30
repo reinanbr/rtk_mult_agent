@@ -575,6 +575,9 @@ fn clip(s: &str) -> String {
     out
 }
 
+/// Set for the agents rma runs, and so for the MCP servers they start.
+pub const INSIDE: &str = "RMA_CHAT_AGENT";
+
 /// More than any answer; stops a runaway process from filling memory.
 const MAX_OUTPUT: u64 = 16 * 1024 * 1024;
 
@@ -650,6 +653,7 @@ fn run_process(
         cmd.process_group(0);
     }
     let mut child = cmd
+        .env(INSIDE, "1")
         .current_dir(&t.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -339,6 +339,7 @@ rma budget                  # tool-output spend per agent vs [budgets]
 rma map                     # shared repo map
 rma sessions / rma restore  # session checkpoints, if [checkpoint] is enabled
 rma uninstall               # restore the settings file
+claude mcp add rma-team -- rma mcp --team   # ask Codex, or give a goal to the team, from inside Claude Code
 claude mcp add rma -- rma mcp   # optional MCP tools: map, dependency API maps, findings board, handoff, recall, cached bulk-read
 rma account add work        # several Claude accounts, one per terminal (docs/ACCOUNTS.md)
 rma account run work        # Claude Code as "work", able to message the other sessions

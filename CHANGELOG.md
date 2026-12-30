@@ -12,6 +12,8 @@ Versions follow [SemVer](https://semver.org/).
   be sent back; a blocked task or one whose agent fails goes to another agent; the team
   asks the user when nobody can go on. `/tasks` shows the board. `--turns` and
   `team_max_turns` (60) limit a run; `/resume` continues it.
+- `rma mcp --team`: ask another agent, or give a goal to the team, from inside Claude Code
+  or Codex (`ask_agent`, `team_start`, `team_status`, `team_say`, `team_stop`).
 - `/allow RULE`, `--allow` and `allow` in an agent's config: permission rules for Claude Code
   in a chat, where nobody can approve a call.
 - The chat shows what each agent is doing while it works: files read, edits, commands.

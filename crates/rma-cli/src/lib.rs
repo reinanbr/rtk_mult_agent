@@ -30,6 +30,8 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+// Parsed once per process.
+#[allow(clippy::large_enum_variant)]
 enum Cmd {
     /// Hook entry point called by the agent (reads the hook JSON on stdin).
     Hook {
@@ -156,6 +158,10 @@ enum Cmd {
         /// `claude`: claude mcp add rma-peers -- rma mcp --peers
         #[arg(long)]
         peers: bool,
+        /// Serve only the team tools: ask another agent, or give a goal to the team
+        /// (see docs/COLLABORATION.md): claude mcp add rma-team -- rma mcp --team
+        #[arg(long, conflicts_with = "peers")]
+        team: bool,
     },
     /// Several Claude accounts on one machine, one per terminal (see docs/ACCOUNTS.md).
     Account {
@@ -355,12 +361,16 @@ fn run(cli: Cli) -> Result<i32> {
             print!("{}", m.text);
             Ok(0)
         }
-        Cmd::Mcp { peers: true } => {
+        Cmd::Mcp { team: true, .. } => {
+            chat::mcp::serve(Config::load()?.collaboration, std::io::stdin().lock())?;
+            Ok(0)
+        }
+        Cmd::Mcp { peers: true, .. } => {
             let cfg = Config::load_or_default();
             rma_mcp::peers::serve(cfg, std::io::stdin().lock(), Box::new(std::io::stdout()))?;
             Ok(0)
         }
-        Cmd::Mcp { peers: false } => {
+        Cmd::Mcp { peers: false, .. } => {
             let cfg = Config::load_or_default();
             rma_mcp::serve(cfg, std::io::stdin().lock(), std::io::stdout().lock())?;
             Ok(0)

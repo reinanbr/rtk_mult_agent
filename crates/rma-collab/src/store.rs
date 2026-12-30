@@ -77,6 +77,9 @@ pub struct Meta {
     pub run: Option<Run>,
     #[serde(default)]
     pub runs: u32,
+    /// Started by an agent, over MCP.
+    #[serde(default)]
+    pub tied: bool,
     /// Conversation and checkpoint this one was restored from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_from: Option<String>,
@@ -278,6 +281,7 @@ impl Store {
         let (id, dir) = allocate(root)?;
         let t = now();
         let meta = Meta {
+            tied: false,
             allow: vec![],
             anonymize: false,
             id: id.clone(),

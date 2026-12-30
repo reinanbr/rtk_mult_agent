@@ -1,5 +1,7 @@
 //! `rma chat`: the terminal side of [`rma_collab`] (docs/COLLABORATION.md).
 
+pub mod mcp;
+
 use crate::{markdown, ui};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
@@ -72,6 +74,9 @@ pub enum ChatAction {
         /// Conversation (id or prefix; "last"). Default: a new one.
         #[arg(long, short)]
         session: Option<String>,
+        /// Stop when stdin closes; messages are signed with this origin (rma mcp --team).
+        #[arg(long, hide = true)]
+        tied: Option<String>,
         /// Print new messages as JSON lines.
         #[arg(long)]
         json: bool,
@@ -173,6 +178,7 @@ pub fn run(
         }
         Some(ChatAction::Send {
             session,
+            tied,
             json,
             opts,
             line,
@@ -181,7 +187,7 @@ pub fn run(
                 Some(id) => reopen(Some(&id), cfg, &opts)?,
                 None => start(cfg, &opts)?,
             };
-            one_shot(s, cfg, &line.join(" "), json, &opts.allow)
+            one_shot(s, cfg, &line.join(" "), json, &opts.allow, tied)
         }
         Some(ChatAction::List) => {
             let all = store::list(&root());
@@ -568,6 +574,7 @@ fn one_shot(
     line: &str,
     json: bool,
     allow: &[String],
+    tied: Option<String>,
 ) -> Result<i32> {
     let (tx, rx) = mpsc::channel();
     let e = engine_with(s, cfg, &tx)?;
@@ -580,6 +587,18 @@ fn one_shot(
         return Ok(0);
     }
     disclose(&e)?;
+    if let Some(via) = tied {
+        let _ = e.via.set(via);
+        let control = e.control.clone();
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            // Again and again: starting an operation clears the flag.
+            loop {
+                control.cancel.store(true, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+    }
     launch(&e, c, &tx);
     let mut code = 0;
     loop {

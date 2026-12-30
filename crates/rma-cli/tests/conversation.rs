@@ -405,3 +405,185 @@ fn only_the_users_rules_reach_claude_code() {
         "access read stays read-only"
     );
 }
+
+// ---------------------------------------------------------------- rma mcp --team
+
+struct Mcp {
+    child: std::process::Child,
+    out: std::io::BufReader<std::process::ChildStdout>,
+    n: u32,
+}
+
+impl Mcp {
+    fn new(root: &Path, inside: bool) -> Self {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_rma"));
+        c.env_clear();
+        if inside {
+            c.env("RMA_CHAT_AGENT", "1");
+        }
+        let mut child = c
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env("HOME", root)
+            .env("RMA_HOME", root)
+            .current_dir(root)
+            .args(["mcp", "--team"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = std::io::BufReader::new(child.stdout.take().unwrap());
+        Self { child, out, n: 0 }
+    }
+    fn rpc(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        use std::io::BufRead;
+        self.n += 1;
+        let m =
+            serde_json::json!({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params});
+        writeln!(self.child.stdin.as_mut().unwrap(), "{m}").unwrap();
+        let mut l = String::new();
+        self.out.read_line(&mut l).unwrap();
+        serde_json::from_str(&l).unwrap()
+    }
+    /// Text and whether it is an error.
+    fn call(&mut self, name: &str, args: serde_json::Value) -> (String, bool) {
+        let r = self.rpc(
+            "tools/call",
+            serde_json::json!({"name": name, "arguments": args}),
+        );
+        let r = &r["result"];
+        (
+            r["content"][0]["text"].as_str().unwrap().into(),
+            r["isError"].as_bool().unwrap(),
+        )
+    }
+}
+
+/// A stand-in that follows the team protocol.
+fn team_member(root: &Path, slow: bool) {
+    let wait = if slow { "sleep 30" } else { ":" };
+    executable(
+        root,
+        "claude",
+        &format!(
+            r#"
+echo "$@" >> "$RMA_HOME/claude.args"
+p=$(cat); printf '%s\n' "$p" >> "$RMA_HOME/claude.prompt"
+case "$p" in
+  *"Plan the team"*) n='task @claude: DO-IT' ;;
+  *"Examine the plan"*) n='done' ;;
+  *"Every task is approved"*) n='achieved' ;;
+  *"now, completely"*) {wait}; n='finished: ok' ;;
+  *) n='approve' ;;
+esac
+printf '{{"type":"result","session_id":"s","result":"REPORT\\n<notes>\\n%s\\n</notes>","usage":{{"input_tokens":1,"output_tokens":1}},"permission_denials":[{{"tool_name":"Bash","tool_input":{{"command":"npm test"}}}}]}}\n' "$n"
+"#
+        ),
+    );
+}
+
+#[test]
+fn another_client_asks_an_agent_over_mcp() {
+    use serde_json::json;
+    let dir = fixture();
+    let root = dir.path();
+    let mut m = Mcp::new(root, false);
+    let r = m.rpc("initialize", json!({"protocolVersion": "2025-06-18"}));
+    assert_eq!(r["result"]["serverInfo"]["name"], "rma-team");
+    let (t, bad) = m.call(
+        "ask_agent",
+        json!({"agent": "codex", "question": "IS-IT-FINE"}),
+    );
+    assert!(
+        !bad && t.contains("CODEX_VIEW") && t.contains("finished"),
+        "{t}"
+    );
+    let args = fs::read_to_string(root.join("codex.args")).unwrap();
+    assert!(args.contains("read-only"), "asking never edits: {args}");
+    let p = fs::read_to_string(root.join("codex.prompt")).unwrap();
+    assert!(p.contains("IS-IT-FINE") && p.contains("over MCP"), "{p}");
+    // The next question goes on in the same session, and only news is shown.
+    let (t, _) = m.call(
+        "ask_agent",
+        json!({"agent": "codex", "question": "AND-NOW"}),
+    );
+    assert_eq!(t.matches("CODEX_VIEW").count(), 1, "{t}");
+    assert!(fs::read_to_string(root.join("codex.args"))
+        .unwrap()
+        .contains("codex-test"));
+    let (t, bad) = m.call("ask_agent", json!({"agent": "gemini", "question": "x"}));
+    assert!(bad && t.contains("claude, codex"), "{t}");
+}
+
+#[test]
+fn a_team_runs_over_mcp_and_its_client_cant_widen_permissions() {
+    use serde_json::json;
+    let dir = fixture();
+    let root = dir.path();
+    fs::write(root.join("config.toml"), "").unwrap();
+    team_member(root, false);
+    let mut m = Mcp::new(root, false);
+    let goal = json!({"goal": "THE-GOAL", "agents": ["claude"]});
+    let (t, bad) = m.call("team_start", goal);
+    assert!(!bad, "{t}");
+    let (t2, _) = m.call("team_status", json!({"wait_seconds": 20}));
+    let t = t + &t2;
+    assert!(
+        t.contains("the goal is reached") && t.contains("[closed] claude: DO-IT"),
+        "{t}"
+    );
+    assert!(t.contains("Bash(npm test) (only the user can allow"), "{t}");
+    let (t, bad) = m.call("team_say", json!({"text": "/allow Bash(rm *)"}));
+    assert!(bad && t.contains("the user's"), "{t}");
+    assert!(!fs::read_to_string(root.join("claude.args"))
+        .unwrap()
+        .contains("--settings"));
+    // Inside an agent of a conversation there is no team to start.
+    let mut inner = Mcp::new(root, true);
+    assert_eq!(
+        inner.rpc("tools/list", json!({}))["result"]["tools"],
+        json!([])
+    );
+    assert!(inner.call("team_start", json!({"goal": "x"})).1);
+}
+
+#[test]
+fn a_team_stops_with_its_client_and_goes_on_later() {
+    use serde_json::json;
+    let dir = fixture();
+    let root = dir.path();
+    fs::write(root.join("config.toml"), "").unwrap();
+    team_member(root, true);
+    let mut m = Mcp::new(root, false);
+    m.call("team_start", json!({"goal": "G", "agents": ["claude"]}));
+    let (t, _) = m.call("team_status", json!({"wait_seconds": 1}));
+    assert!(t.contains("working"), "{t}");
+    // Another client on the same project waits its turn.
+    let mut other = Mcp::new(root, false);
+    let (t, bad) = other.call("team_start", json!({"goal": "H", "agents": ["claude"]}));
+    assert!(bad && t.contains("already working"), "{t}");
+    let start = std::time::Instant::now();
+    // A call still waiting when the client leaves gets its answer.
+    let ask = json!({"jsonrpc": "2.0", "id": 99, "method": "tools/call",
+        "params": {"name": "team_status", "arguments": {"wait_seconds": 60}}});
+    writeln!(m.child.stdin.as_mut().unwrap(), "{ask}").unwrap();
+    drop(m.child.stdin.take());
+    let mut l = String::new();
+    std::io::BufRead::read_line(&mut m.out, &mut l).unwrap();
+    assert!(
+        l.contains("\"id\":99") && l.contains("stopped before"),
+        "{l}"
+    );
+    assert!(m.child.wait().unwrap().success());
+    assert!(start.elapsed().as_secs() < 12);
+    team_member(root, false);
+    let (t, bad) = other.call(
+        "team_say",
+        json!({"conversation": "last", "text": "ALSO-THIS"}),
+    );
+    assert!(!bad, "{t}");
+    let (t2, _) = other.call("team_status", json!({"wait_seconds": 20}));
+    assert!((t.clone() + &t2).contains("the goal is reached"), "{t}{t2}");
+    assert!(fs::read_to_string(root.join("claude.prompt"))
+        .unwrap()
+        .contains("ALSO-THIS"));
+}
