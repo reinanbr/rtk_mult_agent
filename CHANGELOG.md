@@ -5,6 +5,8 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.16] - 2026-12-29
+
 ### Added
 - `rma chat` team mode: `/team GOAL` (or `--mode team`) for any kind of project. The
   agents plan, examine the plan, share a task board, do the tasks one at a time, review

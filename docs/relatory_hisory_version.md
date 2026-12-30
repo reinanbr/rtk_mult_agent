@@ -6,6 +6,7 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 
 | Version | Date | Bugs fixed | Area |
 |---|---|---|---|
+| [0.2.16](#0216--2026-12-29) | 2026-12-29 | 3 | `rma chat`: replies cut, agents losing their memory, folders left by Codex |
 | [0.2.15](#0215--2026-12-29) | 2026-12-29 | 2 | `rma chat`: conversation lock, Windows lint (found before release) |
 | [0.2.14](#0214--2026-12-18) | 2026-12-18 | 1 | peers channel not loaded from `--mcp-config` (found before release) |
 | [0.2.13](#0213--2026-12-17) | 2026-12-17 | 1 | proxy refused to start after an update |
@@ -24,6 +25,17 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 | [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
 
 ---
+
+## 0.2.16 — 2026-12-29
+
+1. **A reply that mentioned `<notes>` in its text was cut there** (`b24df8b`). The notes
+   block was looked for anywhere in the reply. Found in the blind test of fusion mode. The
+   tag now has to begin a line.
+2. **Agents that work on files lost their memory between turns** (`6c989a4`). A CLI session
+   was renewed by the tokens of all requests of a turn added up, not by its real size.
+3. **Stopping Codex during a command left empty `.git`, `.agents`, `.codex` and `.aws`
+   folders** of its sandbox in the project and in `/tmp` (`6c989a4`). rma now removes those
+   that are empty and were not there before the turn.
 
 ## 0.2.15 — 2026-12-29
 
