@@ -5,6 +5,8 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.20] - 2026-12-30
+
 ### Added
 - Chats say which model each agent runs and how hard it thinks: in the header and on every
   message ("claude-opus-5-6 · high effort"), as its CLI reports it where it does. `/model` lists

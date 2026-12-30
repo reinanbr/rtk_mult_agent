@@ -25,7 +25,7 @@ For running **many AI coding agents at once**. `rma` does two things:
 > adds `rtk read --range A,B` and rewrites `sed -n 'A,Bp' file` to it (issue #4111). It is
 > open and in review.
 
-> **Status: v0.2.19 (milestones M0–M9).** Shared command cache (including test runners
+> **Status: v0.2.20 (milestones M0–M9).** Shared command cache (including test runners
 > and linters), per-agent and global budgets, handoff compression, repo map, MCP server,
 > multi-session and cross-repo caching, an optional API proxy with real per-agent usage,
 > conversations between Claude Code and Codex with team and fusion modes, and Linux, macOS and Windows builds. Against RTK: with a Sonnet orchestrator and the
