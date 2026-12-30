@@ -311,6 +311,9 @@ this way:
   Agents move the board only with notes, and only as their turn allows: `finished` in a
   work turn, `approve`/`rework` in a review turn for the tasks under review, `achieved` in
   a check. A turn without a verdict counts as no progress.
+- **Fusion mode** (`engine/fusion.rs`): drafts and criticism are `Kind::Draft` messages
+  addressed to nobody, and their notes are not filed, so no agent leans on another's draft.
+  The judge runs outside its conversation session.
 - **Live activity**: `Adapter::run_live` reads the CLIs' event streams
   (`--output-format stream-json`, `codex exec --json`), redacted and cut to one line.
 - **Untrusted replies.** Agents' text goes to the others inside tags it can't close, under

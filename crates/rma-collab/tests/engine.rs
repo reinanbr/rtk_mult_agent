@@ -696,6 +696,7 @@ mod processes {
     fn turn(cwd: &Path, secs: u64) -> Turn {
         Turn {
             allow: vec![],
+            read_only: false,
             system: "SYS".into(),
             prompt: "PROMPT".into(),
             session: None,
@@ -997,4 +998,174 @@ fn what_the_user_adds_during_the_final_check_is_checked_too() {
     assert_eq!(status(&e), RunStatus::Done);
     let last = a.turns();
     assert!(a.prompt(last).contains("ALSO-THIS"), "{}", a.prompt(last));
+}
+
+// ---------------------------------------------------------------- fusion mode
+
+/// Drafts, criticism and the judge's turns, told apart by their prompts.
+fn thinker(
+    name: &'static str,
+    judge: impl Fn(&str) -> String + Send + Sync + 'static,
+) -> Arc<Mock> {
+    Mock::new(name, move |_, t, _| {
+        let p = &t.prompt;
+        assert!(t.read_only, "fusion never edits");
+        Ok(if p.contains("<answer id=") {
+            assert!(t.session.is_none(), "the judge starts afresh");
+            judge(p)
+        } else if p.contains("conflicts with another one") {
+            format!("CRITICISM-{name}")
+        } else {
+            format!("DRAFT-{name}\n<notes>\nconclusion: LEAK-{name}\n</notes>")
+        })
+    })
+}
+
+fn fused(e: &Engine) -> Vec<Message> {
+    by(&e.store.messages().unwrap(), "fusion")
+}
+
+#[test]
+fn agreeing_answers_become_one_without_names() {
+    let d = tempfile::tempdir().unwrap();
+    let make = |n| {
+        thinker(n, |p| {
+            assert!(p.contains("DRAFT-claude") && p.contains("DRAFT-codex"));
+            assert!(
+                !p.contains("from=\"claude\"") && !p.contains("from=\"codex\""),
+                "{p}"
+            );
+            "ONE-VOICE".into()
+        })
+    };
+    let (a, b) = (make("claude"), make("codex"));
+    let e = engine(d.path(), cfg(), &[&a, &b]);
+    e.discuss(CollabMode::Fusion, "Q-ONE", false).unwrap();
+    e.fuse("Q-TWO").unwrap();
+    assert_eq!(fused(&e).len(), 2);
+    assert_eq!(status(&e), RunStatus::Done);
+    // Two drafts and one judge per question; the judge changes.
+    assert_eq!((a.turns(), b.turns()), (3, 3));
+    for m in [&a, &b] {
+        for i in 1..=3 {
+            let p = m.prompt(i);
+            let judging = p.contains("<answer id=");
+            // Before the judge, nobody sees the other's draft or notes.
+            let other = if m.name == "claude" {
+                "codex"
+            } else {
+                "claude"
+            };
+            assert!(judging || !p.contains(&format!("DRAFT-{other}")), "{p}");
+            assert!(!p.contains("LEAK"), "{p}");
+        }
+    }
+    // The second question builds on what the user was told.
+    let last = a.prompt(3) + &b.prompt(3) + &a.prompt(2) + &b.prompt(2);
+    assert!(last.contains("ONE-VOICE"));
+}
+
+#[test]
+fn a_conflict_is_argued_out_before_the_answer() {
+    let d = tempfile::tempdir().unwrap();
+    let make = |n| {
+        thinker(n, |p| {
+            if p.contains("<criticism by=") {
+                assert!(p.contains("CRITICISM-claude") && p.contains("CRITICISM-codex"));
+                "STILL-DISPUTED".into()
+            } else {
+                "diverge: A says X, B says Y".into()
+            }
+        })
+    };
+    let (a, b) = (make("claude"), make("codex"));
+    let s = Store::create(
+        d.path(),
+        "",
+        CollabMode::Fusion,
+        vec!["claude".into(), "codex".into()],
+        None,
+    )
+    .unwrap();
+    let (e, ev) = engine_on(s, cfg(), &[&a, &b]);
+    e.fuse("Q").unwrap();
+    assert_eq!(a.turns() + b.turns(), 6);
+    let f = fused(&e);
+    assert!(f.len() == 1 && f[0].content == "STILL-DISPUTED");
+    let told = ev
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e, Event::Notice(n) if n.contains("A says X")));
+    assert!(told, "the user learns that they diverged");
+    let criticised = (1..=a.turns()).any(|i| {
+        let p = a.prompt(i);
+        p.contains("conflicts with another one")
+            && p.contains("DRAFT-codex")
+            && p.contains("A says X")
+    });
+    assert!(criticised);
+}
+
+#[test]
+fn a_lone_answer_is_not_called_a_fusion_and_a_failed_judge_is_replaced() {
+    let d = tempfile::tempdir().unwrap();
+    let a = thinker("claude", |_| unreachable!());
+    let b = Mock::new("codex", |_, _, _| Err(AdapterError::Failed("limit".into())));
+    let s = Store::create(
+        d.path(),
+        "",
+        CollabMode::Fusion,
+        vec!["claude".into(), "codex".into()],
+        None,
+    )
+    .unwrap();
+    let (e, ev) = engine_on(s, cfg(), &[&a, &b]);
+    e.fuse("Q").unwrap();
+    assert_eq!(fused(&e)[0].content, "DRAFT-claude");
+    let told = ev
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e, Event::Notice(n) if n.contains("not a fusion")));
+    assert!(told);
+
+    for bad in ["claude", "codex"] {
+        let d = tempfile::tempdir().unwrap();
+        let make = |n: &'static str| {
+            Mock::new(n, move |_, t, _| {
+                if t.prompt.contains("<answer id=") && n == bad {
+                    return Err(AdapterError::Failed("x".into()));
+                }
+                Ok(format!("OK-{n}"))
+            })
+        };
+        let (a, b) = (make("claude"), make("codex"));
+        let e = engine(d.path(), cfg(), &[&a, &b]);
+        e.fuse("Q").unwrap();
+        assert_eq!(status(&e), RunStatus::Done, "{bad}");
+    }
+}
+
+#[test]
+fn a_stopped_fusion_goes_on_with_the_answers_it_has() {
+    let d = tempfile::tempdir().unwrap();
+    let slot: Arc<Mutex<Option<Arc<Engine>>>> = Arc::default();
+    let make = |n| {
+        let slot = slot.clone();
+        thinker(n, move |_| {
+            if let Some(e) = slot.lock().unwrap().take() {
+                e.control.cancel.store(true, Ordering::SeqCst);
+            }
+            "DONE".into()
+        })
+    };
+    let (a, b) = (make("claude"), make("codex"));
+    let e = Arc::new(engine(d.path(), cfg(), &[&a, &b]));
+    *slot.lock().unwrap() = Some(e.clone());
+    e.fuse("Q").unwrap();
+    assert!(status(&e) == RunStatus::Stopped && fused(&e).is_empty());
+    e.resume().unwrap();
+    assert_eq!((status(&e), fused(&e).len()), (RunStatus::Done, 1));
+    assert_eq!(a.turns() + b.turns(), 4, "only the judge ran again");
 }

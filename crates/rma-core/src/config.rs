@@ -64,6 +64,8 @@ pub enum CollabMode {
     /// The agents work toward a goal: plan, share tasks, do them, review each other's
     /// work and check the result.
     Team,
+    /// One voice: all agents answer apart, and one answer is made of theirs.
+    Fusion,
 }
 
 /// `[collaboration]`: conversations between the user and several agents.
@@ -164,7 +166,7 @@ pub enum AdapterKind {
     ManualBridge,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentAccess {
     /// Text only: no files, no commands.
@@ -224,7 +226,9 @@ impl CollaborationConfig {
         out.entry("claude".into()).or_default();
         out.entry("codex".into()).or_default();
         for (name, a) in &mut out {
-            if !crate::peers::valid_name(name) || matches!(name.as_str(), "user" | "rma" | "all") {
+            if !crate::peers::valid_name(name)
+                || matches!(name.as_str(), "user" | "rma" | "all" | "fusion")
+            {
                 anyhow::bail!("[collaboration.agents.{name}]: not a usable agent name");
             }
             if a.adapter.is_none() {

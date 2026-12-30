@@ -8,7 +8,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use rma_collab::bridge::Bridge;
 use rma_collab::command::{self, mode_name, Command, Filter};
 use rma_collab::context::{
-    parse_reply, Context as Shared, Entry, Note, TaskState, Topic, NOTES_OPEN,
+    notes_start, parse_reply, Context as Shared, Entry, Note, TaskState, Topic,
 };
 use rma_collab::engine::{self, Engine, Event};
 use rma_collab::message::{Kind, Message, USER};
@@ -32,7 +32,7 @@ pub struct StartOpts {
     /// Agents that take part (default: every enabled one that is installed).
     #[arg(long, value_delimiter = ',')]
     agents: Vec<String>,
-    /// independent, collaborative, debate, directed, moderator or team.
+    /// independent, collaborative, debate, directed, moderator, team or fusion.
     #[arg(long)]
     mode: Option<String>,
     /// Most rounds per discussion.
@@ -548,7 +548,10 @@ fn work(e: &Engine, c: Command) -> Result<()> {
         }
         Command::Say(t) => e.discuss(mode, &t, false),
         Command::All(t) => e.discuss(
-            if matches!(mode, CollabMode::Directed | CollabMode::Team) {
+            if matches!(
+                mode,
+                CollabMode::Directed | CollabMode::Team | CollabMode::Fusion
+            ) {
                 CollabMode::Debate
             } else {
                 mode
@@ -558,6 +561,7 @@ fn work(e: &Engine, c: Command) -> Result<()> {
         ),
         Command::Debate(t) => e.discuss(CollabMode::Debate, &t, false),
         Command::Team(t) => e.team(&t),
+        Command::Think(t) => e.fuse(&t),
         Command::Direct { agent, text } => e.direct(&agent, None, false, &text),
         Command::Ask { agent, about, text } => e.direct(&agent, about.as_deref(), true, &text),
         Command::Reply { id, text } => e.reply(&id, &text),
@@ -604,7 +608,7 @@ fn one_shot(
     loop {
         match rx.recv()? {
             In::Event(Event::Message(m)) if json => println!("{}", serde_json::to_string(&m)?),
-            In::Event(Event::Message(m)) => print_message(&m),
+            In::Event(Event::Message(m)) => print_live(&m),
             In::Event(ev) => {
                 if matches!(ev, Event::Failed { .. }) {
                     code = 1;
@@ -669,7 +673,7 @@ fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i
     prompt(&e, tty)?;
     loop {
         match rx.recv()? {
-            In::Event(Event::Message(m)) => print_message(&m),
+            In::Event(Event::Message(m)) => print_live(&m),
             In::Event(ev) => {
                 if let Some(l) = event_line(&ev) {
                     println!("{l}");
@@ -725,7 +729,8 @@ fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i
                 | Command::Ask { .. }
                 | Command::Reply { .. }
                 | Command::Debate(_)
-                | Command::Team(_))
+                | Command::Team(_)
+                | Command::Think(_))
                     if busy =>
                 {
                     e.control.cancel.store(true, Ordering::SeqCst);
@@ -1128,6 +1133,13 @@ fn print_card(m: &Message) {
     }
 }
 
+/// As the conversation goes: what lies behind a fused answer waits in /history.
+fn print_live(m: &Message) {
+    if m.kind != Kind::Draft {
+        print_message(m);
+    }
+}
+
 fn print_message(m: &Message) {
     if ui::enabled() {
         return print_card(m);
@@ -1149,7 +1161,7 @@ fn print_message(m: &Message) {
     }
     println!("\n{}{to}  {}", name(&m.sender), ui::dim(&info));
     println!("{}", printable(&parse_reply(&m.content).0));
-    if let Some(i) = m.content.rfind(NOTES_OPEN).filter(|_| m.sender != USER) {
+    if let Some(i) = notes_start(&m.content).filter(|_| m.sender != USER) {
         for l in m.content[i..]
             .lines()
             .filter(|l| !l.contains("notes>") && !l.trim().is_empty())

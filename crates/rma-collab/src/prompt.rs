@@ -28,6 +28,8 @@ pub enum Task {
     Work,
     Review,
     Check,
+    /// Fusion mode: an answer, or with `Input::brief` a criticism.
+    Think,
 }
 
 /// What a team turn is about, besides its [`Task`].
@@ -183,6 +185,12 @@ fn task_text(task: Task, target: Option<&str>) -> String {
              minority opinions, treat your own earlier position like any other, and don't pick a \
              winner or add new arguments."
         }
+        Task::Think => {
+            "Answer the user's last message as well as you can, on your own: look at the files the \
+             question is about, give your reasons, and say what you are unsure of. Another agent answers \
+             it too, and the user gets one answer made of both; you see neither now. Don't change \
+             anything and don't write a notes block."
+        }
         // Written by the engine: `Input::brief`.
         Task::Plan | Task::PlanReview | Task::Work | Task::Review | Task::Check => "",
         Task::Summarize => {
@@ -198,9 +206,17 @@ fn task_text(task: Task, target: Option<&str>) -> String {
 }
 
 /// Text that cannot close or fake our tags.
-fn inert(s: &str) -> String {
+pub(crate) fn inert(s: &str) -> String {
     let mut out = s.to_string();
-    for tag in ["message", "context", "summary", "task"] {
+    for tag in [
+        "message",
+        "context",
+        "summary",
+        "task",
+        "answer",
+        "criticism",
+        "facts",
+    ] {
         out = out
             .replace(&format!("</{tag}"), &format!("<\\/{tag}"))
             .replace(&format!("<{tag}"), &format!("<\\{tag}"));

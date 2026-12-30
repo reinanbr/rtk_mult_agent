@@ -3,12 +3,13 @@
 //! agents answer each other outside a run, and a run has a limit of rounds, so a
 //! conversation cannot loop on its own.
 
+mod fusion;
 mod team;
 pub use team::HARD_MAX_TURNS;
 
 use crate::adapter::{self, Adapter, AdapterError, Turn};
 use crate::context::{parse_reply, Change, Context, Entry, Note, Topic};
-use crate::message::{Draft, Kind, Message, Usage, SYSTEM, USER};
+use crate::message::{Draft, Kind, Message, Usage, FUSION, SYSTEM, USER};
 use crate::prompt::{self, Input, Task};
 use crate::store::{self, AgentState, EngineLock, Run, RunStatus, Store};
 use anyhow::{bail, Context as _, Result};
@@ -98,6 +99,8 @@ struct Speak<'a> {
     reply_to: Option<String>,
     dedup: Option<String>,
     brief: Option<String>,
+    /// Never more than reading, whatever the agent's access.
+    read_only: bool,
 }
 
 impl Engine {
@@ -328,6 +331,9 @@ impl Engine {
         if mode == CollabMode::Team {
             return self.team_say(text);
         }
+        if mode == CollabMode::Fusion {
+            return self.fuse(text);
+        }
         let agents = self.agents()?;
         let topic = self.post_user(&agents, Kind::UserMessage, None, text)?;
         let single = single || mode == CollabMode::Independent;
@@ -359,6 +365,9 @@ impl Engine {
         if run.mode == CollabMode::Team {
             return self.team_resume(Some(1));
         }
+        if run.mode == CollabMode::Fusion {
+            return self.fusion_resume();
+        }
         if self.unanswered(&run)?.is_empty() {
             if run.mode == CollabMode::Independent {
                 bail!("independent mode has one round: use /debate, or /mode to change");
@@ -380,6 +389,9 @@ impl Engine {
         let run = self.current_run()?;
         if run.mode == CollabMode::Team {
             return self.team_resume(None);
+        }
+        if run.mode == CollabMode::Fusion {
+            return self.fusion_resume();
         }
         let missing = self.without_reply(&run)?;
         if missing.is_empty() && run.status == RunStatus::Done {
@@ -439,6 +451,7 @@ impl Engine {
             reply_to: Some(reply_to),
             dedup: None,
             brief: None,
+            read_only: false,
         })?;
         Ok(())
     }
@@ -475,6 +488,7 @@ impl Engine {
             reply_to: None,
             dedup: None,
             brief: None,
+            read_only: false,
         })?;
         Ok(())
     }
@@ -718,6 +732,7 @@ impl Engine {
                 reply_to: Some(run.topic.clone()),
                 dedup: Some(format!("run{}-round{}-{agent}", run.id, run.round)),
                 brief: None,
+                read_only: false,
             })
         };
         if sequential {
@@ -773,6 +788,7 @@ impl Engine {
             reply_to: Some(run.topic.clone()),
             dedup: Some(key),
             brief: None,
+            read_only: false,
         })?;
         Ok(!self.cancelled())
     }
@@ -861,6 +877,17 @@ impl Engine {
             .map_or(AgentAccess::None, |c| c.access))
     }
 
+    /// The project, or an empty directory for an agent that has no access to it.
+    fn cwd(&self, agent: &str, access: AgentAccess) -> Result<PathBuf> {
+        let project = self.store.meta()?.project;
+        if let Some(p) = project.filter(|_| access != AgentAccess::None) {
+            return Ok(p);
+        }
+        let d = self.store.agent_dir(agent)?.join("empty");
+        store::private_dir(&d)?;
+        Ok(d)
+    }
+
     fn prompt_for(
         &self,
         s: &Speak,
@@ -890,7 +917,14 @@ impl Engine {
             .collect();
         let access = (!self.adapters[s.agent].manual())
             .then(|| self.access(s.agent))
-            .transpose()?;
+            .transpose()?
+            .map(|a| {
+                if s.read_only {
+                    a.min(AgentAccess::Read)
+                } else {
+                    a
+                }
+            });
         let system = prompt::system(s.agent, &others, access);
         if self.cfg.privacy.anonymize {
             p.text = self.store.hide(&p.text, &self.cfg.privacy.terms)?;
@@ -933,7 +967,10 @@ impl Engine {
             });
             return Ok(true);
         }
-        let access = self.access(s.agent)?;
+        let mut access = self.access(s.agent)?;
+        if s.read_only {
+            access = access.min(AgentAccess::Read);
+        }
         let ctx = &self.cfg.context;
         if s.blind
             || state.access != Some(access)
@@ -943,19 +980,7 @@ impl Engine {
         {
             forget(&mut state);
         }
-        let cwd = match self
-            .store
-            .meta()?
-            .project
-            .filter(|_| access != AgentAccess::None)
-        {
-            Some(p) => p,
-            None => {
-                let d = dir.join("empty");
-                store::private_dir(&d)?;
-                d
-            }
-        };
+        let cwd = self.cwd(s.agent, access)?;
         self.emit(Event::Started {
             agent: s.agent.into(),
         });
@@ -970,6 +995,7 @@ impl Engine {
                 session: state.native_session.clone(),
                 cwd: cwd.clone(),
                 allow: self.store.meta()?.allow,
+                read_only: s.read_only,
                 timeout: Duration::from_secs(self.cfg.turn_timeout_secs.max(1)),
             };
             let live = |text| {
@@ -1169,6 +1195,11 @@ pub fn record_reply(store: &Store, c: Contribution) -> Result<Option<Message>> {
     };
     let mut to: Vec<String> = vec![USER.into()];
     to.extend(store.meta()?.agents.into_iter().filter(|a| a != c.author));
+    // Drafts are for the engine alone: an agent that read another's would lean on it.
+    let draft = c.kind == Kind::Draft;
+    if draft {
+        to = vec![SYSTEM.into()];
+    }
     let mut d = Draft::new(c.author, to, kind, c.text)
         .at(c.run, c.round)
         .reply_to(c.reply_to);
@@ -1180,7 +1211,7 @@ pub fn record_reply(store: &Store, c: Contribution) -> Result<Option<Message>> {
     };
     // Whoever sums up reports the others' positions: only its questions are its own.
     let reporting = matches!(c.kind, Kind::Moderation | Kind::Summary);
-    for n in notes {
+    for n in notes.into_iter().filter(|_| !draft) {
         match n {
             Note::Entry { topic, .. } if reporting && topic != Topic::Question => {}
             Note::Entry {
@@ -1230,7 +1261,7 @@ pub fn import(
     reply_to: Option<String>,
     origin: Option<String>,
 ) -> Result<Option<Message>> {
-    if !rma_core::peers::valid_name(author) || matches!(author, USER | SYSTEM | "all") {
+    if !rma_core::peers::valid_name(author) || matches!(author, USER | SYSTEM | FUSION | "all") {
         bail!("{author:?} can't be the author of an imported answer");
     }
     if run_here.iter().any(|a| a == author) {
@@ -1248,6 +1279,7 @@ pub fn import(
         | Kind::Work
         | Kind::Review
         | Kind::Check
+        | Kind::Draft
         | Kind::Error),
     ) = kind
     {

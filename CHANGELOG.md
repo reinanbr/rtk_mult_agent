@@ -12,6 +12,9 @@ Versions follow [SemVer](https://semver.org/).
   be sent back; a blocked task or one whose agent fails goes to another agent; the team
   asks the user when nobody can go on. `/tasks` shows the board. `--turns` and
   `team_max_turns` (60) limit a run; `/resume` continues it.
+- Fusion: `/think QUESTION`, `--mode fusion` and the MCP tool `think_together` give one answer
+  made of what all agents think. They answer apart, conflicts are argued out first, and a
+  dispute that stays open is named. Read-only.
 - `rma mcp --team`: ask another agent, or give a goal to the team, from inside Claude Code
   or Codex (`ask_agent`, `team_start`, `team_status`, `team_say`, `team_stop`).
 - `/allow RULE`, `--allow` and `allow` in an agent's config: permission rules for Claude Code
@@ -25,6 +28,7 @@ Versions follow [SemVer](https://semver.org/).
   of a turn, so agents that work on files keep their memory between turns.
 
 ### Fixed
+- `rma chat` cut an agent's reply where its text mentioned `<notes>`.
 - Stopping Codex during a command left empty `.git`, `.agents`, `.codex` and `.aws` folders
   of its sandbox in the project and in `/tmp`; rma now removes them.
 

@@ -587,3 +587,31 @@ fn a_team_stops_with_its_client_and_goes_on_later() {
         .unwrap()
         .contains("ALSO-THIS"));
 }
+
+#[test]
+fn thinking_together_shows_one_voice() {
+    use serde_json::json;
+    let dir = fixture();
+    let root = dir.path();
+    let out = run(
+        root,
+        &["chat", "--mode", "fusion"],
+        "IS-IT-FINE\n/history type=draft\n",
+    );
+    // The judge's answer once; the drafts only on request.
+    assert_eq!(out.matches("FUSION → ").count(), 1, "{out}");
+    assert_eq!(out.matches(" · draft").count(), 2, "{out}");
+    for a in ["claude", "codex"] {
+        let args = fs::read_to_string(root.join(format!("{a}.args"))).unwrap();
+        assert!(
+            args.contains("read-only") || args.contains("Read,Grep,Glob"),
+            "{args}"
+        );
+    }
+    let mut m = Mcp::new(root, false);
+    let (t, bad) = m.call("think_together", json!({"question": "HARD-ONE"}));
+    assert!(
+        !bad && t.contains("· fusion ·") && !t.contains("· draft"),
+        "{t}"
+    );
+}

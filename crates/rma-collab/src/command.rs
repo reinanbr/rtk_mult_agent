@@ -25,6 +25,8 @@ pub enum Command {
     Debate(String),
     /// A goal for the agents to reach together.
     Team(String),
+    /// One answer made of all agents' answers.
+    Think(String),
     Tasks,
     Allow(Option<String>),
     Mode(Option<CollabMode>),
@@ -73,6 +75,7 @@ impl Command {
                 | Reply { .. }
                 | Debate(_)
                 | Team(_)
+                | Think(_)
                 | Round
                 | Resume
                 | Summary
@@ -139,7 +142,8 @@ pub fn parse_mode(s: &str) -> Result<CollabMode> {
         "directed" => CollabMode::Directed,
         "moderator" => CollabMode::Moderator,
         "team" => CollabMode::Team,
-        _ => bail!("modes: independent, collaborative, debate, directed, moderator, team"),
+        "fusion" => CollabMode::Fusion,
+        _ => bail!("modes: independent, collaborative, debate, directed, moderator, team, fusion"),
     })
 }
 
@@ -151,6 +155,7 @@ pub fn mode_name(m: CollabMode) -> &'static str {
         CollabMode::Directed => "directed",
         CollabMode::Moderator => "moderator",
         CollabMode::Team => "team",
+        CollabMode::Fusion => "fusion",
     }
 }
 
@@ -205,6 +210,7 @@ pub fn parse(line: &str, agents: &[String]) -> Result<Command> {
         }
         "debate" => Command::Debate(need("<subject>")?),
         "team" => Command::Team(need("<goal>")?),
+        "think" => Command::Think(need("<question>")?),
         "tasks" => Command::Tasks,
         "allow" => Command::Allow(opt()),
         "mode" => Command::Mode(opt().map(|m| parse_mode(&m)).transpose()?),
@@ -258,7 +264,9 @@ Talk
   /ask <agent> [id] <text>   a question; with a message id, the agent answers that message
   /reply <id> <text>         answer a message; its author goes next
   /debate <subject>          debate: own analysis, criticism, revision, moderator
-  /mode [name]               independent, collaborative, debate, directed, moderator, team
+  /think <question>          one answer made of what all agents think, each on its own
+  /mode [name]               independent, collaborative, debate, directed, moderator, team,
+                             fusion (every message as /think)
 Work
   /team <goal>               the agents plan, share the tasks, do them, review each other
                              and check the result; write at any time to steer them

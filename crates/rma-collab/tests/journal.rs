@@ -71,6 +71,7 @@ fn timeout_and_cancel_providers_with_blocked_stdin() {
     });
     let mut turn = Turn {
         allow: vec![],
+        read_only: false,
         system: String::new(),
         prompt: "x".repeat(200_000),
         session: None,
@@ -136,6 +137,7 @@ fn an_interrupted_codex_leaves_no_folders_behind() {
     });
     let turn = Turn {
         allow: vec![],
+        read_only: false,
         system: String::new(),
         prompt: String::new(),
         session: None,

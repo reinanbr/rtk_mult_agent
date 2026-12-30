@@ -153,6 +153,35 @@ inside the project.
 
 Every turn is a full agent run, so a goal costs several times what one agent alone would.
 
+### Fusion mode
+
+`/think QUESTION` (or `--mode fusion`, where every message works this way) gives one
+answer made of what all agents think:
+
+1. The agents answer at the same time, without seeing each other's answer.
+2. One of them, in a new CLI session and without being told who wrote what, writes the
+   single answer. A different agent does it for each question.
+3. If it finds a conflict that matters, the agents criticise each other's answers first.
+   The chat then says `diverged on: …`. A dispute that stays open is named in the answer.
+
+That is three agent runs, or six after a conflict. Nobody edits files. `/history type=draft`
+shows what lies behind an answer. If only one agent could answer, the chat says so. What
+is combined are the answers and their reasons: the models' internal reasoning is not
+available. Use `/team` to act on the result.
+
+Does it answer better? Measured once, small, 2026-12-29 (`scripts/fusion-blind.py`: Claude
+Haiku and Codex at low effort, two graders without names, 0 to 10):
+
+| | Claude alone | Codex alone | Fusion |
+|---|---|---|---|
+| 6 code reviews with planted defects | 7.9 | 9.0 | 9.3 |
+| 8 questions about this repository | 9.2 | 9.6 | 9.6 |
+
+So it was about as good as the better agent, without knowing beforehand which one that is.
+The lead over the better one is within the noise (4 better, 2 worse, 8 equal). The judge's
+rules were corrected on an earlier run of the same questions, and larger models may differ.
+Use it where a miss is costly, not for everyday questions.
+
 ### From inside Claude Code or Codex (MCP)
 
 ```bash
@@ -161,9 +190,9 @@ codex mcp add rma-team -- rma mcp --team
 ```
 
 Then ask in your own words: "ask Codex what it thinks of this", "do this with the team".
-The tools are `ask_agent`, `team_start`, `team_status`, `team_say` and `team_stop`.
+The tools are `ask_agent`, `think_together` (fusion mode), `team_start`, `team_status`, `team_say` and `team_stop`.
 
-- `ask_agent` never edits: the agent gets `access = "read"`, or less if you configured less.
+- `ask_agent` and `think_together` never edit: the agents get `access = "read"`, or less if you configured less.
 - `team_start` runs the team in the background with the rules above. Each one is an
   ordinary conversation: `rma chat show --session ID`, or `rma chat --resume ID` once it has
   stopped.
@@ -177,7 +206,7 @@ The tools are `ask_agent`, `team_start`, `team_status`, `team_say` and `team_sto
 ### Modes
 
 Use `/mode NAME` to change how plain text is routed. The name is one of
-`independent`, `collaborative`, `debate`, `directed`, `moderator` or `team`.
+`independent`, `collaborative`, `debate`, `directed`, `moderator`, `team` or `fusion`.
 Independent gives each agent a separate turn. Collaborative lets later
 speakers read earlier replies. Debate freezes the input for each round.
 Directed requires a named recipient. Moderator adds a moderator turn each

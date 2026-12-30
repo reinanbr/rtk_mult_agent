@@ -26,6 +26,8 @@ pub struct Turn {
     pub cwd: PathBuf,
     /// Permission rules of this conversation.
     pub allow: Vec<String>,
+    /// Reading at most, whatever the agent's access.
+    pub read_only: bool,
     pub timeout: Duration,
 }
 
@@ -97,6 +99,14 @@ pub trait Adapter: Send + Sync {
     }
 }
 
+fn access(c: &CollabAgentConfig, t: &Turn) -> AgentAccess {
+    if t.read_only {
+        c.access.min(AgentAccess::Read)
+    } else {
+        c.access
+    }
+}
+
 pub fn build(name: &str, c: &CollabAgentConfig) -> Arc<dyn Adapter> {
     let c = c.clone();
     match c.adapter.unwrap_or(AdapterKind::ManualBridge) {
@@ -125,9 +135,10 @@ pub struct ClaudeCode(pub CollabAgentConfig);
 impl ClaudeCode {
     fn command(&self, t: &Turn) -> Command {
         let c = &self.0;
+        let access = access(c, t);
         let mut cmd = Command::new(or(&c.binary, "claude"));
         cmd.args(["-p", "--output-format", "stream-json", "--verbose"]);
-        if c.access == AgentAccess::Full {
+        if access == AgentAccess::Full {
             // As the user runs it. Edits inside the project pass; anything else needs one
             // of the user's allow rules.
             cmd.args(["--permission-mode", "acceptEdits"])
@@ -143,7 +154,7 @@ impl ClaudeCode {
             cmd.args(["--safe-mode", "--strict-mcp-config"])
                 .args(["--permission-mode", "dontAsk"])
                 .args(["--system-prompt", &t.system, "--tools"])
-                .arg(match c.access {
+                .arg(match access {
                     AgentAccess::Read => "Read,Grep,Glob",
                     _ => "",
                 });
@@ -300,6 +311,7 @@ pub struct CodexCli(pub CollabAgentConfig);
 impl CodexCli {
     fn command(&self, t: &Turn) -> Command {
         let c = &self.0;
+        let access = access(c, t);
         let mut cmd = Command::new(or(&c.binary, "codex"));
         cmd.arg("exec");
         if t.session.is_some() {
@@ -309,12 +321,12 @@ impl CodexCli {
         cmd.args(["--json", "--skip-git-repo-check"])
             .args(["-c", "approval_policy=\"never\""])
             .arg("-c")
-            .arg(match c.access {
+            .arg(match access {
                 AgentAccess::Full => "sandbox_mode=\"workspace-write\"",
                 _ => "sandbox_mode=\"read-only\"",
             });
-        if c.access != AgentAccess::Full {
-            Self::isolate(&mut cmd, c.access);
+        if access != AgentAccess::Full {
+            Self::isolate(&mut cmd, access);
         }
         if !c.model.is_empty() {
             cmd.args(["--model", &c.model]);
@@ -790,6 +802,7 @@ mod tests {
     fn agents_get_no_tools_unless_allowed() {
         let mut t = Turn {
             allow: vec![],
+            read_only: false,
             system: "rules".into(),
             prompt: "PRIVATE".into(),
             session: None,

@@ -335,10 +335,25 @@ pub enum Note {
 pub const NOTES_OPEN: &str = "<notes>";
 pub const NOTES_CLOSE: &str = "</notes>";
 
+/// Where the notes block begins. The tag must begin a line: a reply may mention `<notes>`
+/// in its text.
+pub fn notes_start(reply: &str) -> Option<usize> {
+    reply
+        .match_indices(NOTES_OPEN)
+        .map(|(i, _)| i)
+        .filter(|i| {
+            reply[..*i]
+                .rsplit('\n')
+                .next()
+                .is_none_or(|l| l.trim().is_empty())
+        })
+        .last()
+}
+
 /// Split a reply into prose and notes. Without a well-formed block it is all prose; lines
 /// that aren't notes are ignored (they stay in the stored original).
 pub fn parse_reply(reply: &str) -> (String, Vec<Note>) {
-    let Some(start) = reply.rfind(NOTES_OPEN) else {
+    let Some(start) = notes_start(reply) else {
         return (reply.trim().to_string(), vec![]);
     };
     let body = &reply[start + NOTES_OPEN.len()..];
@@ -528,6 +543,14 @@ mod tests {
         );
         assert_eq!(parse_reply(" plain ").0, "plain");
         assert_eq!(parse_reply("x\n<notes>\ndone\n</notes>").1, [Note::Done]);
+    }
+
+    #[test]
+    fn a_mention_of_the_tag_is_not_a_block() {
+        let text = "Inside `<notes>` a fact becomes an interpretation.\n\nMore.";
+        assert_eq!(parse_reply(text), (text.to_string(), vec![]));
+        let r = parse_reply(&format!("{text}\n  <notes>\ndone\n</notes>"));
+        assert_eq!(r, (text.to_string(), vec![Note::Done]));
     }
 
     #[test]

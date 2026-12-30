@@ -366,6 +366,7 @@ impl Engine {
             reply_to: Some(run.topic.clone()),
             dedup: Some(key.clone()),
             brief: Some(brief),
+            read_only: false,
         })?;
         let ms = self.store.messages()?;
         Ok(ms

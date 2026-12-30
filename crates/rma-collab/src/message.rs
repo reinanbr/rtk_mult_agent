@@ -8,6 +8,8 @@ use std::str::FromStr;
 pub const USER: &str = "user";
 /// Sender of notices rma itself writes (errors, checkpoints).
 pub const SYSTEM: &str = "rma";
+/// Sender of the answers made of several agents' (fusion mode).
+pub const FUSION: &str = "fusion";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,11 +31,13 @@ pub enum Kind {
     Work,
     Review,
     Check,
+    /// Fusion mode: an answer or criticism behind the one the user gets.
+    Draft,
     Error,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 17] = [
+    pub const ALL: [Kind; 18] = [
         Kind::UserMessage,
         Kind::AgentResponse,
         Kind::Question,
@@ -50,6 +54,7 @@ impl Kind {
         Kind::Work,
         Kind::Review,
         Kind::Check,
+        Kind::Draft,
         Kind::Error,
     ];
 
@@ -71,6 +76,7 @@ impl Kind {
             Kind::Work => "work",
             Kind::Review => "review",
             Kind::Check => "check",
+            Kind::Draft => "draft",
             Kind::Error => "error",
         }
     }
