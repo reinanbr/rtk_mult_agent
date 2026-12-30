@@ -5,6 +5,8 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.21] - 2026-12-30
+
 ### Fixed
 - adb, `flutter test` and other commands that need the network or a local port failed in Codex's
   sandbox with nothing said ("could not install *smartsocket* listener: Operation not permitted").

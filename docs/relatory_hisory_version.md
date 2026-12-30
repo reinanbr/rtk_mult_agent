@@ -6,6 +6,7 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 
 | Version | Date | Bugs fixed | Area |
 |---|---|---|---|
+| [0.2.21](#0221--2026-12-30) | 2026-12-30 | 2 | adb and local ports blocked in Codex's sandbox without a word; empty `/tmp/.git` taken for a repository |
 | [0.2.19](#0219--2026-12-30) | 2026-12-30 | 1 | empty task board shown outside team work |
 | [0.2.18](#0218--2026-12-30) | 2026-12-30 | 1 | `rma mcp` seemed stuck when run by hand |
 | [0.2.17](#0217--2026-12-30) | 2026-12-30 | 4 | `rma chat` screen: typing mixed with output, broken commands, empty cards; `rma one` not doing the work |
@@ -26,6 +27,24 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 | [0.2.2](#022--2026-12-15) | 2026-12-15 | 1 | CLI messages |
 | [0.2.1](#021--2026-12-14) | 2026-12-14 | 1 | release workflow |
 | [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
+
+---
+
+## 0.2.21 — 2026-12-30
+
+1. **adb and `flutter test` failed in Codex's sandbox with nothing said** (`80474d0`). The
+   sandbox of codex-cli 0.180.0 has no network and no local ports unless allowed, so adb
+   could not reach its server ("could not install *smartsocket* listener: Operation not
+   permitted") and `flutter test` could not open its socket. Reported by the user on a
+   Flutter app with a phone on USB; Claude Code, outside that sandbox, read the phone fine.
+   `/allow network` existed but nothing pointed to it. rma now recognises the failure and asks
+   in the chat; Codex is told it is its sandbox. Checked with a real Codex run: with the
+   network allowed, `adb devices -l` lists the phone.
+2. **An empty `/tmp/.git` made every path under `/tmp` a git repository** (`80474d0`). Codex's
+   sandbox creates it while it runs. The hook then wrapped commands outside any repository and
+   dependency reads under `/tmp` got the wrong cache key; it showed as two tests failing only
+   while a Codex session was open. A `.git` now counts only as a file or a directory with
+   `HEAD`.
 
 ---
 
