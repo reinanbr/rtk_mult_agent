@@ -176,7 +176,6 @@ fn private(o: &mut OpenOptions) -> &mut OpenOptions {
 }
 
 pub(crate) fn private_dir(dir: &Path) -> Result<()> {
-    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut b = fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]
@@ -219,6 +218,7 @@ fn allocate(root: &Path) -> Result<(String, PathBuf)> {
     private_dir(root)?;
     let id = new_session_id();
     let dir = root.join(&id);
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut b = fs::DirBuilder::new();
     #[cfg(unix)]
     {
