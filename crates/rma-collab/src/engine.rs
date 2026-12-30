@@ -359,7 +359,10 @@ impl Engine {
             return self.team_say(text);
         }
         if mode == CollabMode::Fusion {
-            return self.one(text);
+            return self.one(text, false);
+        }
+        if mode == CollabMode::Room {
+            return self.one(text, true);
         }
         let agents = self.agents()?;
         let topic = self.post_user(&agents, Kind::UserMessage, None, text)?;
@@ -381,6 +384,7 @@ impl Engine {
                 status: RunStatus::Open,
                 base: 0,
                 one: false,
+                room: false,
             });
         })?;
         self.advance(None)
@@ -432,6 +436,33 @@ impl Engine {
         self.begin();
         self.do_round(&self.current_run()?, &missing)?;
         self.continue_run(self.cfg.require_user_approval.then_some(0))
+    }
+
+    /// One agent answers `text` while the others go on with their work: called by name
+    /// during a turn. It sees that the files may change under it.
+    pub fn direct_beside(&self, agent: &str, text: &str) -> Result<()> {
+        self.check_agent(agent)?;
+        let asked = self.post_user(&[agent.to_string()], Kind::UserMessage, None, text)?;
+        self.speak(Speak {
+            agent,
+            task: Task::Direct,
+            kind: Kind::AgentResponse,
+            run: 0,
+            round: 0,
+            upto: self.horizon()?,
+            blind: false,
+            reply_to: Some(asked.id),
+            dedup: None,
+            brief: Some(
+                "Answer the user's message addressed to you, as you would in your own chat. Other agents \
+                 are working in this project right now: don't undo their changes, and leave the files they \
+                 are on to them."
+                    .into(),
+            ),
+            read_only: false,
+            shared: true,
+        })?;
+        Ok(())
     }
 
     /// One agent answers `text`; with `about`, it answers that message.
@@ -711,16 +742,16 @@ impl Engine {
             (_, 2) => Task::Critique,
             _ => Task::Revise,
         };
-        // Two agents editing the same files at once would overwrite each other.
+        // A chat: everyone answers at once, and each reply shows as it comes. Agents that can
+        // edit are told that the others work in the same files meanwhile.
         let editors = run
             .agents
             .iter()
             .filter(|a| self.access(a).is_ok_and(|x| x == AgentAccess::Full))
             .filter(|a| self.adapters.get(*a).is_some_and(|x| x.works_in_project()))
             .count();
-        let sequential = !self.cfg.parallel
-            || editors > 1
-            || (run.mode == CollabMode::Collaborative && !run.single);
+        let sequential = !self.cfg.parallel || who.len() < 2;
+        let shared = !sequential && editors > 1;
         // Round 1 shows nothing said after the question; later rounds, everything said
         // before the round. A round being completed after an interruption still hides what
         // the others said in it.
@@ -763,7 +794,7 @@ impl Engine {
                 dedup: Some(format!("run{}-round{}-{agent}", run.id, run.round)),
                 brief: None,
                 read_only: false,
-                shared: false,
+                shared,
             })
         };
         if sequential {
@@ -976,6 +1007,13 @@ impl Engine {
         let mut system = prompt::system(s.agent, &others, access);
         if self.control.asking.load(Ordering::SeqCst) {
             system = system.replace(prompt::NOBODY, prompt::SOMEBODY);
+        }
+        if s.shared && s.brief.is_none() {
+            p.text.push_str(
+                "\n<note>\nThe other agents answer at the same time, in the same project. If you change \
+                 files, keep to what the message asks of you, say which files you changed, and don't undo \
+                 changes you didn't make.\n</note>\n",
+            );
         }
         if self.cfg.privacy.anonymize {
             p.text = self.store.hide(&p.text, &self.cfg.privacy.terms)?;

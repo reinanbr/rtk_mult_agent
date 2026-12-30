@@ -20,7 +20,7 @@ use rma_collab::prompt::Task;
 use rma_collab::store::{self, RunStatus, Store};
 use rma_core::config::{AdapterKind, AgentAccess, CollabMode, CollaborationConfig};
 use rma_core::{paths, Config};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -530,6 +530,8 @@ enum In {
     Term(crossterm::event::Event),
     Event(Event),
     Idle(Result<()>),
+    /// An agent called by name during a turn is through.
+    Beside(String, Result<()>),
 }
 
 fn engine_with(s: Store, cfg: CollaborationConfig, tx: &Sender<In>) -> Result<Arc<Engine>> {
@@ -572,6 +574,8 @@ fn work(e: &Engine, c: Command) -> Result<()> {
                 CollabMode::Directed | CollabMode::Team | CollabMode::Fusion
             ) {
                 CollabMode::Debate
+            } else if mode == CollabMode::Room {
+                CollabMode::Collaborative
             } else {
                 mode
             },
@@ -647,7 +651,7 @@ fn one_shot(
                 eprintln!("{}", ui::dim(&format!("conversation {}", e.store.id())));
                 return Ok(code);
             }
-            In::Line(_) | In::Eof | In::Term(_) => {}
+            In::Line(_) | In::Eof | In::Term(_) | In::Beside(..) => {}
         }
     }
 }
@@ -693,6 +697,9 @@ fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i
     let boxed = screen.is_some();
     e.control.asking.store(boxed, Ordering::SeqCst);
     let mut asks: VecDeque<Ask> = VecDeque::new();
+    // Agents in a turn now, and those called by name beside the others' work.
+    let mut working: BTreeSet<String> = BTreeSet::new();
+    let mut beside: BTreeSet<String> = BTreeSet::new();
     let mut quiet = Quiet::default();
     let input = tx.clone();
     std::thread::spawn(move || {
@@ -751,8 +758,21 @@ fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i
                 }
                 asks.push_back(*a);
             }
+            In::Beside(agent, r) => {
+                beside.remove(&agent);
+                if let Err(x) = r {
+                    println!("{} {agent}: {x:#}", ui::fail_mark());
+                }
+                if !boxed {
+                    prompt(&e, &mut screen, busy)?;
+                }
+            }
             In::Event(ev) => {
+                if let Event::Started { agent } = &ev {
+                    working.insert(agent.clone());
+                }
                 if let Event::Finished { agent, .. } | Event::Failed { agent, .. } = &ev {
+                    working.remove(agent);
                     let front = asks.front().cloned();
                     asks.retain(|a| &a.agent != agent);
                     if asks.front() != front.as_ref() {
@@ -881,6 +901,29 @@ fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i
                         ))
                     )
                 }),
+                // Called by name while the others work: it answers now if it is free.
+                Command::Direct { agent, text } if busy => {
+                    if working.contains(&agent) || beside.contains(&agent) {
+                        e.post_user(std::slice::from_ref(&agent), Kind::UserMessage, None, &text)
+                            .map(|m| {
+                                println!(
+                                    "{}",
+                                    ui::dim(&format!(
+                                        "  noted: {agent} reads it when its turn is over ({})",
+                                        m.id
+                                    ))
+                                )
+                            })
+                    } else {
+                        beside.insert(agent.clone());
+                        let (e, tx) = (e.clone(), tx.clone());
+                        std::thread::spawn(move || {
+                            let r = e.direct_beside(&agent, &text);
+                            let _ = tx.send(In::Beside(agent, r));
+                        });
+                        Ok(())
+                    }
+                }
                 c @ (Command::Direct { .. }
                 | Command::Ask { .. }
                 | Command::Reply { .. }
@@ -1221,13 +1264,20 @@ struct Quiet {
 
 impl Quiet {
     fn hides(&mut self, e: &Engine, ev: &Event) -> bool {
-        let one = e.store.meta().is_ok_and(|m| m.run.is_some_and(|r| r.one));
+        // A room is everyone's voice: nothing is kept out of sight.
+        let one = e
+            .store
+            .meta()
+            .is_ok_and(|m| m.run.is_some_and(|r| r.one && !r.room));
         if !one {
             return false;
         }
         match ev {
             // What each one proposes stays in sight, in short.
-            Event::Message(m) => m.sender != USER && m.sender != FUSION && m.kind != Kind::Draft,
+            // An agent called by name speaks for itself.
+            Event::Message(m) => {
+                m.sender != USER && m.sender != FUSION && m.kind != Kind::Draft && m.run != 0
+            }
             Event::Round { .. } | Event::Step { .. } | Event::Started { .. } => true,
             Event::Finished { .. } => true,
             // Without the panel: the board when it is made and when a task is through.
@@ -1247,6 +1297,18 @@ impl Quiet {
     }
 }
 
+/// The board in the panel, with the tasks being worked on marked; nothing without tasks.
+fn refresh_tasks(s: &mut Screen) {
+    s.tasks = if s.board.is_empty() {
+        vec![]
+    } else {
+        board(&s.board, &s.working_ids())
+            .lines()
+            .map(String::from)
+            .collect()
+    };
+}
+
 /// With the box: a finished turn in one line, the steps of a running one in the panel.
 fn on_screen(screen: &mut Option<Screen>, ev: &Event) -> Option<String> {
     let Some(s) = screen else {
@@ -1263,27 +1325,18 @@ fn on_screen(screen: &mut Option<Screen>, ev: &Event) -> Option<String> {
         // In the panel while they work; once more when they are done.
         Event::Board(t) => {
             s.board = t.clone();
-            s.tasks = board(t, &s.working_ids())
-                .lines()
-                .map(String::from)
-                .collect();
+            refresh_tasks(s);
         }
         Event::Step {
             agent, what, ids, ..
         } => {
             s.step(agent, what, ids);
-            s.tasks = board(&s.board, &s.working_ids())
-                .lines()
-                .map(String::from)
-                .collect();
+            refresh_tasks(s);
             return event_line(ev);
         }
         Event::Finished { agent, usage, secs } => {
             let did = s.finished(agent);
-            s.tasks = board(&s.board, &s.working_ids())
-                .lines()
-                .map(String::from)
-                .collect();
+            refresh_tasks(s);
             let did = if did.is_empty() {
                 did
             } else {
@@ -1298,10 +1351,7 @@ fn on_screen(screen: &mut Option<Screen>, ev: &Event) -> Option<String> {
         }
         Event::Failed { agent, .. } => {
             s.finished(agent);
-            s.tasks = board(&s.board, &s.working_ids())
-                .lines()
-                .map(String::from)
-                .collect();
+            refresh_tasks(s);
             return event_line(ev);
         }
         ev => return event_line(ev),
@@ -1341,6 +1391,15 @@ fn footer(e: &Engine, busy: bool) -> Result<String> {
                 let done = b.iter().filter(|t| !t.open).count();
                 parts.push(format!("{done}/{} tasks done", b.len()));
             }
+        } else if r.mode == CollabMode::Fusion && r.room {
+            parts.push(
+                match r.round {
+                    1 => "everyone answers",
+                    3 => "talking it over",
+                    _ => "settling the plan",
+                }
+                .into(),
+            );
         } else if r.mode == CollabMode::Fusion {
             parts.push(
                 match r.round {
@@ -1357,7 +1416,10 @@ fn footer(e: &Engine, busy: bool) -> Result<String> {
             parts.push("/resume goes on".into());
         }
     }
-    if !matches!(m.mode, CollabMode::Fusion | CollabMode::Collaborative) {
+    if !matches!(
+        m.mode,
+        CollabMode::Fusion | CollabMode::Collaborative | CollabMode::Room
+    ) {
         parts.push(format!("{} mode", mode_name(m.mode)));
     }
     let used = e.store.total_usage()?.total();

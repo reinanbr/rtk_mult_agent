@@ -100,6 +100,7 @@ impl Engine {
                 single: false,
                 base,
                 one: false,
+                room: false,
                 status: RunStatus::Open,
             });
         })?;
@@ -218,7 +219,7 @@ impl Engine {
                         continue;
                     }
                     Next::Done(by) => {
-                        if run.one {
+                        if run.one && !run.room {
                             self.report(&run)?;
                         }
                         self.update_run(|r| r.status = RunStatus::Done)?;
@@ -556,7 +557,7 @@ impl Engine {
                 ids,
                 owner: &s.owner,
                 shared,
-                one: run.one,
+                one: run.one && !run.room,
             },
         );
         let key = format!("run{}-round{}-{}", run.id, run.round, s.agent);

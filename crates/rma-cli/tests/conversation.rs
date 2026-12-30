@@ -103,6 +103,20 @@ fn independent_then_critique_after_restart() {
     );
 }
 #[test]
+fn an_agent_called_by_name_answers_alone() {
+    let dir = fixture();
+    let root = dir.path();
+    let out = run(root, &["chat"], "Codex, look at the layout\n");
+    assert!(
+        out.contains("CODEX_VIEW") && !out.contains("CLAUDE_VIEW"),
+        "{out}"
+    );
+    assert!(!root.join("claude.prompt").exists());
+    let prompt = fs::read_to_string(root.join("codex.prompt")).unwrap();
+    assert!(prompt.contains("Codex, look at the layout"), "{prompt}");
+}
+
+#[test]
 fn directed_message_redacts_and_isolates_failure() {
     let dir = fixture();
     let root = dir.path();

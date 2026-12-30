@@ -215,15 +215,16 @@ fn independent_answers_stay_hidden_until_another_mode() {
 }
 
 #[test]
-fn collaborative_agents_build_on_the_same_round() {
+fn collaborative_agents_answer_at_once_and_react_next_round() {
     let d = tempfile::tempdir().unwrap();
     let (a, b) = (Mock::echo("claude"), Mock::echo("codex"));
     let mut c = cfg();
-    c.max_rounds = 1;
+    c.max_rounds = 2;
     let e = engine(d.path(), c, &[&a, &b]);
     e.discuss(CollabMode::Collaborative, "Q", false).unwrap();
-    assert!(!a.prompt(1).contains("codex-says"));
-    assert!(b.prompt(1).contains("claude-says-1"));
+    // A chat: both answer the user at the same time, then each takes up what the other said.
+    assert!(!a.prompt(1).contains("codex-says") && !b.prompt(1).contains("claude-says"));
+    assert!(a.prompt(2).contains("codex-says-1") && b.prompt(2).contains("claude-says-1"));
 }
 
 #[test]
@@ -242,9 +243,10 @@ fn a_conversation_goes_on_until_nobody_has_more_to_add() {
     let mut c = cfg();
     c.max_rounds = 8;
     let e = engine(d.path(), c, &[&a, &b]);
-    e.discuss(CollabMode::default(), "Q", false).unwrap();
+    e.discuss(CollabMode::Collaborative, "Q", false).unwrap();
     assert_eq!((a.turns(), b.turns()), (4, 4));
-    assert!(a.prompt(2).contains("codex-says-1") && b.prompt(2).contains("claude-says-2"));
+    assert!(a.prompt(2).contains("codex-says-1") && b.prompt(2).contains("claude-says-1"));
+    assert!(!b.prompt(2).contains("claude-says-2"));
     assert_eq!(e.store.meta().unwrap().run.unwrap().status, RunStatus::Done);
 }
 
@@ -1419,6 +1421,78 @@ fn one_agent_thinks_works_and_reports_with_one_voice() {
     // A question afterwards is answered; no old task comes back.
     e.discuss(CollabMode::Fusion, "AGAIN", false).unwrap();
     assert!(e.board().unwrap().iter().all(|t| !t.open));
+}
+
+/// A member of a meeting room: answers, talks the proposals over, plans, works.
+fn attendee(name: &'static str, answer: &'static str) -> Arc<Mock> {
+    let mut m = Mock::new(name, move |_, t, _| {
+        let p = &t.prompt;
+        let ids = |a: &str, b: &str| {
+            let rest = p.split_once(a).unwrap().1;
+            rest.split_once(b).unwrap().0.to_string()
+        };
+        Ok(
+            if p.contains("as you would in your own chat. The other agents answer") {
+                assert!(t.read_only);
+                format!("{name}-{answer}")
+            } else if p.contains("Think them over together") {
+                assert!(t.read_only);
+                format!("{name}-TALK")
+            } else if p.contains("<answer id=") {
+                "PLAN-SAID\n<notes>\ntask @claude: [parallel] A\ntask @codex: [parallel] B\n</notes>".into()
+            } else if p.contains("Every task is approved") {
+                assert!(!p.contains("write it as one assistant"));
+                "CHECKED\n<notes>\nachieved\n</notes>".into()
+            } else if p.contains("\n\nReview ") {
+                format!(
+                    "ok\n<notes>\napprove {}: x\n</notes>",
+                    ids("\n\nReview ", ", done by")
+                )
+            } else {
+                format!(
+                    "did\n<notes>\nfinished {}: x\n</notes>",
+                    ids("\n\nDo ", " now, completely")
+                )
+            },
+        )
+    });
+    Arc::get_mut(&mut m).unwrap().works = true;
+    m
+}
+
+#[test]
+fn a_room_answers_in_every_voice_and_works_in_sight() {
+    // A question: everyone answers at once, each in its own voice, and that is all.
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = (attendee("claude", "ANSWER"), attendee("codex", "ANSWER"));
+    let e = engine(d.path(), cfg(), &[&a, &b]);
+    e.discuss(CollabMode::Room, "WHY", false).unwrap();
+    assert_eq!(a.turns() + b.turns(), 2);
+    assert!(fused(&e).is_empty());
+    let ms = e.store.messages().unwrap();
+    for who in ["claude", "codex"] {
+        assert!(ms.iter().any(|m| m.sender == who
+            && m.kind == Kind::AgentResponse
+            && m.content.contains("ANSWER")));
+    }
+
+    // Work: proposals, a talk over them, a plan said by one of them, work, reviews, check.
+    let d = tempfile::tempdir().unwrap();
+    let work = "PROPOSAL\n<notes>\nwork\n</notes>";
+    let (a, b) = (attendee("claude", work), attendee("codex", work));
+    let e = engine(d.path(), cfg(), &[&a, &b]);
+    e.discuss(CollabMode::Room, "MAKE-IT", false).unwrap();
+    assert_eq!(status(&e), RunStatus::Done);
+    assert!(fused(&e).is_empty());
+    assert_eq!(a.turns() + b.turns(), 10);
+    // Each heard the other before talking it over.
+    assert!(a.prompt(2).contains("codex-PROPOSAL") && b.prompt(2).contains("claude-PROPOSAL"));
+    let ms = e.store.messages().unwrap();
+    let plan = ms.iter().find(|m| m.content == "PLAN-SAID").unwrap();
+    assert!(plan.sender == "claude" || plan.sender == "codex");
+    for who in ["claude", "codex"] {
+        assert!(ms.iter().any(|m| m.sender == who && m.kind == Kind::Work));
+    }
 }
 
 #[test]

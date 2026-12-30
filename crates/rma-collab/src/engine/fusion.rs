@@ -57,6 +57,12 @@ don't need each other's result. A first task without the mark keeps the others w
 a shared base built first, let each make what its own files need, and leave bringing it together to a later task. \
 Agents: ";
 
+const ROOM_THINK: &str = "Answer the user's last message as you would in your own chat. The other agents answer it at \
+the same time and the user reads every answer. If it asks for work on the project (make, change, fix, run, test, \
+publish), don't do it yet: look at what it concerns and say what should be done, in which files, how to check it and \
+what could go wrong, and end with\n<notes>\nwork\n</notes>\nYou will then read the others' proposals, settle the plan \
+together and share the work. Look only at what you need: the user is waiting. Otherwise write no notes block.";
+
 /// `diverge: …` lines of a judge that found a conflict.
 fn conflicts(reply: &str) -> Vec<String> {
     reply
@@ -82,11 +88,11 @@ impl Engine {
         }
         let topic = self.post_user(&self.agents()?, Kind::UserMessage, None, question)?;
         self.begin();
-        self.fuse_on(&topic, false)
+        self.fuse_on(&topic, false, false)
     }
 
     /// Plain text in fusion mode: like `/think`, and work the user asks for is done.
-    pub(super) fn one(&self, text: &str) -> Result<()> {
+    pub(super) fn one(&self, text: &str, room: bool) -> Result<()> {
         if let Some(r) = self.store.meta()?.run {
             if r.one && r.mode == CollabMode::Team && r.status != RunStatus::Done {
                 self.post_to_all(text)?;
@@ -98,7 +104,7 @@ impl Engine {
         }
         let topic = self.post_user(&self.agents()?, Kind::UserMessage, None, text)?;
         self.begin();
-        self.fuse_on(&topic, true)
+        self.fuse_on(&topic, true, room)
     }
 
     fn thinkers(&self) -> Result<Vec<String>> {
@@ -107,7 +113,7 @@ impl Engine {
         Ok(v)
     }
 
-    fn fuse_on(&self, topic: &Message, one: bool) -> Result<()> {
+    fn fuse_on(&self, topic: &Message, one: bool, room: bool) -> Result<()> {
         let agents = self.thinkers()?;
         self.store.update_meta(|m| {
             m.runs += 1;
@@ -121,6 +127,7 @@ impl Engine {
                 single: true,
                 base: 0,
                 one,
+                room,
                 status: RunStatus::Open,
             });
         })?;
@@ -146,9 +153,20 @@ impl Engine {
                 return self.hold();
             }
             let ms = self.store.messages()?;
+            // In a room what each one says is for everyone; elsewhere for the engine alone.
+            let voiced = |round: u32| {
+                if run.room && round != JUDGED {
+                    Kind::AgentResponse
+                } else {
+                    Kind::Draft
+                }
+            };
             let said = |round: u32| -> Vec<&Message> {
                 ms.iter()
-                    .filter(|m| (m.run, m.round, m.kind) == (run.id, round, Kind::Draft))
+                    .filter(|m| {
+                        (m.run, m.round, m.kind) == (run.id, round, voiced(round))
+                            && m.sender != USER
+                    })
                     .collect()
             };
             let drafts = said(DRAFTS);
@@ -160,8 +178,12 @@ impl Engine {
                 .collect();
             let judged = said(JUDGED).last().map(|m| conflicts(&m.content));
             if judged.is_none() && !missing.is_empty() {
-                self.think(&run, DRAFTS, &missing, &mut out, |_| {
-                    run.one.then(|| ONE_THINK.to_string())
+                self.think(&run, DRAFTS, voiced(DRAFTS), &missing, &mut out, |_| {
+                    if run.room {
+                        Some(ROOM_THINK.to_string())
+                    } else {
+                        run.one.then(|| ONE_THINK.to_string())
+                    }
                 })?;
                 continue;
             }
@@ -171,6 +193,11 @@ impl Engine {
                 ));
                 self.update_run(|r| r.status = RunStatus::Paused)?;
                 return Ok(());
+            }
+            let asks_work = |m: &&Message| m.content.lines().any(|l| l.trim() == "work");
+            // A room's question is answered by everyone's answers, each in its own voice.
+            if run.room && judged.is_none() && !drafts.iter().any(asks_work) {
+                return self.finish(&topic);
             }
             if let [only] = drafts[..] {
                 self.emit(Event::Notice(format!(
@@ -189,7 +216,6 @@ impl Engine {
             }
             let criticism = said(CRITICISM);
             // Work on the project: they talk each other's proposals over before the plan.
-            let asks_work = |m: &&Message| m.content.lines().any(|l| l.trim() == "work");
             if run.one && judged.is_none() && criticism.is_empty() && drafts.iter().any(asks_work) {
                 let who: Vec<String> = drafts
                     .iter()
@@ -201,8 +227,8 @@ impl Engine {
                         "{} read each other's proposals",
                         who.join(" and ")
                     )));
-                    self.think(&run, CRITICISM, &who, &mut out, |me| {
-                        Some(exchange_text(me, &drafts))
+                    self.think(&run, CRITICISM, voiced(CRITICISM), &who, &mut out, |me| {
+                        Some(exchange_text(me, &drafts, !run.room))
                     })?;
                     continue;
                 }
@@ -215,7 +241,7 @@ impl Engine {
                     .collect();
                 if !who.is_empty() {
                     let points = points.join("\n- ");
-                    self.think(&run, CRITICISM, &who, &mut out, |me| {
+                    self.think(&run, CRITICISM, voiced(CRITICISM), &who, &mut out, |me| {
                         Some(critique_text(me, &drafts, &points))
                     })?;
                     continue;
@@ -282,7 +308,7 @@ impl Engine {
         prose: &str,
         tasks: Vec<(Option<String>, String)>,
     ) -> Result<()> {
-        let said = self.post_fused(run, prose, None)?;
+        let said = self.post_fused(run, prose, Some(&judge.to_string()))?;
         let base = self.store.context()?.version;
         for e in self.store.context()?.open(Topic::Task) {
             self.close(&e.id, Some("left from an earlier goal".into()))?;
@@ -334,7 +360,8 @@ impl Engine {
             .find(|m| m.sender == USER && m.kind == Kind::UserMessage && m.seq() > topic.seq());
         match newer {
             Some(m) if !self.cancelled() && m.recipients.len() > 1 => {
-                self.fuse_on(m, self.current_run()?.one)
+                let run = self.current_run()?;
+                self.fuse_on(m, run.one, run.room)
             }
             _ => Ok(()),
         }
@@ -345,6 +372,7 @@ impl Engine {
         &self,
         run: &Run,
         round: u32,
+        kind: Kind,
         who: &[String],
         out: &mut BTreeSet<String>,
         brief: impl Fn(&str) -> Option<String> + Sync,
@@ -355,7 +383,7 @@ impl Engine {
             self.speak(Speak {
                 agent: a,
                 task: Task::Think,
-                kind: Kind::Draft,
+                kind,
                 run: run.id,
                 round,
                 upto,
@@ -552,17 +580,22 @@ impl Engine {
     }
 
     fn post_fused(&self, run: &Run, text: &str, judge: Option<&String>) -> Result<String> {
+        // In a room the one who put the plan together says it, in its own voice.
+        let author = match judge {
+            Some(j) if run.room => j.as_str(),
+            _ => FUSION,
+        };
         let m = super::record_reply(
             &self.store,
             Contribution {
-                author: FUSION,
+                author,
                 text,
                 kind: Kind::AgentResponse,
                 run: run.id,
                 round: FINAL,
                 reply_to: Some(run.topic.clone()),
                 origin: judge
-                    .filter(|_| !run.one)
+                    .filter(|_| !run.one && !run.room)
                     .map(|j| format!("put together by {j}")),
                 usage: None,
                 dedup: Some(format!("run{}-fusion", run.id)),
@@ -577,7 +610,15 @@ impl Engine {
 }
 
 /// The others' proposals, to talk over with them.
-fn exchange_text(me: &str, drafts: &[&Message]) -> String {
+fn exchange_text(me: &str, drafts: &[&Message], inline: bool) -> String {
+    if !inline {
+        return "Everyone has answered the user's last message, each on their own: their proposals are above. \
+Think them over together, speaking to the others. In a few lines: what in theirs is better than yours and you take; \
+what you would do differently and why, with evidence from the files where you can; ideas none of you had. Then the \
+proposal you all should go with, short, the most valuable to the user first. Don't yield to be agreeable and don't \
+insist to be consistent. You can't change anything yet. No notes block."
+            .into();
+    }
     let others: String = drafts
         .iter()
         .filter(|m| m.sender != me)

@@ -184,7 +184,7 @@ channel = false
 # rma chat. Applies only when explicitly starting a conversation.
 [collaboration]
 enabled = true
-mode = "collaborative" # independent | collaborative | debate | directed | moderator | team | fusion
+mode = "room" # room | independent | collaborative | debate | directed | moderator | team | fusion
 max_rounds = 8 # a conversation ends sooner when no agent has more to add
 team_max_turns = 60 # turns a team may take for a goal before it asks
 parallel = true

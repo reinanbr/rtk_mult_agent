@@ -5,6 +5,22 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- Collaborative mode is a chat: all agents answer at once and see each other's replies in the next
+  round, instead of one after the other.
+
+### Added
+- `rma chat` is a meeting room (`room`, the new default mode): everyone answers at once, in its own
+  voice. A request for work goes as in `rma one`: each proposes, they answer each other's
+  proposals, one of them says the plan, the tasks are shared out, done in parallel and reviewed,
+  all in sight. The other modes stay under `/mode`.
+- An agent called by name ("codex, look at this", "@claude …", `/codex …`) answers alone, as in
+  its own chat. Called while the others work, it answers at once beside them if it is free; if
+  it is in a turn, it reads the message when that turn is over.
+
+### Fixed
+- An empty "Tasks 0/0" board appeared above the box outside team work.
+
 ## [0.2.18] - 2026-12-30
 
 ### Fixed

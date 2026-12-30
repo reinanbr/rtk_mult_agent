@@ -240,9 +240,11 @@ The tools are `ask_agent`, `think_together` (fusion mode), `team_start`, `team_s
 ### Modes
 
 Use `/mode NAME` to change how plain text is routed. The name is one of
-`independent`, `collaborative`, `debate`, `directed`, `moderator`, `team` or `fusion`.
-Independent gives each agent a separate turn. Collaborative lets later
-speakers read earlier replies. Debate freezes the input for each round.
+`room` (the default), `independent`, `collaborative`, `debate`, `directed`, `moderator`, `team`
+or `fusion`. Room is a meeting: everyone answers at once in its own voice, and a request for
+work is talked over, planned, shared out, done in parallel and reviewed, like `rma one` but in
+every voice. Independent gives each agent a separate turn. Collaborative is a conversation:
+all answer at once, then each takes up what the others said, round after round. Debate freezes the input for each round.
 Directed requires a named recipient. Moderator adds a moderator turn each
 round. Choose a participating moderator in [config.toml.example](../config.toml.example).
 

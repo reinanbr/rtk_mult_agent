@@ -96,7 +96,7 @@ Sign in to Claude Code and Codex CLI, go to your project and pick how you want t
 | Run | You get |
 |---|---|
 | `rma one` | **One agent made of both.** You talk to a single voice; behind it they think, share the work and check each other |
-| `rma chat` | **A group chat.** You see each agent speak, and can give the whole team a goal with `/team` |
+| `rma chat` | **A meeting room.** The same work as `rma one`, but you hear each agent in its own voice, all at once |
 
 ### Use it on a project
 
@@ -128,11 +128,15 @@ every step they take.
 Next day, `rma one --resume` goes on where you left off. A question works too, and changes no
 files: `rma one "why is the login slow?"`.
 
-### See the team work: `/team`
+### A meeting room: `rma chat`
 
-In `rma chat`, `/team GOAL` does the same in the open: the lead plans, another agent examines the
-plan, and you follow every message. It takes longer than `rma one`, and is for work where you want to
-follow and steer the plan.
+`rma chat` does what `rma one` does, in the open. Everyone answers you at the same time, each in its
+own voice. For work, each one proposes, then answers the others' proposals; one of them says the
+plan, the tasks are shared out, done at the same time where they touch different files, and
+reviewed by another agent. You see every message. Call one by name ("codex, look at the colors")
+and only that one answers, at once even while the others work.
+
+`/team GOAL` plans with a review of the plan first, for larger work you want to steer.
 
 ```text
 /team Migrate the settings page to the new design system, one component per task
@@ -140,7 +144,8 @@ follow and steer the plan.
 
 | In `rma chat` you type | What happens |
 |---|---|
-| any text | They talk it over until none has more to add |
+| any text | All answer at once; work is talked over, planned, shared out, done and reviewed |
+| `codex, TEXT`, `@claude TEXT` | Only that agent answers, as in its own chat, even while the others work |
 | `/team GOAL`, `/tasks` | They plan, work and review; the board |
 | `/think QUESTION` | One answer made of what all of them think. Read-only |
 | `/debate QUESTION` | Independent answers, then criticism of each other's |

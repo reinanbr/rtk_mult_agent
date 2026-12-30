@@ -138,6 +138,7 @@ impl Filter {
 
 pub fn parse_mode(s: &str) -> Result<CollabMode> {
     Ok(match s {
+        "room" => CollabMode::Room,
         "independent" => CollabMode::Independent,
         "collaborative" => CollabMode::Collaborative,
         "debate" => CollabMode::Debate,
@@ -145,12 +146,15 @@ pub fn parse_mode(s: &str) -> Result<CollabMode> {
         "moderator" => CollabMode::Moderator,
         "team" => CollabMode::Team,
         "fusion" => CollabMode::Fusion,
-        _ => bail!("modes: independent, collaborative, debate, directed, moderator, team, fusion"),
+        _ => bail!(
+            "modes: room, independent, collaborative, debate, directed, moderator, team, fusion"
+        ),
     })
 }
 
 pub fn mode_name(m: CollabMode) -> &'static str {
     match m {
+        CollabMode::Room => "room",
         CollabMode::Independent => "independent",
         CollabMode::Collaborative => "collaborative",
         CollabMode::Debate => "debate",
@@ -167,6 +171,19 @@ pub fn parse(line: &str, agents: &[String]) -> Result<Command> {
     let Some(rest) = line.strip_prefix('/') else {
         if line.is_empty() {
             bail!("empty message");
+        }
+        // "codex, look at this", "@claude fix it": the one called answers, as in its own chat.
+        let first = line.split_whitespace().next().unwrap_or_default();
+        let name = first
+            .trim_start_matches('@')
+            .trim_end_matches([',', ':', '!', '?', '.', ';']);
+        if let Some(a) = agents.iter().find(|a| a.eq_ignore_ascii_case(name)) {
+            if line.len() > first.len() {
+                return Ok(Command::Direct {
+                    agent: a.clone(),
+                    text: line.into(),
+                });
+            }
         }
         return Ok(Command::Say(line.into()));
     };
@@ -308,6 +325,22 @@ mod tests {
     #[test]
     fn talking() {
         assert_eq!(p(" oi ").unwrap(), Command::Say("oi".into()));
+        // Called by name, the agent answers alone; the name alone is just text.
+        for called in ["codex veja isto", "Codex, veja isto", "@codex: veja isto"] {
+            assert_eq!(
+                p(called).unwrap(),
+                Command::Direct {
+                    agent: "codex".into(),
+                    text: called.into()
+                },
+                "{called}"
+            );
+        }
+        assert_eq!(p("codex").unwrap(), Command::Say("codex".into()));
+        assert_eq!(
+            p("codexes are fine").unwrap(),
+            Command::Say("codexes are fine".into())
+        );
         assert_eq!(p("/all a  b").unwrap(), Command::All("a  b".into()));
         assert_eq!(
             p("/codex Analise isto").unwrap(),

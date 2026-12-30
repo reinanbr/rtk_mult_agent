@@ -58,6 +58,9 @@ pub struct Run {
     /// Fusion mode: work is done too, and the user hears one voice.
     #[serde(default)]
     pub one: bool,
+    /// Room mode: like `one`, but everyone speaks in their own voice.
+    #[serde(default)]
+    pub room: bool,
     pub status: RunStatus,
 }
 

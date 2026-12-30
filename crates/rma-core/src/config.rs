@@ -52,8 +52,11 @@ impl Default for PeersConfig {
 pub enum CollabMode {
     /// Everyone answers alone; nobody is shown the others' answers.
     Independent,
-    /// A conversation: one after the other, each answering what was said before.
+    /// A meeting room: everyone answers at once, in their own voice. Work is talked over,
+    /// planned, shared out, done in parallel and reviewed, all in sight.
     #[default]
+    Room,
+    /// A conversation: all answer at once, then each takes up what the others said.
     Collaborative,
     /// Round 1 alone, then criticism of each other's answers. No consensus required.
     Debate,
