@@ -542,6 +542,8 @@ impl Engine {
             network: false,
             timeout: Duration::from_secs(self.cfg.turn_timeout_secs.max(1)),
             choice: self.chosen(agent)?,
+            tmp: Some(self.store.tmp_dir()),
+            started: Default::default(),
         };
         let live = |text| {
             self.emit(Event::Activity {

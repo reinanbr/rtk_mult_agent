@@ -36,6 +36,22 @@ pub struct Turn {
     pub timeout: Duration,
     /// Model and effort chosen in this conversation, over the agent's config.
     pub choice: Choice,
+    /// Temporary directory of the conversation, on disk: what the agent and its commands
+    /// write there (builds, APKs, test files) stays out of `/tmp`, which may be in memory.
+    pub tmp: Option<PathBuf>,
+    /// Its CLI's session, as soon as the CLI names it: kept at once, so a turn cut off
+    /// (the terminal closed) can be continued in the same session.
+    pub started: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl Turn {
+    fn begun(&self, id: &str, live: Live) {
+        if let Ok(mut g) = self.started.lock() {
+            *g = Some(id.to_string());
+        }
+        // Empty: nothing to show, but the engine sees the session now.
+        live(String::new());
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -255,6 +271,9 @@ impl Adapter for ClaudeCode {
             };
             if v["type"] == "system" && v["subtype"] == "init" {
                 model = v["model"].as_str().map(String::from);
+                if let Some(id) = v["session_id"].as_str() {
+                    t.begun(id, live);
+                }
             }
             // Subagents have a context of their own.
             if v["type"] == "assistant" && v["parent_tool_use_id"].is_null() {
@@ -456,7 +475,7 @@ impl Adapter for CodexCli {
         };
         let mut calls = 0;
         let mut walled = None;
-        let absent = sandbox_mounts(&t.cwd);
+        let absent = sandbox_mounts(&t.cwd, t.tmp.as_deref());
         let out = run_process(self.command(t), &input, t, cancel, &mut |l| {
             let Ok(v) = serde_json::from_str::<Value>(l) else {
                 return true;
@@ -472,6 +491,12 @@ impl Adapter for CodexCli {
                     // `/bin/bash -lc "…"`: the shell is noise.
                     let c = c.split_once(" -lc ").map_or(c, |(_, c)| c);
                     live(activity("Run", c.trim_matches(['"', '\'']), t));
+                }
+                ("thread.started", _) => {
+                    if let Some(id) = v["thread_id"].as_str() {
+                        t.begun(id, live);
+                    }
+                    return true;
                 }
                 ("item.completed", "command_execution") => {
                     let out = i["aggregated_output"].as_str().unwrap_or_default();
@@ -529,8 +554,9 @@ impl Adapter for CodexCli {
 /// Folders Codex's sandbox creates in the project and the temporary directory to protect
 /// them, and leaves behind when it is stopped during a command (0.180.0, whatever the
 /// signal). An empty `.git` would confuse git. Those that don't exist yet.
-fn sandbox_mounts(cwd: &Path) -> Vec<PathBuf> {
-    [cwd.to_path_buf(), std::env::temp_dir()]
+fn sandbox_mounts(cwd: &Path, tmp: Option<&Path>) -> Vec<PathBuf> {
+    let tmp = tmp.map_or_else(std::env::temp_dir, Path::to_path_buf);
+    [cwd.to_path_buf(), tmp]
         .iter()
         .flat_map(|d| [".git", ".agents", ".codex", ".aws"].map(|n| d.join(n)))
         .filter(|p| p.symlink_metadata().is_err())
@@ -754,6 +780,28 @@ fn run_process(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    // In a group of its own, the agent would not hear its terminal close: it would go on
+    // working unseen with its answer lost. It stops when rma does.
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    {
+        use rustix::process::{set_parent_process_death_signal, Signal};
+        use std::os::unix::process::CommandExt;
+        // SAFETY: between fork and exec the closure makes one system call (prctl), which
+        // is async-signal-safe, and allocates nothing.
+        unsafe {
+            cmd.pre_exec(|| {
+                set_parent_process_death_signal(Some(Signal::TERM)).map_err(std::io::Error::from)
+            });
+        }
+    }
+    if let Some(d) = &t.tmp {
+        if std::fs::create_dir_all(d).is_ok() {
+            for k in ["TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR"] {
+                cmd.env(k, d);
+            }
+        }
+    }
     let mut child = cmd
         .env(INSIDE, "1")
         .current_dir(&t.cwd)
@@ -899,6 +947,8 @@ mod tests {
             cwd: ".".into(),
             timeout: Duration::from_secs(1),
             choice: Default::default(),
+            tmp: None,
+            started: Default::default(),
             asks: None,
             network: false,
         };
@@ -967,6 +1017,8 @@ mod tests {
             network: false,
             timeout: Duration::from_secs(1),
             choice: Default::default(),
+            tmp: None,
+            started: Default::default(),
         };
         let conf = CollabAgentConfig {
             model: "opus".into(),
@@ -1014,6 +1066,8 @@ mod tests {
             network: true,
             timeout: Duration::from_secs(1),
             choice: Default::default(),
+            tmp: None,
+            started: Default::default(),
         };
         let args = |c: Command| format!("{:?}", c.get_args().collect::<Vec<_>>());
         let conf = CollabAgentConfig {

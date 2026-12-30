@@ -102,6 +102,104 @@ fn independent_then_critique_after_restart() {
         "{out}"
     );
 }
+#[cfg(target_os = "linux")]
+#[test]
+fn a_closed_terminal_stops_the_agent_and_leaves_the_turn_to_go_on_with() {
+    let dir = fixture();
+    let root = dir.path();
+    // Names its session at once, starts a tool, then works for a long time.
+    executable(
+        root,
+        "claude",
+        r#"
+echo $$ > "$RMA_HOME/claude.pid"
+cat > /dev/null
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"early-s","model":"claude-test"}'
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"a.rs"}}]}}'
+sleep 30
+printf '%s\n' '{"type":"result","session_id":"early-s","result":"LATE","usage":{"input_tokens":1,"output_tokens":1}}'
+"#,
+    );
+    let mut rma = Command::new(env!("CARGO_BIN_EXE_rma"))
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+        .env("HOME", root)
+        .env("RMA_HOME", root)
+        .current_dir(root)
+        .args(["chat", "--agents", "claude"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    rma.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"/claude work\n")
+        .unwrap();
+    let pid_file = root.join("claude.pid");
+    let wait = |ok: &dyn Fn() -> bool| {
+        let t = std::time::Instant::now();
+        while !ok() && t.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        ok()
+    };
+    let chats = root.join("chats");
+    let state = || {
+        fs::read_dir(&chats)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find_map(|d| fs::read_to_string(d.path().join("agents/claude/state.json")).ok())
+            .unwrap_or_default()
+    };
+    assert!(
+        wait(&|| state().contains("early-s")),
+        "session kept at once: {}",
+        state()
+    );
+    // The terminal closes: rma dies without a word.
+    rma.kill().unwrap();
+    rma.wait().unwrap();
+    let pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+    let alive = || {
+        Path::new(&format!("/proc/{pid}")).exists()
+            && !fs::read_to_string(format!("/proc/{pid}/stat"))
+                .unwrap_or_default()
+                .contains(") Z ")
+    };
+    assert!(wait(&|| !alive()), "the agent stopped with rma");
+    let st = state();
+    assert!(st.contains("\"working\"") && st.contains("early-s"), "{st}");
+    let (m, working) = rma_collab::store::cut_off(&chats, root).expect("offered to go on");
+    assert_eq!(working, ["claude"]);
+    assert!(m.agents == ["claude"]);
+}
+
+#[test]
+fn agents_write_temporary_files_in_the_conversation_not_in_tmp() {
+    let dir = fixture();
+    let root = dir.path();
+    executable(
+        root,
+        "claude",
+        r#"
+cat > /dev/null
+echo "$TMPDIR|$CLAUDE_CODE_TMPDIR" > "$RMA_HOME/claude.tmp"
+printf '%s\n' '{"type":"result","session_id":"c","result":"CLAUDE_VIEW","usage":{"input_tokens":1,"output_tokens":1}}'
+"#,
+    );
+    run(root, &["chat"], "/claude hi\n");
+    let got = fs::read_to_string(root.join("claude.tmp")).unwrap();
+    let (tmp, claude) = got.trim().split_once('|').unwrap();
+    assert_eq!(tmp, claude);
+    assert!(
+        tmp.starts_with(&root.display().to_string()) && tmp.ends_with("/tmp"),
+        "{tmp}"
+    );
+}
+
 #[test]
 fn an_agent_called_by_name_answers_alone() {
     let dir = fixture();

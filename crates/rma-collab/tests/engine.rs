@@ -707,6 +707,8 @@ mod processes {
             cwd: cwd.into(),
             timeout: Duration::from_secs(secs),
             choice: Default::default(),
+            tmp: None,
+            started: Default::default(),
         }
     }
 

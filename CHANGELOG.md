@@ -5,6 +5,22 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- A conversation survives its terminal closing. The agents stop with rma instead of working on
+  unseen (Linux), each agent's CLI session is kept as soon as it starts, and a turn cut off is
+  marked as such. The next `rma chat` or `rma one` in that project offers to go on with it: the run
+  resumes, or the agent whose turn was cut off goes on in the same session, where it stopped.
+  What was typed in the box and not sent comes back too.
+
+### Fixed
+- The terminal closed by itself: the agents' temporary files (builds, APKs, test output) filled
+  `/tmp`, which is in memory on many systems, and GNOME Terminal aborts when it cannot write
+  there. Each conversation now gives its agents a temporary directory of its own on disk
+  (`TMPDIR`, `CLAUDE_CODE_TMPDIR`), emptied when you leave a conversation with nothing half done,
+  and after a day for the others. The agents are told to keep their files out of `/tmp`.
+- Nothing on the screen could be selected or copied while the agents worked: the panel was
+  redrawn four times a second. It is now redrawn only when something happens.
+
 ## [0.2.21] - 2026-12-30
 
 ### Fixed

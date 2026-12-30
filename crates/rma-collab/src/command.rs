@@ -72,6 +72,8 @@ pub enum Command {
     Export(Option<String>),
     Help,
     Quit,
+    /// Not typed: turns of these agents the closed terminal cut off go on.
+    GoOn(Vec<String>),
 }
 
 impl Command {
@@ -91,6 +93,7 @@ impl Command {
                 | Round
                 | Resume
                 | Summary
+                | GoOn(_)
         )
     }
 }

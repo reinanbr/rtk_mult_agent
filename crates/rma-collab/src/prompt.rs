@@ -148,7 +148,8 @@ agents share the same files: look at their current state before you edit, don't 
 work without saying so, and never reset, stash or check out files. Nobody can approve a tool call here: if one is refused, say what you needed. \
 If a command fails with \"Operation not permitted\" on a socket, or adb cannot reach its server, your sandbox has no network \
 or local ports: the device or service is not the problem. Say so; the user is asked to allow it, and another agent may \
-run that command meanwhile.\n"
+run that command meanwhile. Temporary files (builds, downloads, screenshots, scripts) go in $TMPDIR, never in /tmp: \
+/tmp may be in memory, and a full one brings the user's terminal down.\n"
         }
         Some(AgentAccess::Read) => "- You can read the files of the project in your working directory. Read what the question needs, \
 and cite paths. You can't change anything.\n",

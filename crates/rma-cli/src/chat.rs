@@ -239,13 +239,27 @@ pub fn run(
 ) -> Result<i32> {
     // Unlike the hooks: a broken config must not silently change what is sent where.
     let cfg = Config::load()?.collaboration;
+    let r = root();
+    std::thread::spawn(move || store::sweep_tmp(&r));
     match action {
         None => {
-            let (s, cfg) = match resume {
-                Some(id) => reopen(id.as_deref(), cfg, &opts)?,
-                None => start(cfg, &opts)?,
+            let (s, cfg, first) = match resume {
+                Some(id) => {
+                    let (s, cfg) = reopen(id.as_deref(), cfg, &opts)?;
+                    (s, cfg, None)
+                }
+                None => match go_on(&opts, &cfg)? {
+                    Some(id) => {
+                        let (s, cfg) = reopen(Some(&id), cfg, &opts)?;
+                        (s, cfg, Some("/resume".to_string()))
+                    }
+                    None => {
+                        let (s, cfg) = start(cfg, &opts)?;
+                        (s, cfg, None)
+                    }
+                },
             };
-            interactive(s, cfg, &opts.allow)
+            interactive(s, cfg, &opts.allow, first)
         }
         Some(ChatAction::Send {
             session,
@@ -645,6 +659,7 @@ fn work(e: &Engine, c: Command) -> Result<()> {
         Command::Reply { id, text } => e.reply(&id, &text),
         Command::Round => e.round(),
         Command::Resume => e.resume(),
+        Command::GoOn(agents) => agents.iter().try_for_each(|a| e.go_on(a)),
         Command::Summary => e.summary(),
         c => bail!("{c:?} does not run agents"),
     }
@@ -711,7 +726,50 @@ fn one_shot(
     }
 }
 
-fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i32> {
+/// A conversation here that the terminal closed on: offered before starting another.
+fn go_on(o: &StartOpts, cfg: &CollaborationConfig) -> Result<Option<String>> {
+    let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if !tty || o.title.is_some() {
+        return Ok(None);
+    }
+    let cwd = std::env::current_dir()?;
+    let project = rma_core::cachekey::find_repo_root_fast(&cwd).unwrap_or(cwd);
+    let Some((m, working)) = store::cut_off(&root(), &project) else {
+        return Ok(None);
+    };
+    // `rma one` goes on with `rma one`, `rma chat` with `rma chat`.
+    let want = match &o.mode {
+        Some(name) => command::parse_mode(name)?,
+        None => cfg.mode,
+    };
+    let fusion = |m: CollabMode| m == CollabMode::Fusion;
+    if fusion(m.mode) != fusion(want) || (!o.agents.is_empty() && o.agents != m.agents) {
+        return Ok(None);
+    }
+    let during = if working.is_empty() {
+        "between two turns".to_string()
+    } else {
+        format!("while {} worked", working.join(" and "))
+    };
+    let title = if m.title.is_empty() { &m.id } else { &m.title };
+    print!(
+        "{} the last conversation here was cut off {during}:\n  {}\nGo on with it? [Y/n] ",
+        ui::warn_mark(),
+        ui::bold(&printable(title))
+    );
+    std::io::stdout().flush()?;
+    let mut a = String::new();
+    std::io::stdin().read_line(&mut a)?;
+    let a = a.trim().to_lowercase();
+    Ok(matches!(a.as_str(), "" | "y" | "yes" | "s" | "sim").then_some(m.id))
+}
+
+fn interactive(
+    s: Store,
+    cfg: CollaborationConfig,
+    allow: &[String],
+    first: Option<String>,
+) -> Result<i32> {
     let (tx, rx) = mpsc::channel();
     let e = engine_with(s, cfg, &tx)?;
     for r in allow {
@@ -780,15 +838,52 @@ fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i
     let mut busy = false;
     let mut stopping = false;
     let mut eof = false;
-    let mut waiting: VecDeque<String> = VecDeque::new();
+    // Turns the closed terminal cut off: said once, then they are history.
+    let cut: Vec<String> = e
+        .store
+        .meta()?
+        .agents
+        .into_iter()
+        .filter(|a| e.store.agent(a).is_ok_and(|st| st.working.is_some()))
+        .collect();
+    for a in &cut {
+        e.store.update_agent(a, |st| st.working = None)?;
+    }
+    if !cut.is_empty() && first.is_none() {
+        println!(
+            "{} cut off while {} worked: /resume goes on where it stopped",
+            ui::warn_mark(),
+            cut.join(" and ")
+        );
+    }
+    // Going on after a closed terminal: the run where there was one, else the turns cut off.
+    let run_open = e
+        .store
+        .meta()?
+        .run
+        .is_some_and(|r| r.status == RunStatus::Open);
+    let (first, go_on) = match first {
+        Some(_) if !run_open && !cut.is_empty() => (None, Some(Command::GoOn(cut.clone()))),
+        f => (f, None),
+    };
+    let mut waiting: VecDeque<String> = first.into_iter().collect();
+    // What was typed and not sent when the terminal closed comes back.
+    let typed = e.store.typed();
+    if let Some(s) = screen.as_mut().filter(|_| !typed.is_empty()) {
+        s.retype(&typed);
+    }
+    let mut saved = typed;
     prompt(&e, &mut screen, false)?;
+    if let Some(c) = go_on {
+        busy = true;
+        work = Work::begin(&e)?;
+        launch(&e, c, &tx);
+        prompt(&e, &mut screen, busy)?;
+    }
     loop {
-        // The clocks of the agents at work go on.
-        let got = if busy && boxed {
-            rx.recv_timeout(Duration::from_millis(250))
-        } else {
-            rx.recv().map_err(Into::into)
-        };
+        // Drawn again only when something happens: a panel redrawn on a timer takes the
+        // user's selection away, and nothing on the screen could be copied.
+        let got = rx.recv().map_err(RecvTimeoutError::from);
         let got = match got {
             Ok(x) => x,
             Err(RecvTimeoutError::Timeout) => {
@@ -942,6 +1037,13 @@ fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i
             In::Eof => eof = true,
             In::Line(l) => waiting.push_back(l),
         }
+        // Kept as it is typed: a terminal that closes doesn't take it away.
+        if let Some(s) = &screen {
+            if s.typed() != saved {
+                saved = s.typed().to_string();
+                e.store.save_typed(&saved);
+            }
+        }
         // Someone typing acts at once; a script's lines run one after the other.
         while !waiting.is_empty() && (tty || !busy) {
             let l = waiting.pop_front().unwrap_or_default();
@@ -1055,6 +1157,14 @@ fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i
 }
 
 fn farewell(e: &Engine) {
+    // Nothing left half done: its builds and downloads are of no more use.
+    let open = e
+        .store
+        .meta()
+        .is_ok_and(|m| m.run.is_some_and(|r| r.status != RunStatus::Done));
+    if !open {
+        e.store.clear_tmp();
+    }
     println!(
         "{}",
         ui::dim(&format!(

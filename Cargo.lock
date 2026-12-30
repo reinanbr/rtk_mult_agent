@@ -1152,6 +1152,7 @@ dependencies = [
  "blake3",
  "regex",
  "rtk-mult-agent-core",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

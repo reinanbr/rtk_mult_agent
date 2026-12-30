@@ -587,6 +587,17 @@ impl Screen {
         Ok(Some(s))
     }
 
+    /// What is in the box, not sent yet.
+    pub fn typed(&self) -> &str {
+        &self.editor.text
+    }
+
+    /// Put back what was in the box when the terminal closed.
+    pub fn retype(&mut self, text: &str) {
+        self.editor.text = text.into();
+        self.editor.cur = self.editor.text.len();
+    }
+
     pub fn started(&mut self, agent: &str) {
         let l = Live {
             since: Instant::now(),

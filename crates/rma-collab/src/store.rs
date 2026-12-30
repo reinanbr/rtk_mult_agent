@@ -121,6 +121,10 @@ pub struct AgentState {
     /// Model and effort of its last turn, as far as its CLI tells.
     #[serde(default)]
     pub used: crate::models::Choice,
+    /// When its turn now going on began. Still there with nobody running it: the turn was
+    /// cut off (the terminal closed, the machine stopped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working: Option<String>,
 }
 
 /// An append-only JSONL file and what was read of it.
@@ -268,6 +272,52 @@ pub fn list(root: &Path) -> Vec<Meta> {
     v
 }
 
+/// The latest conversation about `project`, if the process running it died during its
+/// work (the terminal closed): it and the agents whose turn was cut off.
+pub fn cut_off(root: &Path, project: &Path) -> Option<(Meta, Vec<String>)> {
+    let m = list(root)
+        .into_iter()
+        .find(|m| m.project.as_deref() == Some(project))?;
+    let s = Store::open(root, &m.id).ok()?;
+    let working: Vec<String> = m
+        .agents
+        .iter()
+        .filter(|a| s.agent(a).is_ok_and(|st| st.working.is_some()))
+        .cloned()
+        .collect();
+    let open = m.run.as_ref().is_some_and(|r| r.status == RunStatus::Open);
+    if working.is_empty() && !open {
+        return None;
+    }
+    // Open in another rma: at work, not cut off.
+    let _lock = s.engine_lock().ok()?;
+    Some((m, working))
+}
+
+/// Temporary files of conversations nobody has open and nobody used for a day.
+pub fn sweep_tmp(root: &Path) {
+    let day = std::time::Duration::from_secs(24 * 3600);
+    for e in fs::read_dir(root).into_iter().flatten().flatten() {
+        let tmp = e.path().join("tmp");
+        let idle = fs::metadata(e.path().join("session.json"))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|d| d > day);
+        if !idle || !tmp.exists() {
+            continue;
+        }
+        let Some(id) = e.file_name().to_str().map(String::from) else {
+            continue;
+        };
+        if let Ok(s) = Store::open(root, &id) {
+            if let Ok(_lock) = s.engine_lock() {
+                s.clear_tmp();
+            }
+        }
+    }
+}
+
 /// A conversation id from an id, a unique prefix, or `None` for the most recent.
 pub fn resolve(root: &Path, id: Option<&str>) -> Result<String> {
     let all = list(root);
@@ -364,6 +414,30 @@ impl Store {
         i.messages.refresh()?;
         i.changes.refresh()?;
         Ok(i)
+    }
+
+    /// Where the agents of this conversation and their commands write temporary files.
+    pub fn tmp_dir(&self) -> PathBuf {
+        self.dir.join("tmp")
+    }
+
+    /// What the user had typed and not sent, kept in case the terminal closes.
+    pub fn save_typed(&self, text: &str) {
+        let p = self.dir.join("typed.txt");
+        if text.is_empty() {
+            let _ = fs::remove_file(p);
+        } else {
+            let _ = write_private(&p, text.as_bytes());
+        }
+    }
+
+    pub fn typed(&self) -> String {
+        fs::read_to_string(self.dir.join("typed.txt")).unwrap_or_default()
+    }
+
+    /// Empty the temporary directory: builds and downloads of earlier turns.
+    pub fn clear_tmp(&self) {
+        let _ = fs::remove_dir_all(self.tmp_dir());
     }
 
     /// Only one process at a time may run the agents.

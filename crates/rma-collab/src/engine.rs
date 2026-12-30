@@ -517,6 +517,41 @@ impl Engine {
         Ok(out)
     }
 
+    /// A turn of `agent` that was cut off (its terminal closed) goes on: in the same CLI
+    /// session, answering the message it was answering.
+    pub fn go_on(&self, agent: &str) -> Result<()> {
+        self.check_agent(agent)?;
+        let ms = self.store.messages()?;
+        let Some(asked) = ms
+            .iter()
+            .rev()
+            .find(|m| m.sender == USER && m.is_for(agent) && m.kind != Kind::ContextUpdate)
+        else {
+            return Ok(());
+        };
+        self.begin();
+        self.speak(Speak {
+            agent,
+            task: Task::Direct,
+            kind: Kind::AgentResponse,
+            run: 0,
+            round: 0,
+            upto: self.horizon()?,
+            blind: false,
+            reply_to: Some(asked.id.clone()),
+            dedup: None,
+            brief: Some(
+                "Your last turn was cut off before you answered: the user's terminal closed. Go on \
+                 with it from where you stopped; look at the files as they are now, since some of \
+                 your work may be done and some not."
+                    .into(),
+            ),
+            read_only: false,
+            shared: false,
+        })?;
+        Ok(())
+    }
+
     /// One agent answers `text` while the others go on with their work: called by name
     /// during a turn. It sees that the files may change under it.
     pub fn direct_beside(&self, agent: &str, text: &str) -> Result<()> {
@@ -1152,6 +1187,9 @@ impl Engine {
         self.emit(Event::Started {
             agent: s.agent.into(),
         });
+        self.store
+            .update_agent(s.agent, |st| st.working = Some(crate::message::now()))?;
+        let _over = Working(&self.store, s.agent);
         let asks = (access == AgentAccess::Full && self.control.asking.load(Ordering::SeqCst))
             .then(|| dir.join("asks"));
         if let Some(d) = &asks {
@@ -1175,12 +1213,28 @@ impl Engine {
                 network: self.store.meta()?.network,
                 timeout: Duration::from_secs(self.cfg.turn_timeout_secs.max(1)),
                 choice: self.chosen(s.agent)?,
+                tmp: Some(self.store.tmp_dir()),
+                started: Default::default(),
             };
-            let live = |text| {
-                self.emit(Event::Activity {
-                    agent: s.agent.into(),
-                    text,
-                })
+            let kept = std::cell::Cell::new(false);
+            let live = |text: String| {
+                // Its session is on disk before it does anything: a terminal that closes
+                // now loses nothing the agent remembers.
+                if !kept.get() {
+                    if let Some(id) = turn.started.lock().ok().and_then(|g| g.clone()) {
+                        kept.set(true);
+                        let _ = self.store.update_agent(s.agent, |st| {
+                            st.native_session = Some(id);
+                            st.access = Some(access);
+                        });
+                    }
+                }
+                if !text.is_empty() {
+                    self.emit(Event::Activity {
+                        agent: s.agent.into(),
+                        text,
+                    })
+                }
             };
             let over = AtomicBool::new(false);
             let result = std::thread::scope(|scope| {
@@ -1387,6 +1441,15 @@ pub fn dirty_files(dir: &Path) -> BTreeMap<String, Option<std::time::SystemTime>
 }
 
 /// The next turn starts a new CLI session.
+/// The turn is over however it ends, unless the process itself is gone.
+struct Working<'a>(&'a Store, &'a str);
+
+impl Drop for Working<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.update_agent(self.1, |st| st.working = None);
+    }
+}
+
 fn forget(st: &mut AgentState) {
     st.native_session = None;
     st.native_total = Usage::default();
