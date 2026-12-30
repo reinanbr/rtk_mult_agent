@@ -5,6 +5,10 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- `rma mcp` started by hand in a terminal seemed stuck: it waited for JSON-RPC without a word.
+  It now says what it is for, how to register it, and exits.
+
 ## [0.2.17] - 2026-12-30
 
 ### Added

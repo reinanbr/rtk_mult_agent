@@ -375,6 +375,31 @@ fn run(cli: Cli) -> Result<i32> {
             print!("{}", m.text);
             Ok(0)
         }
+        // A client talks JSON over a pipe; a person at a terminal would wait for nothing.
+        Cmd::Mcp {
+            ask: None,
+            peers,
+            team,
+        } if std::io::IsTerminal::is_terminal(&std::io::stdin()) => {
+            let flag = match (peers, team) {
+                (true, _) => " --peers",
+                (_, true) => " --team",
+                _ => "",
+            };
+            let name = match (peers, team) {
+                (true, _) => "rma-peers",
+                (_, true) => "rma-team",
+                _ => "rma",
+            };
+            eprintln!(
+                "rma mcp is a server for an MCP client such as Claude Code: it reads JSON-RPC on \
+                 stdin and waits for it, so in a terminal it seems stuck.\n\
+                 Register it once and Claude Code starts it when needed:\n  \
+                 claude mcp add {name} -- rma mcp{flag}\n\
+                 Check it with /mcp inside Claude Code."
+            );
+            Ok(2)
+        }
         Cmd::Mcp { ask: Some(dir), .. } => {
             rma_collab::ask::serve(&dir, std::io::stdin().lock())?;
             Ok(0)
