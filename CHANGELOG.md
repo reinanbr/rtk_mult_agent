@@ -5,6 +5,8 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.19] - 2026-12-30
+
 ### Changed
 - Collaborative mode is a chat: all agents answer at once and see each other's replies in the next
   round, instead of one after the other.
