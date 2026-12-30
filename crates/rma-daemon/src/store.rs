@@ -1213,6 +1213,7 @@ mod tests {
         let b = tempfile::tempdir().unwrap();
         for d in [&a, &b] {
             std::fs::create_dir(d.path().join(".git")).unwrap();
+            std::fs::write(d.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         }
         let sub = a.path().join("src");
         std::fs::create_dir(&sub).unwrap();

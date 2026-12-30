@@ -5,6 +5,16 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- adb, `flutter test` and other commands that need the network or a local port failed in Codex's
+  sandbox with nothing said ("could not install *smartsocket* listener: Operation not permitted").
+  rma now sees it and asks in the chat whether Codex may use the network and local ports in this
+  conversation; yes takes effect from its next turn, no is not asked again. Codex is told that
+  such a failure is its sandbox, not the device.
+- While Codex ran, the empty `.git` its sandbox leaves in the temporary directory made every path
+  under it look like a git repository: the hook wrapped commands there and dependency reads
+  were keyed wrongly. A `.git` now counts only as a file or a directory with `HEAD`.
+
 ## [0.2.20] - 2026-12-30
 
 ### Added

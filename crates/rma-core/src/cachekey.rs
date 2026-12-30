@@ -214,7 +214,14 @@ fn dep_scope(input: &KeyInput, stores: &DepStores) -> Option<DepScope> {
 }
 
 fn inside_git_repo(dir: &Path) -> bool {
-    dir.ancestors().any(|d| d.join(".git").exists())
+    dir.ancestors().any(|d| is_git_dir(&d.join(".git")))
+}
+
+/// A `.git` that git would take: a file (worktree, submodule) or a directory with HEAD.
+/// Codex's sandbox leaves empty `.git` directories in the temporary directory while it
+/// runs, which would make every path under it look like a repository.
+fn is_git_dir(p: &Path) -> bool {
+    p.is_file() || p.join("HEAD").exists()
 }
 
 /// Every file under `dir` (sorted, relative path + content), plus the ignore files of
@@ -500,7 +507,7 @@ pub fn repo_root(cwd: &Path) -> Result<PathBuf, KeyError> {
 pub fn find_repo_root_fast(start: &Path) -> Option<PathBuf> {
     start
         .ancestors()
-        .find(|d| d.join(".git").exists())
+        .find(|d| is_git_dir(&d.join(".git")))
         .map(Path::to_path_buf)
 }
 
@@ -1471,6 +1478,17 @@ mod tests {
             vendor_dirs: vec!["node_modules".into(), "vendor".into()],
         };
         (store, stores, Repo::new(), Repo::new())
+    }
+
+    #[test]
+    fn an_empty_git_directory_is_not_a_repository() {
+        let d = tempfile::tempdir().unwrap();
+        let inner = d.path().join("a/b");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::create_dir(d.path().join(".git")).unwrap();
+        assert!(!inside_git_repo(&inner));
+        std::fs::write(d.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(inside_git_repo(&inner));
     }
 
     #[cfg(unix)]

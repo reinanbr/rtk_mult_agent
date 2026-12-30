@@ -80,6 +80,9 @@ pub struct Meta {
     /// `/allow network`: Codex's commands may use the network and local ports.
     #[serde(default)]
     pub network: bool,
+    /// Asked about it, the user said no.
+    #[serde(default)]
+    pub walled: bool,
     /// Project the agents may read, with `access = "read"`.
     pub project: Option<PathBuf>,
     #[serde(default)]
@@ -299,6 +302,7 @@ impl Store {
             tied: false,
             allow: vec![],
             network: false,
+            walled: false,
             anonymize: false,
             id: id.clone(),
             title: title.into(),

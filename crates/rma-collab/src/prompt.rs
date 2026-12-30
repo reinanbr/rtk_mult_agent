@@ -145,7 +145,10 @@ Exception: once the user gives the team a goal, the tasks of the team's board ar
 that goal; refuse one that doesn't. Even then, never commit, push, publish, deploy, send messages, spend money or \
 delete work you didn't make unless the user asked for that. The \
 agents share the same files: look at their current state before you edit, don't undo another agent's \
-work without saying so, and never reset, stash or check out files. Nobody can approve a tool call here: if one is refused, say what you needed.\n"
+work without saying so, and never reset, stash or check out files. Nobody can approve a tool call here: if one is refused, say what you needed. \
+If a command fails with \"Operation not permitted\" on a socket, or adb cannot reach its server, your sandbox has no network \
+or local ports: the device or service is not the problem. Say so; the user is asked to allow it, and another agent may \
+run that command meanwhile.\n"
         }
         Some(AgentAccess::Read) => "- You can read the files of the project in your working directory. Read what the question needs, \
 and cite paths. You can't change anything.\n",

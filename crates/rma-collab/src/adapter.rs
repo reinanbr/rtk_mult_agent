@@ -53,6 +53,23 @@ pub struct Reply {
     pub calls: u64,
     /// The model and effort it ran with, where its CLI tells.
     pub used: Choice,
+    /// A command its sandbox kept from the network or local ports (`adb devices`).
+    pub walled: Option<String>,
+}
+
+/// Output of a command that failed because the sandbox has no network: adb's server,
+/// `flutter test`'s local socket, a download.
+pub fn walled_off(output: &str) -> bool {
+    let o = output;
+    o.contains("could not install *smartsocket* listener")
+        || o.contains("adb: failed to check server version")
+        || o.contains("Network is unreachable")
+        || o.contains("Temporary failure in name resolution")
+        || o.contains("Could not resolve host")
+        || (o.contains("Operation not permitted")
+            && ["127.0.0.1", "socket", "Socket", "connect", "bind"]
+                .iter()
+                .any(|w| o.contains(w)))
 }
 
 /// Told what an agent is doing while it works ("Edit src/main.rs").
@@ -438,6 +455,7 @@ impl Adapter for CodexCli {
             format!("{}\n\n{}", t.system, t.prompt)
         };
         let mut calls = 0;
+        let mut walled = None;
         let absent = sandbox_mounts(&t.cwd);
         let out = run_process(self.command(t), &input, t, cancel, &mut |l| {
             let Ok(v) = serde_json::from_str::<Value>(l) else {
@@ -454,6 +472,15 @@ impl Adapter for CodexCli {
                     // `/bin/bash -lc "…"`: the shell is noise.
                     let c = c.split_once(" -lc ").map_or(c, |(_, c)| c);
                     live(activity("Run", c.trim_matches(['"', '\'']), t));
+                }
+                ("item.completed", "command_execution") => {
+                    let out = i["aggregated_output"].as_str().unwrap_or_default();
+                    if walled.is_none() && !t.network && walled_off(out) {
+                        let c = i["command"].as_str().unwrap_or_default();
+                        let c = c.split_once(" -lc ").map_or(c, |(_, c)| c);
+                        walled = Some(c.trim_matches(['"', '\'']).to_string());
+                    }
+                    return false;
                 }
                 ("item.completed", "file_change") => {
                     calls += 1;
@@ -487,6 +514,7 @@ impl Adapter for CodexCli {
         }
         let mut r = parse_codex(&out?)?;
         r.calls = calls;
+        r.walled = walled;
         let asked = self.choice(&t.choice);
         r.used = r
             .session
@@ -905,6 +933,25 @@ mod tests {
         assert!(x.contains(&"sandbox_mode=\"workspace-write\"".into()));
         assert!(!x.contains(&"--ignore-user-config".into()));
         assert!(!a.iter().chain(&x).any(|s| s.contains("bypass")));
+    }
+
+    #[test]
+    fn a_sandbox_without_network_is_told_from_other_failures() {
+        // Seen with codex-cli 0.180.0 on adb and `flutter test`.
+        for walled in [
+            "* daemon not running; starting now at tcp:5037\ncould not install *smartsocket* listener: Operation not permitted\n* failed to start daemon\nadb: failed to check server version: cannot connect to daemon",
+            "SocketException: Failed to create server socket (OS Error: Operation not permitted, errno = 1), address = 127.0.0.1, port = 0",
+            "curl: (6) Could not resolve host: pub.dev",
+        ] {
+            assert!(walled_off(walled), "{walled}");
+        }
+        for other in [
+            "rm: cannot remove 'x': Operation not permitted",
+            "error: no devices/emulators found",
+            "test failed",
+        ] {
+            assert!(!walled_off(other), "{other}");
+        }
     }
 
     #[test]

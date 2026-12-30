@@ -755,6 +755,8 @@ fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i
     // Agents in a turn now, and those called by name beside the others' work.
     let mut working: BTreeSet<String> = BTreeSet::new();
     let mut beside: BTreeSet<String> = BTreeSet::new();
+    // An agent its sandbox keeps off the network, until the user answers.
+    let mut walled: Option<String> = None;
     let mut quiet = Quiet::default();
     let input = tx.clone();
     std::thread::spawn(move || {
@@ -813,6 +815,10 @@ fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i
                 }
                 asks.push_back(*a);
             }
+            In::Event(Event::Walled { agent, command }) => {
+                print_walled(&agent, &command, &mut screen, asks.is_empty());
+                walled = Some(agent);
+            }
             In::Beside(agent, r) => {
                 beside.remove(&agent);
                 if let Err(x) = r {
@@ -844,6 +850,14 @@ fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i
                 }
             }
             In::Term(ev) => match screen.as_mut().and_then(|s| s.on(ev)) {
+                Some(Act::Send(t))
+                    if asks.is_empty() && walled.is_some() && yes_no(&t).is_some() =>
+                {
+                    if let (Some(a), Some(yes)) = (walled.take(), yes_no(&t)) {
+                        answer_walled(&e, &a, yes)?;
+                    }
+                    unpin(&mut screen);
+                }
                 Some(Act::Send(t)) => {
                     match asks.front().and_then(|a| Reply::parse(&t, a)) {
                         Some(Reply::NotOffered) => println!(
@@ -905,6 +919,10 @@ fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i
                         println!("\n{}", s.tasks.join("\n"));
                     }
                     s.idle();
+                    // Still unanswered: it stays in sight.
+                    if let Some(a) = &walled {
+                        pin_walled(a, s);
+                    }
                 }
                 let failed = r.is_err();
                 if let Err(x) = r {
@@ -929,6 +947,13 @@ fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i
             let l = waiting.pop_front().unwrap_or_default();
             if l.trim().is_empty() {
                 continue;
+            }
+            // Without the box: the answer to the network question comes as a line.
+            if let Some(yes) = yes_no(&l).filter(|_| asks.is_empty()) {
+                if let Some(a) = walled.take() {
+                    answer_walled(&e, &a, yes)?;
+                    continue;
+                }
             }
             let c = match command::parse(&l, &e.store.meta()?.agents) {
                 Ok(Command::Quit) => {
@@ -1090,6 +1115,56 @@ fn reply(e: &Engine, a: &Ask, r: Reply) -> Result<()> {
         }
     }
     a.answer(!matches!(r, Reply::No | Reply::NotOffered))
+}
+
+fn yes_no(t: &str) -> Option<bool> {
+    match t.trim().to_lowercase().as_str() {
+        "y" | "yes" | "s" | "sim" => Some(true),
+        "n" | "no" | "não" | "nao" => Some(false),
+        _ => None,
+    }
+}
+
+/// Codex's sandbox has no network: adb, `flutter test` and local servers fail in it.
+fn print_walled(agent: &str, command: &str, screen: &mut Option<Screen>, pin: bool) {
+    println!(
+        "\n{} {agent}'s sandbox kept this from the network and local ports:\x07\n  {}\n  {}",
+        ui::yellow("?"),
+        printable(command),
+        ui::dim("adb, flutter test, local servers and downloads fail there")
+    );
+    if let Some(s) = screen.as_mut().filter(|_| pin) {
+        pin_walled(agent, s);
+    } else {
+        println!("  let {agent} use the network and local ports in this conversation? y/n");
+    }
+}
+
+fn pin_walled(agent: &str, s: &mut Screen) {
+    s.pin(
+        format!("let {agent} use the network and local ports in this conversation?"),
+        vec![
+            ("y", "yes, from its next turn".into()),
+            ("n", "no, and don't ask again here".into()),
+        ],
+    );
+}
+
+fn answer_walled(e: &Engine, agent: &str, yes: bool) -> Result<()> {
+    if yes {
+        e.allow(rma_collab::adapter::NETWORK)?;
+        println!(
+            "{} {agent} may use the network and local ports from its next turn (/allow network)",
+            ui::ok_mark()
+        );
+    } else {
+        e.keep_walled()?;
+        println!(
+            "{} {agent} stays off the network; /allow network if you change your mind",
+            ui::fail_mark()
+        );
+    }
+    Ok(())
 }
 
 fn unpin(screen: &mut Option<Screen>) {
@@ -2014,6 +2089,11 @@ fn event_line(e: &Event) -> Option<String> {
             path.display()
         ),
         Event::Ask(a) => format!("{} asks to use {}", a.agent, printable(&a.text())),
+        Event::Walled { agent, command } => format!(
+            "{} {agent}'s sandbox kept `{}` from the network and local ports: /allow network lets it",
+            ui::warn_mark(),
+            printable(command)
+        ),
         Event::Notice(n) => ui::dim(n),
     })
 }

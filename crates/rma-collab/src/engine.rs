@@ -38,6 +38,8 @@ pub struct Control {
     pub asking: AtomicBool,
     /// The user agreed to every call for as long as this chat is open.
     pub trusted: AtomicBool,
+    /// The user was asked about the network for Codex since this chat opened.
+    pub network_asked: AtomicBool,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +70,12 @@ pub enum Event {
     },
     /// The team's tasks, after a change.
     Board(Vec<Entry>),
+    /// Its sandbox kept an agent from the network or local ports: `/allow network` would
+    /// let it (`Engine::allow`), or the user says no (`Engine::keep_walled`).
+    Walled {
+        agent: String,
+        command: String,
+    },
     Finished {
         agent: String,
         usage: Usage,
@@ -436,6 +444,12 @@ impl Engine {
         self.begin();
         self.do_round(&self.current_run()?, &missing)?;
         self.continue_run(self.cfg.require_user_approval.then_some(0))
+    }
+
+    /// The user doesn't want Codex on the network in this conversation: not asked again.
+    pub fn keep_walled(&self) -> Result<()> {
+        self.store.update_meta(|m| m.walled = true)?;
+        Ok(())
     }
 
     /// Model and effort chosen for `agent` in this conversation ("" where not).
@@ -1227,6 +1241,15 @@ impl Engine {
         } else {
             reply.text.clone()
         };
+        if let Some(command) = &reply.walled {
+            let m = self.store.meta()?;
+            if !m.network && !m.walled && !self.control.network_asked.swap(true, Ordering::SeqCst) {
+                self.emit(Event::Walled {
+                    agent: s.agent.into(),
+                    command: command.clone(),
+                });
+            }
+        }
         let posted = record_reply(
             &self.store,
             Contribution {

@@ -262,6 +262,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         fs::create_dir(project.path().join(".git")).unwrap();
         fs::write(project.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(project.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let transcript = home.path().join("projects/x/abc-123.jsonl");
         fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         fs::write(&transcript, "{\"a\":1}\n").unwrap();

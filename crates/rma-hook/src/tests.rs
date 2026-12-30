@@ -80,6 +80,7 @@ fn run(stdin: &str, cfg: &Config, rec: &Recorder) -> HookOutput {
 fn repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     std::fs::create_dir(d.path().join(".git")).unwrap();
+    std::fs::write(d.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     d
 }
 
