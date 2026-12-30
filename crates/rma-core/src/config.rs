@@ -52,10 +52,10 @@ impl Default for PeersConfig {
 pub enum CollabMode {
     /// Everyone answers alone; nobody is shown the others' answers.
     Independent,
-    /// One after the other, each building on what was said before.
+    /// A conversation: one after the other, each answering what was said before.
+    #[default]
     Collaborative,
     /// Round 1 alone, then criticism of each other's answers. No consensus required.
-    #[default]
     Debate,
     /// Messages go to one agent at a time.
     Directed,
@@ -70,7 +70,7 @@ pub struct CollaborationConfig {
     pub enabled: bool,
     /// Mode of a new conversation.
     pub mode: CollabMode,
-    /// A run never goes past this many rounds; `/round` adds one at a time.
+    /// A run ends when no agent has anything to add, at the latest after this many rounds; `/round` adds one at a time.
     pub max_rounds: u32,
     /// Agents of a round answer at the same time (collaborative mode is sequential).
     pub parallel: bool,
@@ -96,12 +96,12 @@ impl Default for CollaborationConfig {
         Self {
             enabled: true,
             mode: CollabMode::default(),
-            max_rounds: 3,
+            max_rounds: 8,
             parallel: true,
-            require_user_approval: true,
+            require_user_approval: false,
             stop_on_consensus: false,
             moderator: "claude".into(),
-            turn_timeout_secs: 600,
+            turn_timeout_secs: 1800,
             max_session_tokens: 0,
             context: CollabContextConfig::default(),
             privacy: CollabPrivacyConfig::default(),
@@ -162,10 +162,13 @@ pub enum AdapterKind {
 #[serde(rename_all = "lowercase")]
 pub enum AgentAccess {
     /// Text only: no files, no commands.
-    #[default]
     None,
     /// May read the project. Codex's read-only sandbox can read any file you can.
     Read,
+    /// What the CLI does on its own in the project: read, edit and run commands, with the
+    /// user's settings, instructions, hooks and permission rules. Agents take turns.
+    #[default]
+    Full,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -196,7 +199,7 @@ impl Default for CollabAgentConfig {
             binary: String::new(),
             model: String::new(),
             effort: String::new(),
-            access: AgentAccess::None,
+            access: AgentAccess::Full,
             account: String::new(),
             command: vec![],
             provider: String::new(),
@@ -748,7 +751,7 @@ mod tests {
         assert_eq!(a.keys().collect::<Vec<_>>(), ["claude", "codex", "web"]);
         assert_eq!(a["codex"].adapter, Some(AdapterKind::CodexCli));
         assert_eq!(a["codex"].model, "m");
-        assert_eq!(a["claude"].access, AgentAccess::None);
+        assert_eq!(a["claude"].access, AgentAccess::Full);
         for bad in [
             "[collaboration.agents.x]\n",
             "[collaboration.agents.user]\nadapter = \"manual_bridge\"\n",

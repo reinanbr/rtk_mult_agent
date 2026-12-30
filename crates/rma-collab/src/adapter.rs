@@ -34,6 +34,8 @@ pub struct Reply {
     pub usage: Usage,
     /// `usage` is the total of the whole CLI session, not of this turn.
     pub cumulative: bool,
+    /// Tool calls its CLI refused: nobody is there to approve them.
+    pub denied: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +68,10 @@ pub trait Adapter: Send + Sync {
     /// Can continue its own session; otherwise every turn gets a snapshot.
     fn resumes(&self) -> bool {
         true
+    }
+    /// Its CLI has tools of its own that `access` governs.
+    fn works_in_project(&self) -> bool {
+        false
     }
     /// Not run by rma: the prompt is written to a file, the answer is imported.
     fn manual(&self) -> bool {
@@ -102,14 +108,22 @@ impl ClaudeCode {
     fn command(&self, t: &Turn) -> Command {
         let c = &self.0;
         let mut cmd = Command::new(or(&c.binary, "claude"));
-        // --safe-mode: no hooks (rma's own included), plugins, skills or CLAUDE.md.
-        cmd.args(["-p", "--output-format", "json", "--safe-mode"])
-            .args(["--strict-mcp-config", "--permission-mode", "dontAsk"])
-            .args(["--system-prompt", &t.system, "--tools"])
-            .arg(match c.access {
-                AgentAccess::None => "",
-                AgentAccess::Read => "Read,Grep,Glob",
-            });
+        cmd.args(["-p", "--output-format", "json"]);
+        if c.access == AgentAccess::Full {
+            // As the user runs it. Edits inside the project pass; anything else needs one
+            // of the user's allow rules.
+            cmd.args(["--permission-mode", "acceptEdits"])
+                .args(["--append-system-prompt", &t.system]);
+        } else {
+            // --safe-mode: no hooks (rma's own included), plugins, skills or CLAUDE.md.
+            cmd.args(["--safe-mode", "--strict-mcp-config"])
+                .args(["--permission-mode", "dontAsk"])
+                .args(["--system-prompt", &t.system, "--tools"])
+                .arg(match c.access {
+                    AgentAccess::Read => "Read,Grep,Glob",
+                    _ => "",
+                });
+        }
         if !c.model.is_empty() {
             cmd.args(["--model", &c.model]);
         }
@@ -132,6 +146,9 @@ impl ClaudeCode {
 }
 
 impl Adapter for ClaudeCode {
+    fn works_in_project(&self) -> bool {
+        true
+    }
     fn provider(&self) -> String {
         or(&self.0.provider, "Anthropic, through Claude Code").into()
     }
@@ -172,6 +189,22 @@ fn parse_claude(o: &Output) -> Result<Reply, AdapterError> {
             output: n("output_tokens"),
         },
         cumulative: false,
+        denied: v["permission_denials"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|d| {
+                let i = &d["tool_input"];
+                let what = ["command", "file_path", "url"]
+                    .iter()
+                    .find_map(|k| i[*k].as_str())
+                    .unwrap_or_default();
+                clip(&format!(
+                    "{}({what})",
+                    d["tool_name"].as_str().unwrap_or("tool")
+                ))
+            })
+            .collect(),
     })
 }
 
@@ -187,30 +220,16 @@ impl CodexCli {
         if t.session.is_some() {
             cmd.arg("resume");
         }
+        // `resume` has no --sandbox; the config key works for both.
         cmd.args(["--json", "--skip-git-repo-check"])
-            // The user's MCP servers and rules have no part in a discussion.
-            .args(["--ignore-user-config", "--ignore-rules"])
-            .args(["--web-search", "disabled"])
-            // `resume` has no --sandbox; the config key works for both.
-            .args(["-c", "sandbox_mode=\"read-only\""])
-            .args(["-c", "approval_policy=\"never\""]);
-        for f in [
-            "apps",
-            "plugins",
-            "hooks",
-            "multi_agent",
-            "image_generation",
-        ] {
-            cmd.args(["--disable", f]);
-        }
-        for f in ["browser_use", "computer_use"] {
-            cmd.args(["--disable", f]);
-        }
-        if c.access == AgentAccess::None {
-            // Without these Codex has no way to read a file (probed): it fails closed.
-            for f in ["shell_tool", "unified_exec", "code_mode_host", "view_image"] {
-                cmd.args(["--disable", f]);
-            }
+            .args(["-c", "approval_policy=\"never\""])
+            .arg("-c")
+            .arg(match c.access {
+                AgentAccess::Full => "sandbox_mode=\"workspace-write\"",
+                _ => "sandbox_mode=\"read-only\"",
+            });
+        if c.access != AgentAccess::Full {
+            Self::isolate(&mut cmd, c.access);
         }
         if !c.model.is_empty() {
             cmd.args(["--model", &c.model]);
@@ -224,9 +243,36 @@ impl CodexCli {
         cmd.arg("-");
         cmd
     }
+
+    fn isolate(cmd: &mut Command, access: AgentAccess) {
+        // The user's MCP servers and rules have no part in a discussion.
+        cmd.args(["--ignore-user-config", "--ignore-rules"])
+            .args(["--web-search", "disabled"]);
+        for f in [
+            "apps",
+            "plugins",
+            "hooks",
+            "multi_agent",
+            "image_generation",
+        ] {
+            cmd.args(["--disable", f]);
+        }
+        for f in ["browser_use", "computer_use"] {
+            cmd.args(["--disable", f]);
+        }
+        if access == AgentAccess::None {
+            // Without these Codex has no way to read a file (probed): it fails closed.
+            for f in ["shell_tool", "unified_exec", "code_mode_host", "view_image"] {
+                cmd.args(["--disable", f]);
+            }
+        }
+    }
 }
 
 impl Adapter for CodexCli {
+    fn works_in_project(&self) -> bool {
+        true
+    }
     fn provider(&self) -> String {
         or(&self.0.provider, "OpenAI, through Codex CLI").into()
     }
@@ -499,6 +545,7 @@ mod tests {
                 output: 5,
             },
             cumulative: false,
+            denied: vec![],
         };
         assert_eq!(parse_claude(&out(true, ok, "")).unwrap(), want);
         assert_eq!(
@@ -558,7 +605,10 @@ mod tests {
             cwd: ".".into(),
             timeout: Duration::from_secs(1),
         };
-        let mut c = CollabAgentConfig::default();
+        let mut c = CollabAgentConfig {
+            access: AgentAccess::None,
+            ..Default::default()
+        };
         let a = args(&ClaudeCode(c.clone()).command(&t));
         assert_eq!(a[a.iter().position(|x| x == "--tools").unwrap() + 1], "");
         assert!(a.contains(&"--safe-mode".to_string()));
@@ -572,10 +622,19 @@ mod tests {
         t.session = Some("sid".into());
         let a = args(&ClaudeCode(c.clone()).command(&t));
         assert!(a.contains(&"Read,Grep,Glob".into()) && a.contains(&"sid".into()));
-        let x = args(&CodexCli(c).command(&t));
+        let x = args(&CodexCli(c.clone()).command(&t));
         assert_eq!(&x[..2], ["exec", "resume"]);
         assert_eq!(&x[x.len() - 2..], ["sid", "-"]);
         assert!(!x.contains(&"shell_tool".into()));
         assert!(x.contains(&"sandbox_mode=\"read-only\"".into()));
+
+        // Full: the user's own setup, but never past its permissions.
+        c.access = AgentAccess::Full;
+        let a = args(&ClaudeCode(c.clone()).command(&t));
+        assert!(a.contains(&"acceptEdits".into()) && !a.contains(&"--safe-mode".into()));
+        let x = args(&CodexCli(c).command(&t));
+        assert!(x.contains(&"sandbox_mode=\"workspace-write\"".into()));
+        assert!(!x.contains(&"--ignore-user-config".into()));
+        assert!(!a.iter().chain(&x).any(|s| s.contains("bypass")));
     }
 }

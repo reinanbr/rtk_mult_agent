@@ -17,6 +17,11 @@ fn executable(home: &Path, name: &str, body: &str) {
 fn fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+    fs::write(
+        root.join("config.toml"),
+        "[collaboration]\nrequire_user_approval = true\nmax_rounds = 3\n",
+    )
+    .unwrap();
     executable(
         root,
         "claude",
@@ -272,4 +277,53 @@ fn resume_cannot_silently_broadcast_to_unselected_agents() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("participants differ"));
     let history = run(root, &["chat", "export", "--json"], "");
     assert!(!history.contains("private follow-up"));
+}
+
+#[test]
+fn access_is_the_agents_own_unless_reduced() {
+    let dir = fixture();
+    let root = dir.path();
+    let args = |n: &str| fs::read_to_string(root.join(format!("{n}.args"))).unwrap();
+    let out = run(root, &["chat"], "/all x\n");
+    assert!(out.contains("reads, edits and runs commands"), "{out}");
+    assert!(args("claude").contains("acceptEdits") && !args("claude").contains("--safe-mode"));
+    assert!(args("codex").contains("workspace-write"));
+    run(root, &["chat", "--resume", "--access", "none"], "/all y\n");
+    assert!(args("claude").contains("no access to files"));
+    assert!(args("codex").contains("shell_tool") && args("codex").contains("read-only"));
+    // A session that had tools is not continued without them.
+    assert!(!args("claude").contains("claude-test") && !args("codex").contains("codex-test"));
+}
+
+#[test]
+fn edits_and_refusals_are_reported() {
+    let dir = fixture();
+    let root = dir.path();
+    let repo = root.join("repo");
+    fs::create_dir(&repo).unwrap();
+    assert!(Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    executable(
+        root,
+        "claude",
+        r#"cat > /dev/null; echo new > made.txt
+printf '%s\n' '{"type":"result","session_id":"s","result":"DONE","permission_denials":[{"tool_name":"Bash","tool_input":{"command":"npm publish"}}]}'"#,
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_rma"))
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+        .env("HOME", root)
+        .env("RMA_HOME", root)
+        .current_dir(&repo)
+        .args(["chat", "send", "/claude make a file"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("claude changed: made.txt"), "{err}");
+    assert!(err.contains("Bash(npm publish)"), "{err}");
 }

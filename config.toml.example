@@ -184,13 +184,13 @@ channel = false
 # rma chat. Applies only when explicitly starting a conversation.
 [collaboration]
 enabled = true
-mode = "debate" # independent | collaborative | debate | directed | moderator
-max_rounds = 3
+mode = "collaborative" # independent | collaborative | debate | directed | moderator
+max_rounds = 8 # a conversation ends sooner when no agent has more to add
 parallel = true
-require_user_approval = true
+require_user_approval = false # true: wait for /round after every round
 stop_on_consensus = false
 moderator = "claude"
-turn_timeout_secs = 600
+turn_timeout_secs = 1800
 max_session_tokens = 0 # 0 disables the session budget
 
 [collaboration.context]
@@ -205,11 +205,13 @@ terms = [] # additional words to hide in outgoing prompts
 
 [collaboration.agents.claude]
 adapter = "claude_code"
-access = "none"
+# full: what the CLI does on its own in the project (read, edit, run commands), with your
+# settings and permission rules. read: only read files. none: only talk.
+access = "full"
 
 [collaboration.agents.codex]
 adapter = "codex_cli"
-access = "none"
+access = "full"
 
 # [collaboration.agents.web]
 # adapter = "manual_bridge"

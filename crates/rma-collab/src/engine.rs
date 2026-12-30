@@ -147,6 +147,10 @@ impl Engine {
             .iter()
             .map(|a| {
                 let access = match conf.get(a).map(|c| c.access) {
+                    Some(AgentAccess::Full) => format!(
+                        "reads, edits and runs commands in {}",
+                        meta.project.as_deref().unwrap_or(Path::new("?")).display()
+                    ),
                     Some(AgentAccess::Read) => format!(
                         "may read files, starting in {}",
                         meta.project.as_deref().unwrap_or(Path::new("?")).display()
@@ -523,11 +527,33 @@ impl Engine {
                 }
                 // The round is complete: does the discussion go on?
                 let consensus = self.cfg.stop_on_consensus && self.consensus(&run)?;
-                let last = run.round >= run.max_rounds || consensus;
+                let finished = self.all_done(&run)?;
+                let last = run.round >= run.max_rounds || consensus || finished;
+                // Something the user wrote during the round still gets its answer.
+                if last
+                    && !self.cfg.require_user_approval
+                    && run.round < HARD_MAX_ROUNDS
+                    && !self.cancelled()
+                    && !self.control.pause.load(Ordering::SeqCst)
+                    && self.user_waiting(&run)?
+                {
+                    let run = self.update_run(|r| {
+                        (r.round, r.max_rounds) = (r.round + 1, r.max_rounds.max(r.round + 1))
+                    })?;
+                    self.do_round(&run, &run.agents)?;
+                    done += 1;
+                    continue;
+                }
                 if !run.single && !self.moderate(&run, last)? {
                     return self.hold();
                 }
                 if last {
+                    if !run.single && !finished && !consensus {
+                        self.emit(Event::Notice(format!(
+                            "{} rounds done: /round to go on",
+                            run.round
+                        )));
+                    }
                     if consensus && run.round < run.max_rounds {
                         self.emit(Event::Notice("the agents agree: discussion closed".into()));
                     }
@@ -589,8 +615,16 @@ impl Engine {
             (_, 2) => Task::Critique,
             _ => Task::Revise,
         };
-        let sequential =
-            !self.cfg.parallel || (run.mode == CollabMode::Collaborative && !run.single);
+        // Two agents editing the same files at once would overwrite each other.
+        let editors = run
+            .agents
+            .iter()
+            .filter(|a| self.access(a).is_ok_and(|x| x == AgentAccess::Full))
+            .filter(|a| self.adapters.get(*a).is_some_and(|x| x.works_in_project()))
+            .count();
+        let sequential = !self.cfg.parallel
+            || editors > 1
+            || (run.mode == CollabMode::Collaborative && !run.single);
         // Round 1 shows nothing said after the question; later rounds, everything said
         // before the round. A round being completed after an interruption still hides what
         // the others said in it.
@@ -689,6 +723,50 @@ impl Engine {
         Ok(!self.cancelled())
     }
 
+    fn replies_of_round(&self, run: &Run) -> Result<Vec<Message>> {
+        let mut ms = self.store.messages()?;
+        ms.retain(|m| {
+            (m.run, m.round) == (run.id, run.round)
+                && run.agents.contains(&m.sender)
+                && !matches!(m.kind, Kind::Error | Kind::Moderation)
+        });
+        Ok(ms)
+    }
+
+    /// Every agent that answered has nothing to add. A debate has at least its criticism.
+    fn all_done(&self, run: &Run) -> Result<bool> {
+        if run.mode == CollabMode::Debate && run.round < 2 {
+            return Ok(false);
+        }
+        let replies = self.replies_of_round(run)?;
+        Ok(!replies.is_empty()
+            && replies
+                .iter()
+                .all(|m| parse_reply(&m.content).1.contains(&Note::Done)))
+    }
+
+    /// The user wrote to the agents during this run, and one that is answering hasn't
+    /// been shown it.
+    fn user_waiting(&self, run: &Run) -> Result<bool> {
+        let topic = crate::message::parse_id(&run.topic).unwrap_or(0);
+        let ms = self.store.messages()?;
+        for r in self.replies_of_round(run)? {
+            if self.adapters.get(&r.sender).is_none_or(|a| a.manual()) {
+                continue;
+            }
+            let st = self.store.agent(&r.sender)?;
+            if ms.iter().any(|m| {
+                m.sender == USER
+                    && m.seq() > topic
+                    && m.is_for(&r.sender)
+                    && !st.delivered.contains(&m.seq())
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Every agent that answered recorded agreement, and none a disagreement.
     fn consensus(&self, run: &Run) -> Result<bool> {
         if run.round < 2 {
@@ -721,6 +799,14 @@ impl Engine {
 
     // ------------------------------------------------------------ one turn
 
+    fn access(&self, agent: &str) -> Result<AgentAccess> {
+        Ok(self
+            .cfg
+            .resolved_agents()?
+            .get(agent)
+            .map_or(AgentAccess::None, |c| c.access))
+    }
+
     fn prompt_for(
         &self,
         s: &Speak,
@@ -747,7 +833,10 @@ impl Engine {
             .into_iter()
             .filter(|a| a != s.agent)
             .collect();
-        let system = prompt::system(s.agent, &others);
+        let access = (!self.adapters[s.agent].manual())
+            .then(|| self.access(s.agent))
+            .transpose()?;
+        let system = prompt::system(s.agent, &others, access);
         if self.cfg.privacy.anonymize {
             p.text = self.store.hide(&p.text, &self.cfg.privacy.terms)?;
         }
@@ -789,19 +878,22 @@ impl Engine {
             });
             return Ok(true);
         }
+        let access = self.access(s.agent)?;
         let ctx = &self.cfg.context;
         if s.blind
+            || state.access != Some(access)
             || !ctx.incremental
             || !adapter.resumes()
             || (ctx.max_agent_tokens > 0 && state.last_input > ctx.max_agent_tokens)
         {
             forget(&mut state);
         }
-        let conf = self.cfg.resolved_agents()?;
-        let reads = conf
-            .get(s.agent)
-            .is_some_and(|c| c.access == AgentAccess::Read);
-        let cwd = match self.store.meta()?.project.filter(|_| reads) {
+        let cwd = match self
+            .store
+            .meta()?
+            .project
+            .filter(|_| access != AgentAccess::None)
+        {
             Some(p) => p,
             None => {
                 let d = dir.join("empty");
@@ -812,6 +904,7 @@ impl Engine {
         self.emit(Event::Started {
             agent: s.agent.into(),
         });
+        let before = (access == AgentAccess::Full).then(|| dirty_files(&cwd));
         let start = Instant::now();
         let (reply, p) = loop {
             let (system, p) = self.prompt_for(&s, &state, state.native_session.is_none())?;
@@ -886,6 +979,7 @@ impl Engine {
             };
             st.native_session = reply.session.clone();
             st.last_input = usage.input;
+            st.access = Some(access);
             st.turns += 1;
             st.usage.add(usage);
             st.delivered = state.delivered.clone();
@@ -902,6 +996,34 @@ impl Engine {
             usage,
             secs: start.elapsed().as_secs(),
         });
+        if let Some(before) = before {
+            let now = dirty_files(&cwd);
+            let changed: Vec<_> = now
+                .iter()
+                .filter(|(f, t)| before.get(*f) != Some(*t))
+                .map(|(f, _)| f.as_str())
+                .chain(
+                    before
+                        .keys()
+                        .filter(|f| !now.contains_key(*f))
+                        .map(|f| f.as_str()),
+                )
+                .collect();
+            if !changed.is_empty() {
+                self.emit(Event::Notice(format!(
+                    "{} changed: {}",
+                    s.agent,
+                    changed.join(", ")
+                )));
+            }
+        }
+        if !reply.denied.is_empty() {
+            self.emit(Event::Notice(format!(
+                "{} was not allowed to use: {} (add a permission rule in its own settings to allow it)",
+                s.agent,
+                reply.denied.join(", ")
+            )));
+        }
         if let Some(m) = posted {
             self.emit(Event::Message(Box::new(m)));
         }
@@ -926,6 +1048,25 @@ fn delivered(st: &mut AgentState, p: prompt::Prompt) {
     st.delivered.extend(p.delivered);
     st.context_seen.extend(p.context_seen);
     st.wanted.clear();
+}
+
+/// Uncommitted files of a git project and when each last changed; empty outside git.
+fn dirty_files(dir: &Path) -> BTreeMap<String, Option<std::time::SystemTime>> {
+    let Ok(o) = std::process::Command::new("git")
+        .args(["status", "--porcelain", "-z", "--no-renames", "-uall"])
+        .current_dir(dir)
+        .output()
+    else {
+        return BTreeMap::new();
+    };
+    String::from_utf8_lossy(&o.stdout)
+        .split('\0')
+        .filter_map(|l| l.get(3..))
+        .map(|f| {
+            let t = std::fs::metadata(dir.join(f)).and_then(|m| m.modified());
+            (f.to_string(), t.ok())
+        })
+        .collect()
 }
 
 /// The next turn starts a new CLI session.
@@ -1007,7 +1148,7 @@ pub fn record_reply(store: &Store, c: Contribution) -> Result<Option<Message>> {
                     })?;
                 }
             }
-            Note::Need(_) => {}
+            Note::Need(_) | Note::Done => {}
         }
     }
     Ok(Some(m))
@@ -1115,5 +1256,8 @@ pub fn export_prompt(
     } else {
         p.text
     };
-    Ok(format!("{}\n\n{text}", prompt::system(agent, &others)))
+    Ok(format!(
+        "{}\n\n{text}",
+        prompt::system(agent, &others, None)
+    ))
 }

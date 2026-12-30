@@ -293,7 +293,8 @@ this way:
   has no newline, so readers skip it and the next writer removes it. `engine.lock` lets
   one process run the agents while others import answers.
 - **No loop is possible.** Agents speak only inside an operation the user started. A run
-  has `max_rounds` (never over 20), and an agent's question to another waits in the shared
+  ends when every agent notes `done`, at the latest after `max_rounds` (never over 20),
+  and an agent's question to another waits in the shared
   context for the next round.
 - **Independence.** Round 1 shows nothing said after the question, also when an agent is
   retried after the others answered. Independent mode withholds other agents' messages and

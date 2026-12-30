@@ -318,3 +318,6 @@ Probed on 2026-12-29 with Claude Code 2.1.358 and codex-cli 0.180.0 (ChatGPT log
 - Codex has about 9,400 tokens of overhead per turn, mostly cached.
 - A real debate (2 rounds and a moderator, one short question) used 6.1k input tokens for
   Claude (Haiku) and 18.9k for Codex, and took about 30 s.
+- **Editing.** `claude -p --permission-mode acceptEdits` and Codex with
+  `sandbox_mode="workspace-write"` both edited a file in their working directory and were
+  refused a new file outside it. Claude's result lists refused calls in `permission_denials`.

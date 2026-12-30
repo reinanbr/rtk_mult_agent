@@ -6,7 +6,7 @@ The executable must come from this checkout while developing:
 
 ```sh
 cargo build -p rtk-mult-agent --bin rma
-target/debug/rma chat --title "Cache design" --mode debate
+target/debug/rma chat --title "Cache design"
 ```
 
 Try these one line at a time:
@@ -89,9 +89,24 @@ checkpoints live alongside the chat and include every participant.
 
 ## Data and permissions
 
-By default the broker sends text, including selected messages and context, to
-the configured CLIs. It does not attach the project tree. Keep agent access at
-`none` for sensitive discussions. Read access can expose files beyond this
+By default (`access = "full"`) Claude Code and Codex do in the project what they
+do on their own: read, edit and run commands, with your settings, instructions,
+hooks and MCP servers.
+
+- Claude Code accepts edits inside the project. Anything else needs one of your
+  allow rules. Codex runs in its `workspace-write` sandbox.
+- Nobody can answer a permission prompt during a turn, so such calls are refused.
+  The chat lists what Claude Code was refused, so you can add a rule.
+- Agents that can edit take turns, also in debates, so they don't overwrite each
+  other. In that case the second one can see the first one's file changes, even in
+  independent mode. The chat lists the files each one changed.
+- They are told to change things only when you ask, not when another agent does.
+  This is an instruction, not a barrier. Commit before you ask for large edits.
+
+`rma chat --access read` allows only reading files, `--access none` only talking
+(for that run, also with `--resume`; `access` in an agent's section makes it
+permanent). Use `none` for sensitive discussions. `/attach FILE` sends one file.
+Codex can read files outside the project with `read` or `full`, beyond this
 repository. A custom command is a trusted program running under your OS account.
 Only configure binaries you trust. The broker never interprets an agent reply
 as shell input. Treat suggestions, links and exported Markdown as untrusted.
@@ -112,8 +127,11 @@ Directed requires a named recipient. Moderator adds a moderator turn each
 round. Choose a participating moderator in [config.toml.example](../config.toml.example).
 
 - `/all TEXT` requests one independent round. `/debate TEXT` starts a debate.
-  By default, `/round` approves the next round. After the configured maximum
-  it explicitly extends a debate by one, up to 20. A moderator can speak at
+  A discussion goes on by itself until every agent says it has nothing to add,
+  at the latest after `max_rounds` (8). What you type meanwhile reaches the agents
+  on their next turn. With `--step` (or `require_user_approval = true`) each round
+  waits for `/round`. After the end, `/round`
+  extends it by one, up to 20. A moderator can speak at
   the end of the debate. `/summary` also invokes an agent.
 - `/claude TEXT`, `/codex TEXT`, `/ask codex m0002 TEXT` and `/reply m0002 TEXT`
   select a speaker or reference a message. Use `/show m0002` to inspect one.

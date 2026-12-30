@@ -76,6 +76,7 @@ impl Adapter for Mock {
                 output: 10 * k,
             },
             cumulative: self.cumulative,
+            denied: vec![],
         })
     }
 }
@@ -83,6 +84,7 @@ impl Adapter for Mock {
 fn cfg() -> CollaborationConfig {
     CollaborationConfig {
         require_user_approval: false,
+        max_rounds: 3,
         moderator: String::new(),
         ..Default::default()
     }
@@ -217,6 +219,48 @@ fn collaborative_agents_build_on_the_same_round() {
     e.discuss(CollabMode::Collaborative, "Q", false).unwrap();
     assert!(!a.prompt(1).contains("codex-says"));
     assert!(b.prompt(1).contains("claude-says-1"));
+}
+
+#[test]
+fn a_conversation_goes_on_until_nobody_has_more_to_add() {
+    let d = tempfile::tempdir().unwrap();
+    let say = |name: &'static str, last: usize| {
+        Mock::new(name, move |n, _, _| {
+            Ok(if n >= last {
+                format!("{name}-says-{n}\n<notes>\ndone\n</notes>")
+            } else {
+                format!("{name}-says-{n}")
+            })
+        })
+    };
+    let (a, b) = (say("claude", 2), say("codex", 4));
+    let mut c = cfg();
+    c.max_rounds = 8;
+    let e = engine(d.path(), c, &[&a, &b]);
+    e.discuss(CollabMode::default(), "Q", false).unwrap();
+    assert_eq!((a.turns(), b.turns()), (4, 4));
+    assert!(a.prompt(2).contains("codex-says-1") && b.prompt(2).contains("claude-says-2"));
+    assert_eq!(e.store.meta().unwrap().run.unwrap().status, RunStatus::Done);
+}
+
+#[test]
+fn what_the_user_adds_in_the_last_round_is_answered() {
+    let d = tempfile::tempdir().unwrap();
+    let slot: Arc<Mutex<Option<Arc<Engine>>>> = Arc::default();
+    let s2 = slot.clone();
+    let a = Mock::new("claude", move |n, _, _| {
+        if n == 1 {
+            let e = s2.lock().unwrap().clone().unwrap();
+            e.post_to_all("INTERJECTION").unwrap();
+        }
+        Ok("A\n<notes>\ndone\n</notes>".into())
+    });
+    let e = Arc::new(engine(d.path(), cfg(), &[&a]));
+    *slot.lock().unwrap() = Some(e.clone());
+    e.discuss(CollabMode::Collaborative, "Q", false).unwrap();
+    assert_eq!(a.turns(), 2);
+    assert!(a.prompt(2).contains("INTERJECTION"));
+    *slot.lock().unwrap() = None;
 }
 
 #[test]

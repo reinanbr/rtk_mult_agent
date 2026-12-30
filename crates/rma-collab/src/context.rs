@@ -236,6 +236,8 @@ pub enum Note {
     },
     /// An open question (`c7`) this reply answers.
     Answers(String),
+    /// Nothing to add: a run ends when every agent says so.
+    Done,
     /// Send me the full text of this older message.
     Need(String),
 }
@@ -261,7 +263,7 @@ fn parse_note(line: &str) -> Option<Note> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^\s*[-*]?\s*(fact|evidence|hypothesis|interpretation|conclusion|agreement|disagreement|question|answers|need)((?:\s+(?:@[\w-]+|\[?[mc]\d+\]?))*)\s*(?::\s*(.*))?$",
+            r"(?i)^\s*[-*]?\s*(fact|evidence|hypothesis|interpretation|conclusion|agreement|disagreement|question|answers|need|done)((?:\s+(?:@[\w-]+|\[?[mc]\d+\]?))*)\s*(?::\s*(.*))?$",
         )
         .expect("valid pattern")
     });
@@ -289,6 +291,7 @@ fn parse_note(line: &str) -> Option<Note> {
     let topic = match word.as_str() {
         "answers" => return ctx.map(Note::Answers),
         "need" => return about.map(Note::Need),
+        "done" => return Some(Note::Done),
         "evidence" => Topic::Evidence,
         "hypothesis" => Topic::Hypothesis,
         "conclusion" => Topic::Conclusion,
@@ -383,5 +386,6 @@ mod tests {
             ]
         );
         assert_eq!(parse_reply(" plain ").0, "plain");
+        assert_eq!(parse_reply("x\n<notes>\ndone\n</notes>").1, [Note::Done]);
     }
 }

@@ -19,7 +19,7 @@
 use crate::context::{checked, Change, Context, Topic};
 use crate::message::{format_id, now, parse_id, Draft, Message, Usage};
 use anyhow::{bail, Context as _, Result};
-use rma_core::config::CollabMode;
+use rma_core::config::{AgentAccess, CollabMode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,6 +92,8 @@ pub struct AgentState {
     pub native_total: Usage,
     /// Tokens the last turn read: the size of its context.
     pub last_input: u64,
+    /// Access the native session had. It is not continued when that changes.
+    pub access: Option<AgentAccess>,
 }
 
 /// An append-only JSONL file and what was read of it.
@@ -174,6 +176,7 @@ fn private(o: &mut OpenOptions) -> &mut OpenOptions {
 }
 
 pub(crate) fn private_dir(dir: &Path) -> Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut b = fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]

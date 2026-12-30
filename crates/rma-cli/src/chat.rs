@@ -2,7 +2,7 @@
 
 use crate::ui;
 use anyhow::{bail, Context, Result};
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use rma_collab::bridge::Bridge;
 use rma_collab::command::{self, mode_name, Command, Filter};
 use rma_collab::context::{parse_reply, Context as Shared, Topic, NOTES_OPEN};
@@ -11,7 +11,7 @@ use rma_collab::message::{Kind, Message, USER};
 use rma_collab::privacy::printable;
 use rma_collab::prompt::Task;
 use rma_collab::store::{self, Store};
-use rma_core::config::{AdapterKind, CollabMode, CollaborationConfig};
+use rma_core::config::{AdapterKind, AgentAccess, CollabMode, CollaborationConfig};
 use rma_core::{paths, Config};
 use std::collections::VecDeque;
 use std::io::{BufRead, IsTerminal, Read, Write};
@@ -34,12 +34,26 @@ pub struct StartOpts {
     /// Most rounds per discussion.
     #[arg(long)]
     rounds: Option<u32>,
-    /// Do all the rounds without waiting for /round.
+    /// Go on without waiting for /round (the default; overrides the config).
     #[arg(long)]
     auto: bool,
+    /// Wait for /round after every round.
+    #[arg(long, conflicts_with = "auto")]
+    step: bool,
     /// Replace e-mails, phones, ids, IPs and [collaboration.privacy] terms in what is sent.
     #[arg(long)]
     anonymize: bool,
+    /// What Claude Code and Codex may do in this project. full: what they do on their own;
+    /// read: only read files; none: only talk. Default: each agent's `access` (full).
+    #[arg(long, value_enum)]
+    access: Option<Access>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Access {
+    None,
+    Read,
+    Full,
 }
 
 #[derive(Subcommand)]
@@ -349,8 +363,26 @@ fn tuned(mut cfg: CollaborationConfig, o: &StartOpts) -> Result<CollaborationCon
     if o.auto {
         cfg.require_user_approval = false;
     }
+    if o.step {
+        cfg.require_user_approval = true;
+    }
     if o.anonymize {
         cfg.privacy.anonymize = true;
+    }
+    if let Some(access) = o.access {
+        cfg.agents = cfg.resolved_agents()?;
+        for a in cfg.agents.values_mut() {
+            if matches!(
+                a.adapter,
+                Some(AdapterKind::ClaudeCode | AdapterKind::CodexCli)
+            ) {
+                a.access = match access {
+                    Access::None => AgentAccess::None,
+                    Access::Read => AgentAccess::Read,
+                    Access::Full => AgentAccess::Full,
+                };
+            }
+        }
     }
     Ok(cfg)
 }
@@ -437,6 +469,16 @@ fn disclose(e: &Engine) -> Result<()> {
             "  with e-mails, phones, ids, IPs and {} terms replaced",
             p.terms.len()
         );
+    }
+    let known = e.config().resolved_agents()?;
+    let opens_files = e
+        .store
+        .meta()?
+        .agents
+        .iter()
+        .any(|a| known.get(a).is_some_and(|c| c.access != AgentAccess::None));
+    if opens_files && p.anonymize {
+        eprintln!("  {} files they read are not anonymized", ui::warn_mark());
     }
     Ok(())
 }
