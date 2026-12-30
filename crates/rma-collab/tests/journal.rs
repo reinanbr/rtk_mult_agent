@@ -79,6 +79,7 @@ fn timeout_and_cancel_providers_with_blocked_stdin() {
         session: None,
         cwd: dir.path().to_owned(),
         timeout: Duration::from_millis(50),
+        choice: Default::default(),
     };
     let cancel = AtomicBool::new(false);
     assert!(matches!(
@@ -147,6 +148,7 @@ fn an_interrupted_codex_leaves_no_folders_behind() {
         session: None,
         cwd: dir.path().to_owned(),
         timeout: std::time::Duration::from_millis(400),
+        choice: Default::default(),
     };
     let r = codex.run(&turn, &std::sync::atomic::AtomicBool::new(false));
     assert!(matches!(r, Err(AdapterError::TimedOut(_))), "{r:?}");

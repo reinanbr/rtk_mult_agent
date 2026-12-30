@@ -5,6 +5,13 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Chats say which model each agent runs and how hard it thinks: in the header and on every
+  message ("claude-opus-5-6 · high effort"), as its CLI reports it where it does. `/model` lists
+  them, `/model AGENT NAME` and `/effort AGENT LEVEL` change one in this conversation,
+  `--model AGENT=NAME` and `--effort AGENT=LEVEL` from the start (`rma chat`, `rma one`); `model`
+  and `effort` in the config stay the lasting choice. Without one, each CLI's own default is shown.
+
 ## [0.2.19] - 2026-12-30
 
 ### Changed

@@ -62,6 +62,59 @@ pub struct StartOpts {
     /// read: only read files; none: only talk. Default: each agent's `access` (full).
     #[arg(long, value_enum)]
     access: Option<Access>,
+    /// Model of an agent in this conversation, e.g. claude=opus or codex=gpt-6.3-astra.
+    /// Can be repeated. In the chat: /model.
+    #[arg(long, value_name = "AGENT=MODEL")]
+    model: Vec<String>,
+    /// How hard an agent thinks in this conversation, e.g. codex=high (low, medium, high,
+    /// xhigh, max). Can be repeated. In the chat: /effort.
+    #[arg(long, value_name = "AGENT=LEVEL")]
+    effort: Vec<String>,
+}
+
+/// `--model` and `--effort`: kept with the conversation, as `/model` and `/effort` do.
+fn choose(s: &Store, o: &StartOpts) -> Result<()> {
+    let agents = s.meta()?.agents;
+    let mut picks = vec![];
+    for (flag, list, model) in [("--model", &o.model, true), ("--effort", &o.effort, false)] {
+        for p in list {
+            let Some((a, v)) = p.split_once('=') else {
+                bail!("{flag} {p:?}: write it as agent=value, e.g. {flag} codex=high");
+            };
+            let a = a.trim();
+            if !agents.iter().any(|x| x == a) {
+                bail!(
+                    "{flag}: {a:?} is not in this conversation ({})",
+                    agents.join(", ")
+                );
+            }
+            picks.push((a.to_string(), v.trim().to_string(), model));
+        }
+    }
+    if picks.is_empty() {
+        return Ok(());
+    }
+    let _guard = s.engine_lock()?;
+    s.update_meta(|m| {
+        for (a, v, model) in &picks {
+            let c = m.models.entry(a.clone()).or_default();
+            let v = if v.eq_ignore_ascii_case("default") {
+                ""
+            } else {
+                v
+            };
+            if *model {
+                c.model = v.into();
+            } else {
+                c.effort = v.into();
+            }
+        }
+        m.models.retain(|_, c| !c.is_empty());
+    })?;
+    for (a, ..) in &picks {
+        s.update_agent(a, |st| st.used = Default::default())?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -444,6 +497,7 @@ fn reopen(
         let _guard = s.engine_lock()?;
         s.update_meta(|m| m.mode = mode)?;
     }
+    choose(&s, o)?;
     Ok((s, cfg))
 }
 
@@ -494,6 +548,7 @@ fn start(cfg: CollaborationConfig, o: &StartOpts) -> Result<(Store, Collaboratio
         agents,
         Some(project),
     )?;
+    choose(&s, o)?;
     Ok((s, cfg))
 }
 
@@ -1098,6 +1153,31 @@ fn short(p: &Path) -> String {
     }
 }
 
+/// Who runs which model and how hard it thinks, and how to change it.
+fn print_models(e: &Engine, only: Option<&str>) -> Result<()> {
+    let all = e.models()?;
+    let wide = all.iter().map(|(a, ..)| a.len()).max().unwrap_or(0);
+    for (a, c, from) in all.iter().filter(|(a, ..)| only.is_none_or(|o| o == a)) {
+        println!(
+            "  {} {}  {}",
+            tint(a, &format!("● {a:<wide$}")),
+            printable(&c.label()),
+            ui::dim(&format!("({from})"))
+        );
+    }
+    if only.is_none() {
+        println!(
+            "{}",
+            ui::dim(&format!(
+                "  /model <agent> <name> and /effort <agent> <level> change it here; for good, \
+                 model = \"…\" and effort = \"…\" under [collaboration.agents.<agent>] in {}",
+                paths::config_file().display()
+            ))
+        );
+    }
+    Ok(())
+}
+
 /// What the user must know before writing: who takes part, what they may do and who
 /// receives it.
 fn header(e: &Engine, title: &str) -> Result<()> {
@@ -1109,6 +1189,7 @@ fn header(e: &Engine, title: &str) -> Result<()> {
         println!("{edge} {}", printable(&short(p)));
     }
     let wide = meta.agents.iter().map(|a| a.len()).max().unwrap_or(0);
+    let models = e.models()?;
     for (a, to) in e.disclosure()? {
         let who = to.split([',', '(']).next().unwrap_or(&to).trim();
         let may = match known.get(&a).map(|c| c.access) {
@@ -1116,10 +1197,15 @@ fn header(e: &Engine, title: &str) -> Result<()> {
             Some(AgentAccess::Read) => "reads files here",
             _ => "text only",
         };
+        let model = models
+            .iter()
+            .find(|(x, ..)| *x == a)
+            .map_or(String::new(), |(_, c, _)| c.label());
         println!(
-            "{edge} {} {}",
+            "{edge} {} {} {}",
             tint(&a, &format!("● {a:<wide$}")),
-            ui::dim(&format!("{} · {may}", printable(who)))
+            ui::bold(&printable(&model)),
+            ui::dim(&format!("· {} · {may}", printable(who)))
         );
     }
     if e.config().privacy.anonymize {
@@ -1131,7 +1217,7 @@ fn header(e: &Engine, title: &str) -> Result<()> {
     println!(
         "{} {}",
         ui::dim("╰"),
-        ui::dim("Messages and what they read go to these providers, on your accounts.")
+        ui::dim("Messages and what they read go to these providers, on your accounts. /model changes models.")
     );
     Ok(())
 }
@@ -1501,6 +1587,16 @@ fn local(e: &Engine, c: Command) -> Result<()> {
                 }
             );
         }
+        Command::Model { agent, name } => {
+            if let (Some(a), Some(n)) = (&agent, &name) {
+                e.choose(a, Some(n), None)?;
+            }
+            print_models(e, agent.as_deref())?;
+        }
+        Command::Effort { agent, level } => {
+            e.choose(&agent, None, Some(&level))?;
+            print_models(e, Some(&agent))?;
+        }
         Command::Diff(f) => diff(e, f.as_deref())?,
         Command::Tasks => match e.board()? {
             b if b.is_empty() => println!("no tasks: /team <goal> gives the agents one"),
@@ -1755,6 +1851,9 @@ fn print_card(m: &Message) {
     let mut info = vec![];
     if m.recipients.len() == 1 && m.recipients[0] != USER {
         info.push(format!("to {}", m.recipients[0]));
+    }
+    if let Some(model) = &m.model {
+        info.push(printable(model));
     }
     match m.kind {
         Kind::AgentResponse | Kind::UserMessage => {}

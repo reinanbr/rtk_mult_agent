@@ -5,6 +5,7 @@
 //! (docs/VERIFIED_ASSUMPTIONS.md §8).
 
 use crate::message::Usage;
+use crate::models::{self, Choice};
 use rma_core::config::{AdapterKind, AgentAccess, CollabAgentConfig};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -33,6 +34,8 @@ pub struct Turn {
     /// Codex's commands may use the network.
     pub network: bool,
     pub timeout: Duration,
+    /// Model and effort chosen in this conversation, over the agent's config.
+    pub choice: Choice,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -48,6 +51,8 @@ pub struct Reply {
     pub context: Option<u64>,
     /// Tool calls it made.
     pub calls: u64,
+    /// The model and effort it ran with, where its CLI tells.
+    pub used: Choice,
 }
 
 /// Told what an agent is doing while it works ("Edit src/main.rs").
@@ -100,6 +105,11 @@ pub trait Adapter: Send + Sync {
     /// Not run by rma: the prompt is written to a file, the answer is imported.
     fn manual(&self) -> bool {
         false
+    }
+    /// Model and effort: `over` (chosen in the conversation), then its config, then its
+    /// CLI's own default for that model.
+    fn choice(&self, over: &Choice) -> Choice {
+        over.clone()
     }
 }
 
@@ -181,11 +191,12 @@ impl ClaudeCode {
                     _ => "",
                 });
         }
-        if !c.model.is_empty() {
-            cmd.args(["--model", &c.model]);
+        let pick = t.choice.over(&Choice::new(&c.model, &c.effort));
+        if !pick.model.is_empty() {
+            cmd.args(["--model", &pick.model]);
         }
-        if !c.effort.is_empty() {
-            cmd.args(["--effort", &c.effort]);
+        if !pick.effort.is_empty() {
+            cmd.args(["--effort", &pick.effort]);
         }
         if let Some(s) = &t.session {
             cmd.args(["--resume", s]);
@@ -209,15 +220,25 @@ impl Adapter for ClaudeCode {
     fn provider(&self) -> String {
         or(&self.0.provider, "Anthropic, through Claude Code").into()
     }
+    fn choice(&self, over: &Choice) -> Choice {
+        let c = &self.0;
+        let dir = (!c.account.is_empty() && c.account != rma_core::peers::DEFAULT_ACCOUNT)
+            .then(|| rma_core::paths::accounts_dir().join(&c.account));
+        let set = over.over(&Choice::new(&c.model, &c.effort));
+        set.over(&models::claude_default(dir.as_deref(), &set.model))
+    }
     fn run(&self, t: &Turn, cancel: &AtomicBool) -> Result<Reply, AdapterError> {
         self.run_live(t, cancel, &|_| {})
     }
     fn run_live(&self, t: &Turn, cancel: &AtomicBool, live: Live) -> Result<Reply, AdapterError> {
-        let (mut context, mut calls) = (None, 0);
+        let (mut context, mut calls, mut model) = (None, 0, None);
         let out = run_process(self.command(t), &t.prompt, t, cancel, &mut |l| {
             let Ok(v) = serde_json::from_str::<Value>(l) else {
                 return true;
             };
+            if v["type"] == "system" && v["subtype"] == "init" {
+                model = v["model"].as_str().map(String::from);
+            }
             // Subagents have a context of their own.
             if v["type"] == "assistant" && v["parent_tool_use_id"].is_null() {
                 let u = &v["message"]["usage"];
@@ -242,6 +263,9 @@ impl Adapter for ClaudeCode {
         })?;
         let mut r = parse_claude(&out)?;
         (r.context, r.calls) = (context, calls);
+        // It says the model, not the effort: that is what was asked for.
+        let asked = self.choice(&t.choice);
+        r.used = Choice::new(model.as_deref().unwrap_or(&asked.model), &asked.effort);
         Ok(r)
     }
 }
@@ -353,11 +377,12 @@ impl CodexCli {
         if access != AgentAccess::Full {
             Self::isolate(&mut cmd, access);
         }
-        if !c.model.is_empty() {
-            cmd.args(["--model", &c.model]);
+        let pick = t.choice.over(&Choice::new(&c.model, &c.effort));
+        if !pick.model.is_empty() {
+            cmd.args(["--model", &pick.model]);
         }
-        if !c.effort.is_empty() {
-            cmd.args(["--effort", &c.effort]);
+        if !pick.effort.is_empty() {
+            cmd.args(["--effort", &pick.effort]);
         }
         if let Some(s) = &t.session {
             cmd.arg(s);
@@ -397,6 +422,11 @@ impl Adapter for CodexCli {
     }
     fn provider(&self) -> String {
         or(&self.0.provider, "OpenAI, through Codex CLI").into()
+    }
+    fn choice(&self, over: &Choice) -> Choice {
+        let c = &self.0;
+        let set = over.over(&Choice::new(&c.model, &c.effort));
+        set.over(&models::codex_default(&set.model))
     }
     fn run(&self, t: &Turn, cancel: &AtomicBool) -> Result<Reply, AdapterError> {
         self.run_live(t, cancel, &|_| {})
@@ -457,6 +487,13 @@ impl Adapter for CodexCli {
         }
         let mut r = parse_codex(&out?)?;
         r.calls = calls;
+        let asked = self.choice(&t.choice);
+        r.used = r
+            .session
+            .as_deref()
+            .map(models::codex_used)
+            .unwrap_or_default()
+            .over(&asked);
         Ok(r)
     }
 }
@@ -833,6 +870,7 @@ mod tests {
             session: None,
             cwd: ".".into(),
             timeout: Duration::from_secs(1),
+            choice: Default::default(),
             asks: None,
             network: false,
         };
@@ -870,6 +908,53 @@ mod tests {
     }
 
     #[test]
+    fn the_conversations_model_and_effort_win_over_the_config() {
+        let mut t = Turn {
+            system: String::new(),
+            prompt: String::new(),
+            session: None,
+            cwd: PathBuf::new(),
+            allow: vec![],
+            read_only: false,
+            asks: None,
+            network: false,
+            timeout: Duration::from_secs(1),
+            choice: Default::default(),
+        };
+        let conf = CollabAgentConfig {
+            model: "opus".into(),
+            effort: "medium".into(),
+            ..Default::default()
+        };
+        let after = |a: &[String], f: &str| a.iter().position(|x| x == f).map(|i| a[i + 1].clone());
+        for cmd in [
+            ClaudeCode(conf.clone()).command(&t),
+            CodexCli(conf.clone()).command(&t),
+        ] {
+            let a = args(&cmd);
+            assert_eq!(
+                (after(&a, "--model"), after(&a, "--effort")),
+                (Some("opus".into()), Some("medium".into()))
+            );
+        }
+        t.choice = Choice::new("sonnet", "max");
+        for cmd in [
+            ClaudeCode(conf.clone()).command(&t),
+            CodexCli(conf.clone()).command(&t),
+        ] {
+            let a = args(&cmd);
+            assert_eq!(
+                (after(&a, "--model"), after(&a, "--effort")),
+                (Some("sonnet".into()), Some("max".into()))
+            );
+        }
+        // Nothing chosen anywhere: the CLI decides, nothing is passed.
+        t.choice = Choice::default();
+        let a = args(&ClaudeCode(CollabAgentConfig::default()).command(&t));
+        assert!(!a.contains(&"--model".into()) && !a.contains(&"--effort".into()));
+    }
+
+    #[test]
     fn permission_questions_and_network_are_passed_on_only_with_full_access() {
         let mut t = Turn {
             system: String::new(),
@@ -881,6 +966,7 @@ mod tests {
             asks: Some("/x/asks".into()),
             network: true,
             timeout: Duration::from_secs(1),
+            choice: Default::default(),
         };
         let args = |c: Command| format!("{:?}", c.get_args().collect::<Vec<_>>());
         let conf = CollabAgentConfig {

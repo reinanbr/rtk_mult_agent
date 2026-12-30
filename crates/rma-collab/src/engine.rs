@@ -438,6 +438,71 @@ impl Engine {
         self.continue_run(self.cfg.require_user_approval.then_some(0))
     }
 
+    /// Model and effort chosen for `agent` in this conversation ("" where not).
+    pub(crate) fn chosen(&self, agent: &str) -> Result<crate::models::Choice> {
+        Ok(self
+            .store
+            .meta()?
+            .models
+            .get(agent)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// `/model`, `/effort`: for `agent` in this conversation; "default" undoes it.
+    pub fn choose(&self, agent: &str, model: Option<&str>, effort: Option<&str>) -> Result<()> {
+        self.check_agent(agent)?;
+        let clear = |v: &str| {
+            if v.eq_ignore_ascii_case("default") {
+                ""
+            } else {
+                v
+            }
+            .to_string()
+        };
+        self.store.update_meta(|m| {
+            let c = m.models.entry(agent.into()).or_default();
+            if let Some(v) = model {
+                c.model = clear(v);
+            }
+            if let Some(v) = effort {
+                c.effort = clear(v);
+            }
+            if c.is_empty() {
+                m.models.remove(agent);
+            }
+        })?;
+        // What it last ran with no longer tells what it runs with.
+        self.store
+            .update_agent(agent, |st| st.used = Default::default())?;
+        Ok(())
+    }
+
+    /// Each agent's model and effort as the user should see them, and where they come
+    /// from: what its last turn ran with, else what is chosen here, in the config, or by
+    /// its CLI.
+    pub fn models(&self) -> Result<Vec<(String, crate::models::Choice, &'static str)>> {
+        let meta = self.store.meta()?;
+        let mut out = vec![];
+        for a in &meta.agents {
+            let Some(ad) = self.adapters.get(a) else {
+                continue;
+            };
+            let here = meta.models.get(a).cloned().unwrap_or_default();
+            let used = self.store.agent(a)?.used;
+            let shown = used.over(&ad.choice(&here));
+            let from = if !here.is_empty() {
+                "chosen here"
+            } else if !used.is_empty() {
+                "last turn"
+            } else {
+                "default"
+            };
+            out.push((a.clone(), shown, from));
+        }
+        Ok(out)
+    }
+
     /// One agent answers `text` while the others go on with their work: called by name
     /// during a turn. It sees that the files may change under it.
     pub fn direct_beside(&self, agent: &str, text: &str) -> Result<()> {
@@ -1095,6 +1160,7 @@ impl Engine {
                 asks: asks.clone(),
                 network: self.store.meta()?.network,
                 timeout: Duration::from_secs(self.cfg.turn_timeout_secs.max(1)),
+                choice: self.chosen(s.agent)?,
             };
             let live = |text| {
                 self.emit(Event::Activity {
@@ -1173,6 +1239,7 @@ impl Engine {
                 origin: None,
                 usage: Some(usage),
                 dedup: s.dedup.clone(),
+                model: (!reply.used.is_empty()).then(|| reply.used.label()),
             },
         )?;
         self.store.update_agent(s.agent, |st| {
@@ -1182,6 +1249,9 @@ impl Engine {
                 Usage::default()
             };
             st.native_session = reply.session.clone();
+            if !reply.used.is_empty() {
+                st.used = reply.used.clone();
+            }
             // Every request of the turn re-reads the session: without the CLI's own number,
             // the average is the best estimate of its size.
             st.last_input = reply.context.unwrap_or(usage.input / (reply.calls + 1));
@@ -1311,6 +1381,8 @@ pub struct Contribution<'a> {
     pub origin: Option<String>,
     pub usage: Option<Usage>,
     pub dedup: Option<String>,
+    /// Model and effort that wrote it.
+    pub model: Option<String>,
 }
 
 /// Store an agent's reply, addressed to everyone else, and file its notes in the shared
@@ -1340,6 +1412,7 @@ pub fn record_reply(store: &Store, c: Contribution) -> Result<Option<Message>> {
     d.origin = c.origin;
     d.usage = c.usage;
     d.dedup_key = c.dedup;
+    d.model = c.model;
     let Some(m) = store.post(d)? else {
         return Ok(None);
     };
@@ -1448,6 +1521,7 @@ pub fn import(
                 "import-{}",
                 &blake3::hash(key.as_bytes()).to_hex()[..16]
             )),
+            model: None,
         },
     )
 }

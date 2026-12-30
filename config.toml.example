@@ -210,10 +210,16 @@ adapter = "claude_code"
 # settings and permission rules. read: only read files. none: only talk.
 access = "full"
 # allow = ["Bash(npm test *)"] # calls Claude Code would ask about; nobody can answer in a chat
+# Model and effort ("" = Claude Code's own, from its settings). In a chat: /model, /effort;
+# for one conversation: rma chat --model claude=sonnet --effort claude=high.
+model = ""  # opus, sonnet, haiku or a full id such as claude-opus-5-6
+effort = "" # low, medium, high, xhigh, max
 
 [collaboration.agents.codex]
 adapter = "codex_cli"
 access = "full"
+model = ""  # "" = Codex's own (its config.toml, else the first model it offers)
+effort = "" # minimal, low, medium, high, xhigh
 
 # [collaboration.agents.web]
 # adapter = "manual_bridge"

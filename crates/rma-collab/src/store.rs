@@ -92,6 +92,9 @@ pub struct Meta {
     /// Conversation and checkpoint this one was restored from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_from: Option<String>,
+    /// `/model`, `/effort`: chosen for an agent in this conversation, over its config.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub models: std::collections::BTreeMap<String, crate::models::Choice>,
 }
 
 /// What an agent has been sent, and its CLI's own session.
@@ -112,6 +115,9 @@ pub struct AgentState {
     pub last_input: u64,
     /// Access the native session had. It is not continued when that changes.
     pub access: Option<AgentAccess>,
+    /// Model and effort of its last turn, as far as its CLI tells.
+    #[serde(default)]
+    pub used: crate::models::Choice,
 }
 
 /// An append-only JSONL file and what was read of it.
@@ -304,6 +310,7 @@ impl Store {
             run: None,
             runs: 0,
             restored_from: None,
+            models: Default::default(),
         };
         write_private(
             &dir.join("session.json"),
@@ -426,6 +433,7 @@ impl Store {
             origin: d.origin,
             usage: d.usage,
             dedup_key: d.dedup_key,
+            model: d.model,
         };
         i.messages.append(m.clone())?;
         Ok(Some(m))

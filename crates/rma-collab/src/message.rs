@@ -150,6 +150,9 @@ pub struct Message {
     /// A second message with the same key is dropped (retries, double imports).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dedup_key: Option<String>,
+    /// Model and effort that wrote it ("claude-opus-5-6 · high effort").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 impl Message {
@@ -184,6 +187,7 @@ pub struct Draft {
     pub origin: Option<String>,
     pub usage: Option<Usage>,
     pub dedup_key: Option<String>,
+    pub model: Option<String>,
 }
 
 impl Draft {
@@ -199,6 +203,7 @@ impl Draft {
             origin: None,
             usage: None,
             dedup_key: None,
+            model: None,
         }
     }
     pub fn reply_to(mut self, id: Option<String>) -> Self {

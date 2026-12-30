@@ -138,6 +138,11 @@ and only that one answers, at once even while the others work.
 
 `/team GOAL` plans with a review of the plan first, for larger work you want to steer.
 
+The header and every message say which model spoke and at what effort ("claude-opus-5-6 · high
+effort"). `/model` lists them; `/model claude sonnet` and `/effort codex high` change one for the
+conversation, `rma chat --model codex=gpt-6.2-sol --effort claude=max` from the start, and
+`model` / `effort` under `[collaboration.agents.NAME]` in the config for good.
+
 ```text
 /team Migrate the settings page to the new design system, one component per task
 ```
@@ -152,6 +157,7 @@ and only that one answers, at once even while the others work.
 | `/codex TEXT`, `/claude TEXT` | Only that agent answers |
 | `/allow Bash(go *)` | Claude Code runs it without asking, in this conversation |
 | `/allow network` | Codex's commands may use the network and local ports (its sandbox blocks both) |
+| `/model`, `/model codex NAME`, `/effort claude high` | Which model each one runs and how hard it thinks; change it for this conversation |
 
 To spare yourself the same `/allow` every day, put it in `~/.config/rtk_mult_agent/config.toml`:
 

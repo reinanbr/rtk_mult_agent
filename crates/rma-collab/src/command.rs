@@ -31,6 +31,16 @@ pub enum Command {
     /// Uncommitted changes in the project: the list, or one file's.
     Diff(Option<String>),
     Allow(Option<String>),
+    /// `/model [agent [name|default]]`: who runs which model; change one in this conversation.
+    Model {
+        agent: Option<String>,
+        name: Option<String>,
+    },
+    /// `/effort <agent> <level|default>`.
+    Effort {
+        agent: String,
+        level: String,
+    },
     Mode(Option<CollabMode>),
     Round,
     Pause,
@@ -233,6 +243,21 @@ pub fn parse(line: &str, agents: &[String]) -> Result<Command> {
         "tasks" => Command::Tasks,
         "diff" => Command::Diff(opt()),
         "allow" => Command::Allow(opt()),
+        "model" => {
+            let mut w = arg.split_whitespace();
+            let (agent, name) = (w.next().map(String::from), w.next().map(String::from));
+            if let Some(a) = agent.as_ref().filter(|a| !agents.contains(a)) {
+                bail!("{a:?} is not in this conversation: /model <agent> <model>");
+            }
+            Command::Model { agent, name }
+        }
+        "effort" => {
+            let (agent, level) = two("<agent> <level> (low, medium, high, xhigh, max, default)")?;
+            if !agents.contains(&agent) {
+                bail!("{agent:?} is not in this conversation");
+            }
+            Command::Effort { agent, level }
+        }
         "mode" => Command::Mode(opt().map(|m| parse_mode(&m)).transpose()?),
         "round" => Command::Round,
         "pause" => Command::Pause,
@@ -285,8 +310,13 @@ Talk
   /reply <id> <text>         answer a message; its author goes next
   /debate <subject>          debate: own analysis, criticism, revision, moderator
   /think <question>          one answer made of what all agents think, each on its own
-  /mode [name]               independent, collaborative, debate, directed, moderator, team,
+  /mode [name]               room (everyone at once, work in sight), independent,
+                             collaborative, debate, directed, moderator, team,
                              fusion (as `rma one`: a single voice that also works)
+Models
+  /model                     which model each agent runs, and its effort
+  /model <agent> <name>      another model for it in this conversation (default: undo)
+  /effort <agent> <level>    how hard it thinks: low, medium, high, xhigh, max, default
 Work
   /team <goal>               the agents plan, share the tasks, do them, review each other
                              and check the result; write at any time to steer them
@@ -381,7 +411,7 @@ mod tests {
             .map(|w| w.trim_matches(|c| matches!(c, '(' | ')' | ',')))
             .filter(|w| w.starts_with('/') && !w.contains('<') && *w != "/…")
         {
-            let ok = ["", " x", " m1 x", " a b"]
+            let ok = ["", " x", " m1 x", " a b", " codex high"]
                 .iter()
                 .any(|a| p(&format!("{w}{a}")).is_ok());
             assert!(ok, "{w}");

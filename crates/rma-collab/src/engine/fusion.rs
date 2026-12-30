@@ -541,6 +541,7 @@ impl Engine {
             asks: None,
             network: false,
             timeout: Duration::from_secs(self.cfg.turn_timeout_secs.max(1)),
+            choice: self.chosen(agent)?,
         };
         let live = |text| {
             self.emit(Event::Activity {
@@ -599,6 +600,7 @@ impl Engine {
                     .map(|j| format!("put together by {j}")),
                 usage: None,
                 dedup: Some(format!("run{}-fusion", run.id)),
+                model: None,
             },
         )?;
         let id = m.as_ref().map_or(run.topic.clone(), |m| m.id.clone());

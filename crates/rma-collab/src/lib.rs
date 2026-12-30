@@ -19,6 +19,7 @@ pub mod command;
 pub mod context;
 pub mod engine;
 pub mod message;
+pub mod models;
 pub mod privacy;
 pub mod prompt;
 pub mod store;

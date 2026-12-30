@@ -706,6 +706,7 @@ mod processes {
             session: None,
             cwd: cwd.into(),
             timeout: Duration::from_secs(secs),
+            choice: Default::default(),
         }
     }
 

@@ -457,6 +457,7 @@ mod tests {
             origin: None,
             usage: None,
             dedup_key: None,
+            model: None,
         }
     }
 
