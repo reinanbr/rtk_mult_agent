@@ -1,8 +1,13 @@
 # rtk_mult_agent
 
-A token-saving layer for running **many AI coding agents at once**: an orchestrator plus
-parallel subagents, or several sessions on the same repo. It sits in front of
-[RTK](https://github.com/rtk-ai/rtk) ("Rust Token Killer").
+For running **many AI coding agents at once**. `rma` does two things:
+
+- **Saves tokens** in Claude Code when an orchestrator runs parallel subagents, or several
+  sessions share a repo. It sits in front of [RTK](https://github.com/rtk-ai/rtk) ("Rust
+  Token Killer").
+- **Puts agents to work together**: you, Claude Code and Codex in
+  [one conversation](#-several-agents-in-one-conversation), as a team on a project or as
+  one voice.
 
 > **Independent project.** rtk_mult_agent is not affiliated with, endorsed by, or
 > maintained by rtk-ai. It uses RTK only by running the `rtk` (or `rtk-oss`) binary as a
@@ -20,10 +25,10 @@ parallel subagents, or several sessions on the same repo. It sits in front of
 > adds `rtk read --range A,B` and rewrites `sed -n 'A,Bp' file` to it (issue #4111). It is
 > open and in review.
 
-> **Status: v0.2.16 (milestones M0–M8).** Shared command cache (including test runners
+> **Status: v0.2.16 (milestones M0–M9).** Shared command cache (including test runners
 > and linters), per-agent and global budgets, handoff compression, repo map, MCP server,
 > multi-session and cross-repo caching, an optional API proxy with real per-agent usage,
-> and Linux, macOS and Windows builds. Against RTK: with a Sonnet orchestrator and the
+> conversations between Claude Code and Codex with team and fusion modes, and Linux, macOS and Windows builds. Against RTK: with a Sonnet orchestrator and the
 > proxy sending subagents to Haiku, **68–72% cheaper and first on every metric**; on
 > same-model Haiku runs, a statistical tie on cost. See
 > [the configurations that beat RTK](#-the-configurations-that-beat-rtk) and the
@@ -35,7 +40,7 @@ You need Rust (`cargo`) and Claude Code. Install RTK and rma:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/develop/install.sh | sh
-cargo install rtk-mult-agent
+cargo install --locked --git https://github.com/reinanbr/rtk_mult_agent rtk-mult-agent
 ```
 
 Then, once per machine:
@@ -66,8 +71,8 @@ project and nothing that expands (`$VAR`, `$(…)`). Turn that off with
 `[cache] allow_sed_print = false`. rma only caches calls you allowed (see
 Limitations), so without allow rules, for example in auto mode, the cache stays idle and
 `rma gain` says so. Trade-off: Claude Code then runs these commands without asking, also
-on files outside the project. `find`, `git branch`, `tail` and `sed` are left out because
-they have writing or blocking forms.
+on files outside the project. `find`, `git branch`, `sort` and `sed` are left out because
+they have writing forms.
 
 ```bash
 rma setup --allow-reads # also allow read-only commands, so the cache can serve them
@@ -83,6 +88,49 @@ or the desktop app don't read your shell's startup file; for those, set
 
 Colors follow the terminal: they turn off in pipes and files, with `NO_COLOR=1`, and turn
 on anywhere with `CLICOLOR_FORCE=1`.
+
+## 💬 Several agents in one conversation
+
+Sign in to Claude Code and Codex CLI, then, in your project:
+
+```bash
+rma chat --agents claude,codex
+```
+
+Write a message and the agents talk it over until none has more to add. Type at any time to
+join in; `/stop` ends it, and `rma chat --resume` goes on with the latest conversation.
+
+| You type | What happens |
+|---|---|
+| `/team GOAL` | They plan, share out tasks, do them, review each other's work and check the goal |
+| `/think QUESTION` | One answer made of what all of them think, each on its own first. Read-only |
+| `/debate QUESTION` | Independent answers, then criticism of each other's |
+| `/codex TEXT`, `/claude TEXT` | Only that agent answers |
+| `/tasks`, `/history`, `/help` | The team's board, everything said, all commands |
+
+To use this from inside Claude Code or Codex, register the MCP server once and open a new
+session:
+
+```bash
+claude mcp add --scope user rma-team -- rma mcp --team
+codex mcp add rma-team -- rma mcp --team
+```
+
+Then ask in your own words: "ask Codex what it thinks of this", "think together about
+this", "do this with the team".
+
+Before you start:
+
+- **It costs more, not less.** Every turn is a full agent run on your own accounts: `/think`
+  takes three, or six when they disagree, and a team goal several times what one agent would.
+- **Agents can edit files and run commands** in the project, under each CLI's own permission
+  rules. `--access read` or `none` limits them. Claude Code's commands that your rules don't
+  allow are refused; `/allow RULE` permits them for that conversation.
+- **Fusion isn't proven better.** In a small blind test (14 questions, small models) it was
+  about as good as the better of the two agents. Use it where a miss is costly.
+- Messages go to the providers of the agents you choose. The history stays on this machine.
+
+All commands, storage and privacy: [docs/COLLABORATION.md](docs/COLLABORATION.md).
 
 ## ⭐ The configurations that beat RTK
 
@@ -219,16 +267,19 @@ Without RTK the hook still works, but commands run unfiltered.
 
 ### 2. rma
 
-Pick one:
+From source:
 
 ```bash
-cargo install rtk-mult-agent          # crates.io: rma, rmad, rma-proxy, rtk_mult_agent
+cargo install --locked --git https://github.com/reinanbr/rtk_mult_agent rtk-mult-agent
 ```
 
 or download a prebuilt archive for Linux (x86_64, aarch64), macOS (arm64, x86_64) or
 Windows (x86_64) from the [releases page](https://github.com/reinanbr/rtk_mult_agent/releases),
-check it against `SHA256SUMS` and put the binaries on `PATH`. From source:
-`cargo install --git https://github.com/reinanbr/rtk_mult_agent rtk-mult-agent`.
+check it against `SHA256SUMS` and put the binaries (`rma`, `rmad`, `rma-proxy`,
+`rtk_mult_agent`) on `PATH`.
+
+`cargo install rtk-mult-agent` works too, but crates.io is behind: it has v0.2.6, without
+`rma chat` and later fixes.
 
 ### 3. Hook it into Claude Code (per project)
 
@@ -315,16 +366,6 @@ session), but the requests left came from the last row of the table (1.5 per ses
 both arms), which any rewrite, allowed or not, can cause when the model runs Bash calls
 in parallel. Parallel Bash calls were rare in the real ledger (6 such calls in 1500).
 
-## Conversations
-
-Run `rma chat --agents claude,codex` to start a persistent conversation. Enter
-a message and the agents talk it over until none has more to add. `/team GOAL`
-makes them plan, share out, do, review and check the work on a project. `/think QUESTION`
-gives one answer made of what both think. `/debate QUESTION`
-starts from independent answers and goes on to cross-critique. Type to join in, `/stop` to end.
-`rma chat --resume` continues the latest conversation. Both CLIs use their own
-accounts and may incur charges. See [commands, storage and privacy](docs/COLLABORATION.md).
-
 ## Command reference
 
 ```bash
@@ -340,7 +381,9 @@ rma budget                  # tool-output spend per agent vs [budgets]
 rma map                     # shared repo map
 rma sessions / rma restore  # session checkpoints, if [checkpoint] is enabled
 rma uninstall               # restore the settings file
-claude mcp add rma-team -- rma mcp --team   # ask Codex, or give a goal to the team, from inside Claude Code
+rma chat --agents claude,codex   # you and several agents in one conversation (--mode team|fusion|debate|…)
+rma chat --resume           # go on with the latest one
+claude mcp add --scope user rma-team -- rma mcp --team   # the same from inside Claude Code
 claude mcp add rma -- rma mcp   # optional MCP tools: map, dependency API maps, findings board, handoff, recall, cached bulk-read
 rma account add work        # several Claude accounts, one per terminal (docs/ACCOUNTS.md)
 rma account run work        # Claude Code as "work", able to message the other sessions
@@ -673,7 +716,8 @@ before any summary.
 | M6 | Independent sessions on the same repo: global/daily budgets, cross-session invalidation test, shared map cache, opt-in content-keyed worktree cache, chained-command caching, N-session benchmark | done |
 | M7 | Sessions on different repos: dependency-store content cache, cross-repo map, repo-independent allowlisted cache, `gain --by-repo`, N-repo benchmark | done |
 | M8 | v0.2.0: test-runner/linter cache, own permission check, richer map + orientation line, subagent note, `git ls-files` compaction, API proxy (usage, dedup, routing, per-subagent model and effort), Windows, CI on Linux/macOS/Windows, releases, benchmark vs RTK | done |
-| next | crates.io publish; routed effort (`subagent_effort` + `subagent_model`) A/B; RTK upstream PR [rtk-ai/rtk#5498](https://github.com/rtk-ai/rtk/pull/5498) (`rtk read --range`, issue #4111) in review. Prompt and state: [docs/NEXT_STEPS.md](docs/NEXT_STEPS.md) | planned |
+| M9 | `rma chat`: conversations between Claude Code, Codex and others, team and fusion modes, MCP tools (`rma mcp --team`) | done |
+| next | crates.io publish of the current version; routed effort (`subagent_effort` + `subagent_model`) A/B; RTK upstream PR [rtk-ai/rtk#5498](https://github.com/rtk-ai/rtk/pull/5498) (`rtk read --range`, issue #4111) in review. Prompt and state: [docs/NEXT_STEPS.md](docs/NEXT_STEPS.md) | planned |
 
 ## Licence
 
