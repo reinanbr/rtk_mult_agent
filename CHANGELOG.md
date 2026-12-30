@@ -5,6 +5,8 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.17] - 2026-12-30
+
 ### Added
 - `rma one`: Claude Code and Codex as one agent. Both think about each message; a question gets
   one answer, work is shared, done, reviewed and reported by one voice.

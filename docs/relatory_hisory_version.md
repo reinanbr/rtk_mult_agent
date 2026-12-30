@@ -6,6 +6,7 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 
 | Version | Date | Bugs fixed | Area |
 |---|---|---|---|
+| [0.2.17](#0217--2026-12-30) | 2026-12-30 | 4 | `rma chat` screen: typing mixed with output, broken commands, empty cards; `rma one` not doing the work |
 | [0.2.16](#0216--2026-12-29) | 2026-12-29 | 3 | `rma chat`: replies cut, agents losing their memory, folders left by Codex |
 | [0.2.15](#0215--2026-12-29) | 2026-12-29 | 2 | `rma chat`: conversation lock, Windows lint (found before release) |
 | [0.2.14](#0214--2026-12-18) | 2026-12-18 | 1 | peers channel not loaded from `--mcp-config` (found before release) |
@@ -23,6 +24,21 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 | [0.2.2](#022--2026-12-15) | 2026-12-15 | 1 | CLI messages |
 | [0.2.1](#021--2026-12-14) | 2026-12-14 | 1 | release workflow |
 | [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
+
+---
+
+## 0.2.17 — 2026-12-30
+
+1. **Text typed while the agents worked was mixed with their output** (`6df39a8`). Their lines
+   were printed over the line being written, which could then be sent half written. The box to
+   write in now stays at the bottom and their output is printed above it.
+2. **Long commands in code blocks were broken over lines** (`6df39a8`). They were wrapped like
+   prose and could not be copied. Code lines are no longer wrapped.
+3. **Replies without text were shown as empty cards** (`6df39a8`). A reply holding only notes
+   for rma produced a card with nothing in it. Such replies are no longer printed.
+4. **`rma one` could end without doing the work** (`576d7e0`). A plan whose tasks were written
+   loosely (without the word `task`, or over several lines) was not understood, so the answer
+   was given and nothing was done. Those tasks are understood now.
 
 ---
 
