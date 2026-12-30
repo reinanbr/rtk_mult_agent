@@ -6,6 +6,7 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 
 | Version | Date | Bugs fixed | Area |
 |---|---|---|---|
+| [0.2.22](#0222--2026-12-30) | 2026-12-30 | 3 | terminal closing (full in-memory /tmp), orphaned agents, nothing could be copied |
 | [0.2.21](#0221--2026-12-30) | 2026-12-30 | 2 | adb and local ports blocked in Codex's sandbox without a word; empty `/tmp/.git` taken for a repository |
 | [0.2.19](#0219--2026-12-30) | 2026-12-30 | 1 | empty task board shown outside team work |
 | [0.2.18](#0218--2026-12-30) | 2026-12-30 | 1 | `rma mcp` seemed stuck when run by hand |
@@ -27,6 +28,21 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 | [0.2.2](#022--2026-12-15) | 2026-12-15 | 1 | CLI messages |
 | [0.2.1](#021--2026-12-14) | 2026-12-14 | 1 | release workflow |
 | [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
+
+---
+
+## 0.2.22 — 2026-12-30
+
+1. **The terminal closed by itself** (`3b35148`). The agents' builds, APKs and test files went to
+   `/tmp`, which on the user's machine is a 16 GB tmpfs with a per-user quota. Once it was full,
+   GNOME Terminal aborted ("Disk quota exceeded" loading an icon) and every tab closed, twice in
+   five minutes. Each conversation now gives its agents a temporary directory on disk.
+2. **Agents went on working after their terminal closed** (`3b35148`). They run in a process group
+   of their own, so the hangup never reached them: their answer was lost and the conversation
+   did not know a turn was cut off. They now stop with rma, and the turn can be continued.
+3. **Nothing on the screen could be copied while the agents worked** (`3b35148`). The panel was
+   redrawn every 250 ms for its clocks, which took the selection away. It is now redrawn only
+   when something happens.
 
 ---
 

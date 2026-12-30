@@ -5,6 +5,8 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.22] - 2026-12-30
+
 ### Added
 - A conversation survives its terminal closing. The agents stop with rma instead of working on
   unseen (Linux), each agent's CLI session is kept as soon as it starts, and a turn cut off is
