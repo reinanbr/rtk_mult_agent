@@ -6,6 +6,7 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 
 | Version | Date | Bugs fixed | Area |
 |---|---|---|---|
+| [0.2.18](#0218--2026-12-30) | 2026-12-30 | 1 | `rma mcp` seemed stuck when run by hand |
 | [0.2.17](#0217--2026-12-30) | 2026-12-30 | 4 | `rma chat` screen: typing mixed with output, broken commands, empty cards; `rma one` not doing the work |
 | [0.2.16](#0216--2026-12-29) | 2026-12-29 | 3 | `rma chat`: replies cut, agents losing their memory, folders left by Codex |
 | [0.2.15](#0215--2026-12-29) | 2026-12-29 | 2 | `rma chat`: conversation lock, Windows lint (found before release) |
@@ -24,6 +25,15 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 | [0.2.2](#022--2026-12-15) | 2026-12-15 | 1 | CLI messages |
 | [0.2.1](#021--2026-12-14) | 2026-12-14 | 1 | release workflow |
 | [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
+
+---
+
+## 0.2.18 — 2026-12-30
+
+1. **`rma mcp` seemed stuck when run by hand** (`91e01fb`). It is a stdio server for an MCP
+   client and waited for JSON-RPC without a word, so in a terminal it looked frozen. With a
+   terminal on stdin it now says what it is for, prints `claude mcp add …` for the flag used,
+   and exits with code 2. Over a pipe nothing changes.
 
 ---
 
