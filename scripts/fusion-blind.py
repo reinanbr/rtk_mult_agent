@@ -55,7 +55,7 @@ def prose(t):
 
 def ask(rma, project, i):
     env = dict(os.environ, NO_COLOR="1")
-    r = subprocess.run([rma, "chat", "send", "--json", "--mode", "fusion", "--", QUESTIONS[i][0]],
+    r = subprocess.run([rma, "chat", "send", "--json", "--", "/think " + QUESTIONS[i][0]],
                        cwd=project, env=env, capture_output=True, text=True, timeout=900)
     ms = [json.loads(l) for l in r.stdout.splitlines() if l.startswith("{")]
     out = {m["sender"]: prose(m["content"]) for m in ms if m["type"] == "draft" and m["round"] == 1}

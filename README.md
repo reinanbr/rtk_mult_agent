@@ -6,8 +6,8 @@ For running **many AI coding agents at once**. `rma` does two things:
   sessions share a repo. It sits in front of [RTK](https://github.com/rtk-ai/rtk) ("Rust
   Token Killer").
 - **Puts agents to work together**: you, Claude Code and Codex in
-  [one conversation](#-several-agents-in-one-conversation), as a team on a project or as
-  one voice.
+  [one conversation](#-several-agents-in-one-conversation), as a team on a project, or as
+  one agent (`rma one`).
 
 > **Independent project.** rtk_mult_agent is not affiliated with, endorsed by, or
 > maintained by rtk-ai. It uses RTK only by running the `rtk` (or `rtk-oss`) binary as a
@@ -91,24 +91,71 @@ on anywhere with `CLICOLOR_FORCE=1`.
 
 ## 💬 Several agents in one conversation
 
-Sign in to Claude Code and Codex CLI, then, in your project:
+Sign in to Claude Code and Codex CLI, go to your project and pick how you want them:
+
+| Run | You get |
+|---|---|
+| `rma one` | **One agent made of both.** You talk to a single voice; behind it they think, share the work and check each other |
+| `rma chat` | **A group chat.** You see each agent speak, and can give the whole team a goal with `/team` |
+
+### Use it on a project
 
 ```bash
-rma chat --agents claude,codex
+cd my-app
+git status              # start from a clean tree, so you can see what they change
+rma one
 ```
 
-Write a message and the agents talk it over until none has more to add. Type at any time to
-join in; `/stop` ends it, and `rma chat --resume` goes on with the latest conversation.
+1. **Say the result you want and how to know it is done.** Not "improve the app", but:
 
-| You type | What happens |
+   ```text
+   Add CSV export to the reports screen, with tests. The existing tests must still pass. Don't change the database.
+   ```
+2. **Both think about it at once**, without seeing each other. The best of the two becomes a
+   short list of tasks, shared between them.
+3. **They work at the same time** on tasks that touch different files, and each reviews what
+   the other did. The rest is done one after the other.
+4. **Keep writing.** The box at the bottom is always there: "use semicolons, not commas" reaches
+   them at their next turn. Ctrl+C stops them, `/resume` goes on.
+5. **Answer when Claude Code needs permission** for a command: `y` once, `a` always for that
+   program in this conversation, `all` for everything until you leave, `n` no.
+6. **Read the report**, then `git diff`. They are told not to commit or publish unless you ask.
+
+Next day, `rma one --resume` goes on where you left off. A question works too, and changes no
+files: `rma one "why is the login slow?"`.
+
+### See the team work: `/team`
+
+In `rma chat`, `/team GOAL` does the same in the open: the lead plans, another agent examines the
+plan, and you follow every message. It takes longer than `rma one`, and is for work where you want to
+follow and steer the plan.
+
+```text
+/team Migrate the settings page to the new design system, one component per task
+```
+
+| In `rma chat` you type | What happens |
 |---|---|
-| `/team GOAL` | They plan, share out tasks, do them, review each other's work and check the goal |
-| `/think QUESTION` | One answer made of what all of them think, each on its own first. Read-only |
+| any text | They talk it over until none has more to add |
+| `/team GOAL`, `/tasks` | They plan, work and review; the board |
+| `/think QUESTION` | One answer made of what all of them think. Read-only |
 | `/debate QUESTION` | Independent answers, then criticism of each other's |
 | `/codex TEXT`, `/claude TEXT` | Only that agent answers |
-| `/tasks`, `/history`, `/help` | The team's board, everything said, all commands |
+| `/allow Bash(go *)` | Claude Code runs it without asking, in this conversation |
+| `/allow network` | Codex's commands may use the network and local ports (its sandbox blocks both) |
 
-To use this from inside Claude Code or Codex, register the MCP server once and open a new
+To spare yourself the same `/allow` every day, put it in `~/.config/rtk_mult_agent/config.toml`:
+
+```toml
+[collaboration.agents.claude]
+allow = ["Bash(go *)", "Bash(flutter *)", "Bash(adb *)"]
+[collaboration.agents.codex]
+allow = ["network"]
+```
+
+### From inside Claude Code or Codex
+
+Register the MCP server once and open a new
 session:
 
 ```bash
@@ -121,11 +168,10 @@ this", "do this with the team".
 
 Before you start:
 
-- **It costs more, not less.** Every turn is a full agent run on your own accounts: `/think`
-  takes three, or six when they disagree, and a team goal several times what one agent would.
+- **It costs more, not less.** Every turn is a full agent run on your own accounts: a question
+  takes three, or six when they disagree, and work several times what one agent would.
 - **Agents can edit files and run commands** in the project, under each CLI's own permission
-  rules. `--access read` or `none` limits them. Claude Code's commands that your rules don't
-  allow are refused; `/allow RULE` permits them for that conversation.
+  rules. `--access read` or `none` limits them.
 - **Fusion isn't proven better.** In a small blind test (14 questions, small models) it was
   about as good as the better of the two agents. Use it where a miss is costly.
 - Messages go to the providers of the agents you choose. The history stays on this machine.
@@ -381,6 +427,7 @@ rma budget                  # tool-output spend per agent vs [budgets]
 rma map                     # shared repo map
 rma sessions / rma restore  # session checkpoints, if [checkpoint] is enabled
 rma uninstall               # restore the settings file
+rma one                     # Claude Code and Codex as one agent (rma one "question" answers and exits)
 rma chat --agents claude,codex   # you and several agents in one conversation (--mode team|fusion|debate|…)
 rma chat --resume           # go on with the latest one
 claude mcp add --scope user rma-team -- rma mcp --team   # the same from inside Claude Code

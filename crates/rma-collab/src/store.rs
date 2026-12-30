@@ -55,6 +55,9 @@ pub struct Run {
     /// Team mode: context version when the goal was given. Its tasks come after.
     #[serde(default)]
     pub base: usize,
+    /// Fusion mode: work is done too, and the user hears one voice.
+    #[serde(default)]
+    pub one: bool,
     pub status: RunStatus,
 }
 
@@ -71,6 +74,9 @@ pub struct Meta {
     /// Permission rules the user gave Claude Code in this conversation (`/allow`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow: Vec<String>,
+    /// `/allow network`: Codex's commands may use the network and local ports.
+    #[serde(default)]
+    pub network: bool,
     /// Project the agents may read, with `access = "read"`.
     pub project: Option<PathBuf>,
     #[serde(default)]
@@ -283,6 +289,7 @@ impl Store {
         let meta = Meta {
             tied: false,
             allow: vec![],
+            network: false,
             anonymize: false,
             id: id.clone(),
             title: title.into(),

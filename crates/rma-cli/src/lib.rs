@@ -162,6 +162,20 @@ enum Cmd {
         /// (see docs/COLLABORATION.md): claude mcp add rma-team -- rma mcp --team
         #[arg(long, conflicts_with = "peers")]
         team: bool,
+        /// Used by `rma chat`: put Claude Code's permission questions to the user.
+        #[arg(long, hide = true, value_name = "DIR")]
+        ask: Option<PathBuf>,
+    },
+    /// Claude Code and Codex as one agent: you talk to one voice; behind it both think,
+    /// share the work on this project and check each other. With text: one answer, then exit.
+    One {
+        #[command(flatten)]
+        opts: chat::StartOpts,
+        /// Continue a conversation: an id, a unique prefix, or nothing for the last one.
+        #[arg(long, value_name = "ID", num_args = 0..=1)]
+        resume: Option<Option<String>>,
+        #[arg(trailing_var_arg = true)]
+        text: Vec<String>,
     },
     /// Several Claude accounts on one machine, one per terminal (see docs/ACCOUNTS.md).
     Account {
@@ -361,6 +375,11 @@ fn run(cli: Cli) -> Result<i32> {
             print!("{}", m.text);
             Ok(0)
         }
+        Cmd::Mcp { ask: Some(dir), .. } => {
+            rma_collab::ask::serve(&dir, std::io::stdin().lock())?;
+            Ok(0)
+        }
+        Cmd::One { opts, resume, text } => chat::one(opts, resume, &text.join(" ")),
         Cmd::Mcp { team: true, .. } => {
             chat::mcp::serve(Config::load()?.collaboration, std::io::stdin().lock())?;
             Ok(0)

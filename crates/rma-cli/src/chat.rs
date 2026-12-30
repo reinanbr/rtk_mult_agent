@@ -1,17 +1,20 @@
 //! `rma chat`: the terminal side of [`rma_collab`] (docs/COLLABORATION.md).
 
 pub mod mcp;
+mod screen;
 
+use crate::chat::screen::{Act, Screen};
 use crate::{markdown, ui};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
+use rma_collab::ask::Ask;
 use rma_collab::bridge::Bridge;
 use rma_collab::command::{self, mode_name, Command, Filter};
 use rma_collab::context::{
     notes_start, parse_reply, Context as Shared, Entry, Note, TaskState, Topic,
 };
 use rma_collab::engine::{self, Engine, Event};
-use rma_collab::message::{Kind, Message, USER};
+use rma_collab::message::{Kind, Message, FUSION, USER};
 use rma_collab::privacy::printable;
 use rma_collab::prompt::Task;
 use rma_collab::store::{self, RunStatus, Store};
@@ -21,8 +24,9 @@ use std::collections::VecDeque;
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Args, Clone, Default)]
 pub struct StartOpts {
@@ -150,6 +154,20 @@ pub enum ChatAction {
         #[arg(long)]
         yes: bool,
     },
+}
+
+/// `rma one`: fusion mode under a name to remember.
+pub fn one(mut opts: StartOpts, resume: Option<Option<String>>, text: &str) -> Result<i32> {
+    opts.mode = Some("fusion".into());
+    if text.is_empty() {
+        return run(None, opts, resume);
+    }
+    let cfg = Config::load()?.collaboration;
+    let (s, cfg) = match resume {
+        Some(id) => reopen(id.as_deref(), cfg, &opts)?,
+        None => start(cfg, &opts)?,
+    };
+    one_shot(s, cfg, text, false, &opts.allow, None)
 }
 
 fn root() -> PathBuf {
@@ -509,6 +527,7 @@ fn disclose(e: &Engine) -> Result<()> {
 enum In {
     Line(String),
     Eof,
+    Term(crossterm::event::Event),
     Event(Event),
     Idle(Result<()>),
 }
@@ -628,7 +647,7 @@ fn one_shot(
                 eprintln!("{}", ui::dim(&format!("conversation {}", e.store.id())));
                 return Ok(code);
             }
-            In::Line(_) | In::Eof => {}
+            In::Line(_) | In::Eof | In::Term(_) => {}
         }
     }
 }
@@ -646,6 +665,16 @@ fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i
         ui::dim(&format!("{} · /help for commands", e.store.id()))
     );
     disclose(&e)?;
+    if tty {
+        println!(
+            "{}",
+            ui::dim(if e.store.meta()?.mode == CollabMode::Fusion {
+                "Say what you want: questions get one answer, work gets done."
+            } else {
+                "Plain text: they talk it over. /team <goal>: they do the work. Or `rma one`: a single voice."
+            })
+        );
+    }
     let old = e.store.messages()?;
     if !old.is_empty() {
         println!(
@@ -656,8 +685,20 @@ fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i
             print_message(m);
         }
     }
+    let mut screen = Screen::open()?;
+    let boxed = screen.is_some();
+    e.control.asking.store(boxed, Ordering::SeqCst);
+    let mut asks: VecDeque<Ask> = VecDeque::new();
+    let mut quiet = Quiet::default();
     let input = tx.clone();
     std::thread::spawn(move || {
+        if boxed {
+            while let Ok(ev) = crossterm::event::read() {
+                if input.send(In::Term(ev)).is_err() {
+                    return;
+                }
+            }
+        }
         for l in std::io::stdin().lock().lines() {
             let Ok(l) = l else { break };
             if input.send(In::Line(l)).is_err() {
@@ -668,27 +709,94 @@ fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i
     });
     let mut redirect = None;
     let mut busy = false;
+    let mut stopping = false;
     let mut eof = false;
     let mut waiting: VecDeque<String> = VecDeque::new();
-    prompt(&e, tty)?;
+    prompt(&e, &mut screen, false)?;
     loop {
-        match rx.recv()? {
-            In::Event(Event::Message(m)) => print_live(&m),
+        // The clocks of the agents at work go on.
+        let got = if busy && boxed {
+            rx.recv_timeout(Duration::from_secs(1))
+        } else {
+            rx.recv().map_err(Into::into)
+        };
+        let got = match got {
+            Ok(x) => x,
+            Err(RecvTimeoutError::Timeout) => {
+                prompt(&e, &mut screen, busy)?;
+                continue;
+            }
+            Err(x) => return Err(x.into()),
+        };
+        if let Some(s) = &mut screen {
+            s.hide()?;
+        }
+        match got {
+            In::Event(Event::Message(m)) => {
+                if !quiet.hides(&e, &Event::Message(m.clone())) {
+                    print_live(&m);
+                }
+            }
+            In::Event(Event::Ask(a)) => {
+                if asks.is_empty() {
+                    print_ask(&a);
+                }
+                asks.push_back(*a);
+            }
             In::Event(ev) => {
-                if let Some(l) = event_line(&ev) {
+                if let Event::Finished { agent, .. } | Event::Failed { agent, .. } = &ev {
+                    asks.retain(|a| &a.agent != agent);
+                }
+                let hidden = quiet.hides(&e, &ev);
+                if let Some(l) = on_screen(&mut screen, &ev).filter(|_| !hidden) {
                     println!("{l}");
                 }
             }
+            In::Term(ev) => match screen.as_mut().and_then(|s| s.on(ev)) {
+                Some(Act::Send(t)) => {
+                    for (i, l) in t.lines().enumerate() {
+                        let mark = if i == 0 { ">" } else { " " };
+                        println!("{} {}", ui::bold_cyan(mark), printable(l));
+                    }
+                    match asks.front().and_then(|a| Reply::parse(&t, a)) {
+                        Some(r) => {
+                            if let Some(a) = asks.pop_front() {
+                                reply(&e, &a, r)?;
+                            }
+                            // The answer may cover the others too.
+                            while let Some(a) = asks.pop_front() {
+                                if !e.permit(&a)? {
+                                    print_ask(&a);
+                                    asks.push_front(a);
+                                    break;
+                                }
+                            }
+                        }
+                        None => waiting.push_back(t),
+                    }
+                }
+                Some(Act::Interrupt) if busy && !stopping => {
+                    stopping = true;
+                    redirect = None;
+                    local(&e, Command::Stop)?;
+                }
+                Some(Act::Interrupt | Act::Quit) => waiting.push_back("/quit".into()),
+                Some(Act::Edited) | None => {}
+            },
             In::Idle(r) => {
-                busy = false;
+                (busy, stopping) = (false, false);
+                asks.clear();
+                if let Some(s) = &mut screen {
+                    s.idle();
+                }
                 if let Err(x) = r {
                     println!("{} {x:#}", ui::fail_mark());
                 }
                 if let Some(command) = redirect.take() {
                     busy = true;
                     launch(&e, command, &tx);
-                } else {
-                    prompt(&e, tty)?;
+                } else if !boxed {
+                    prompt(&e, &mut screen, busy)?;
                 }
             }
             In::Eof => eof = true,
@@ -706,6 +814,7 @@ fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i
                         e.control.cancel.store(true, Ordering::SeqCst);
                         while !matches!(rx.recv()?, In::Idle(_)) {}
                     }
+                    drop(screen);
                     farewell(&e);
                     return Ok(0);
                 }
@@ -720,7 +829,7 @@ fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i
                     println!(
                         "{}",
                         ui::dim(&format!(
-                            "{} noted: the agents see it on their next turn",
+                            "{} noted: read when the next turn begins. Ctrl+C stops the current one",
                             m.id
                         ))
                     )
@@ -760,9 +869,12 @@ fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i
             if let Err(x) = r {
                 println!("{} {x:#}", ui::fail_mark());
             }
-            if !busy {
-                prompt(&e, tty)?;
+            if !busy && !boxed {
+                prompt(&e, &mut screen, busy)?;
             }
+        }
+        if boxed {
+            prompt(&e, &mut screen, busy)?;
         }
         if eof && !busy && waiting.is_empty() {
             farewell(&e);
@@ -781,8 +893,146 @@ fn farewell(e: &Engine) {
     );
 }
 
-fn prompt(e: &Engine, tty: bool) -> Result<()> {
-    if tty {
+/// What the user says to a permission question.
+enum Reply {
+    Yes,
+    Always,
+    Everything,
+    No,
+}
+
+impl Reply {
+    fn parse(t: &str, a: &Ask) -> Option<Reply> {
+        Some(match t.trim().to_lowercase().as_str() {
+            "y" | "yes" | "s" | "sim" => Reply::Yes,
+            "a" | "always" | "sempre" if !a.rules().is_empty() => Reply::Always,
+            "all" | "tudo" => Reply::Everything,
+            "n" | "no" | "não" | "nao" => Reply::No,
+            _ => return None,
+        })
+    }
+}
+
+fn reply(e: &Engine, a: &Ask, r: Reply) -> Result<()> {
+    match r {
+        Reply::No => println!("{} not allowed", ui::fail_mark()),
+        Reply::Yes => println!("{} allowed once", ui::ok_mark()),
+        Reply::Always => {
+            for r in a.rules() {
+                e.allow(&r)?;
+            }
+            println!(
+                "{} allowed in this conversation: {}",
+                ui::ok_mark(),
+                printable(&a.rules().join(", "))
+            );
+        }
+        Reply::Everything => {
+            e.control.trusted.store(true, Ordering::SeqCst);
+            println!(
+                "{} everything Claude Code asks is allowed until you leave this chat",
+                ui::ok_mark()
+            );
+        }
+    }
+    a.answer(!matches!(r, Reply::No))
+}
+
+fn print_ask(a: &Ask) {
+    println!(
+        "\n{} {} wants to {}:\x07",
+        ui::yellow("?"),
+        ui::bold(&a.agent),
+        if a.tool == "Bash" { "run" } else { "use" }
+    );
+    // All of it: the end of a long command matters as much as its beginning.
+    for l in printable(&a.text()).lines() {
+        println!("  {l}");
+    }
+    let rules = a.rules();
+    let always = if rules.is_empty() {
+        String::new()
+    } else {
+        format!("a = always {} · ", printable(&rules.join(" ")))
+    };
+    println!(
+        "  {}",
+        ui::dim(&format!(
+            "type and Enter: y = yes · {always}all = everything, until you leave · n = no"
+        ))
+    );
+}
+
+/// `rma one` shows one voice: how the work goes behind it stays out of the way.
+#[derive(Default)]
+struct Quiet {
+    done: Option<usize>,
+}
+
+impl Quiet {
+    fn hides(&mut self, e: &Engine, ev: &Event) -> bool {
+        let one = e.store.meta().is_ok_and(|m| m.run.is_some_and(|r| r.one));
+        if !one {
+            return false;
+        }
+        match ev {
+            Event::Message(m) => m.sender != USER && m.sender != FUSION,
+            Event::Round { .. } | Event::Step { .. } | Event::Started { .. } => true,
+            Event::Finished { .. } => true,
+            // The board when it is made and when a task is through.
+            Event::Board(t) => {
+                let n = t.iter().filter(|x| !x.open).count();
+                self.done.replace(n) == Some(n) && n > 0
+            }
+            Event::Notice(n) => {
+                n.starts_with("goal reached")
+                    || n.contains(" changed: ")
+                    || n.starts_with("changed while")
+            }
+            _ => false,
+        }
+    }
+}
+
+/// With the box: a finished turn in one line, the steps of a running one in the panel.
+fn on_screen(screen: &mut Option<Screen>, ev: &Event) -> Option<String> {
+    let Some(s) = screen else {
+        return event_line(ev);
+    };
+    match ev {
+        Event::Started { agent } => s.started(agent),
+        Event::Activity { agent, text } => s.activity(agent, &printable(text).replace('\n', " ")),
+        Event::Finished { agent, usage, secs } => {
+            let did = s.finished(agent);
+            let did = if did.is_empty() {
+                did
+            } else {
+                format!(" · {did}")
+            };
+            return Some(ui::dim(&format!(
+                "{agent} answered in {}{did} · {} tokens in, {} out",
+                screen::took(Duration::from_secs(*secs)),
+                ui::human(usage.input),
+                ui::human(usage.output)
+            )));
+        }
+        Event::Failed { agent, .. } => {
+            s.finished(agent);
+            return event_line(ev);
+        }
+        ev => return event_line(ev),
+    }
+    None
+}
+
+/// Show where to write: the box, or `> ` in a terminal without it.
+fn prompt(e: &Engine, screen: &mut Option<Screen>, busy: bool) -> Result<()> {
+    if let Some(s) = screen {
+        s.busy = busy;
+        s.status = status(e)?.trim_matches(['─', ' ']).into();
+        return s.draw();
+    }
+    if std::io::stdin().is_terminal() {
         println!("{}", ui::dim(&status(e)?));
         print!("> ");
         std::io::stdout().flush()?;
@@ -1008,7 +1258,7 @@ fn show_markdown(md: &str) {
         return print!("{md}");
     }
     for l in markdown::render(&md, ui::width()) {
-        println!("{l}");
+        println!("{}", l.replacen(markdown::COPY, "    ", 1));
     }
 }
 
@@ -1115,18 +1365,27 @@ fn print_card(m: &Message) {
     }
     println!(
         "\n{edge} {}  {}",
-        name(&m.sender),
+        if m.sender == FUSION {
+            ui::bold("RMA")
+        } else {
+            name(&m.sender)
+        },
         ui::dim(&info.join(" · "))
     );
     let (prose, notes) = parse_reply(&m.content);
     for l in markdown::render(&printable(&prose), ui::width() - 2) {
-        println!("{edge} {l}");
+        if l.contains(markdown::COPY) {
+            println!("{}", l.replacen(markdown::COPY, "    ", 1));
+        } else {
+            println!("{edge} {l}");
+        }
     }
     let notes: Vec<_> = notes.iter().filter_map(note_line).collect();
     if m.sender != USER && !notes.is_empty() {
         println!("{edge}");
         for (mark, text) in notes {
             for (i, l) in markdown::render(&text, ui::width() - 4).iter().enumerate() {
+                let l = l.replacen(markdown::COPY, "", 1);
                 println!("{edge} {}{l}", if i == 0 { &mark } else { "  " });
             }
         }
@@ -1135,7 +1394,9 @@ fn print_card(m: &Message) {
 
 /// As the conversation goes: what lies behind a fused answer waits in /history.
 fn print_live(m: &Message) {
-    if m.kind != Kind::Draft {
+    let (prose, notes) = parse_reply(&m.content);
+    let empty = prose.trim().is_empty() && notes.iter().all(|n| note_line(n).is_none());
+    if m.kind != Kind::Draft && !empty {
         print_message(m);
     }
 }
@@ -1217,6 +1478,7 @@ fn event_line(e: &Event) -> Option<String> {
             ui::bold("prompt ready"),
             path.display()
         ),
+        Event::Ask(a) => format!("{} asks to use {}", a.agent, printable(&a.text())),
         Event::Notice(n) => ui::dim(n),
     })
 }

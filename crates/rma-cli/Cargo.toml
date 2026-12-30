@@ -40,11 +40,15 @@ rma-mcp.workspace = true
 rma-proxy.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+crossterm.workspace = true
 pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 terminal_size.workspace = true
 unicode-width.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -697,6 +697,8 @@ mod processes {
         Turn {
             allow: vec![],
             read_only: false,
+            asks: None,
+            network: false,
             system: "SYS".into(),
             prompt: "PROMPT".into(),
             session: None,
@@ -933,14 +935,14 @@ fn a_blocked_task_goes_round_and_then_to_the_user() {
     let (a, b) = (make("claude"), make("codex"));
     let e = engine(d.path(), cfg(), &[&a, &b]);
     e.discuss(CollabMode::Team, "Q", false).unwrap();
-    assert_eq!(turns(&e)[2..], ["claude:work", "codex:work"]);
+    assert_eq!(turns(&e)[1..], ["claude:work", "codex:work"]);
     assert_eq!(status(&e), RunStatus::Paused);
     // Plain text answers the team instead of starting another goal.
     free.store(true, Ordering::SeqCst);
     e.discuss(CollabMode::Team, "USE-THIS-ONE", false).unwrap();
     assert_eq!(status(&e), RunStatus::Done);
     assert_eq!(e.store.meta().unwrap().runs, 1);
-    assert!(b.prompt(3).contains("USE-THIS-ONE"));
+    assert!(b.prompt(2).contains("USE-THIS-ONE"));
 }
 
 #[test]
@@ -1168,4 +1170,286 @@ fn a_stopped_fusion_goes_on_with_the_answers_it_has() {
     e.resume().unwrap();
     assert_eq!((status(&e), fused(&e).len()), (RunStatus::Done, 1));
     assert_eq!(a.turns() + b.turns(), 4, "only the judge ran again");
+}
+
+// ---------------------------------------------------------------- parallel team work
+
+/// Two agents that note when each turn on a task begins and ends.
+type Log = Arc<Mutex<Vec<String>>>;
+
+fn timed(name: &'static str, plan: &'static str, log: &Log, slow: &'static str) -> Arc<Mock> {
+    let log = log.clone();
+    member(
+        name,
+        Box::new(move |kind, ids| {
+            if kind == "plan" {
+                return Ok(plan.into());
+            }
+            if kind == "work" || kind == "review" {
+                log.lock().unwrap().push(format!("+{name} {kind} {ids}"));
+                let ms = if format!("{kind} {ids}") == slow {
+                    600
+                } else {
+                    60
+                };
+                std::thread::sleep(Duration::from_millis(ms));
+                log.lock().unwrap().push(format!("-{name} {kind} {ids}"));
+            }
+            routine(kind, ids)
+        }),
+    )
+}
+
+/// Most turns going on at once, and whether one agent ever had two.
+fn overlap(log: &Log) -> (usize, bool) {
+    let (mut now, mut most, mut twice) = (vec![], 0, false);
+    for l in log.lock().unwrap().iter() {
+        let who = l[1..].split(' ').next().unwrap().to_string();
+        if l.starts_with('+') {
+            twice |= now.contains(&who);
+            now.push(who);
+        } else {
+            now.retain(|w| *w != who);
+        }
+        most = most.max(now.len());
+    }
+    (most, twice)
+}
+
+const SPLIT: &str = "task @claude: [parallel] A\ntask @codex: [parallel] B\n\
+                     task @codex: [parallel] C\ntask @claude: join them";
+
+#[test]
+fn independent_tasks_are_done_at_the_same_time() {
+    let d = tempfile::tempdir().unwrap();
+    let log = Log::default();
+    let a = timed("claude", SPLIT, &log, "work c1");
+    let b = timed("codex", SPLIT, &log, "");
+    let e = engine(d.path(), cfg(), &[&a, &b]);
+    e.team("GOAL").unwrap();
+    assert_eq!(status(&e), RunStatus::Done);
+    assert!(e.board().unwrap().iter().all(|t| !t.open));
+    assert_eq!(overlap(&log), (2, false), "{:?}", log.lock().unwrap());
+    let l = log.lock().unwrap().clone();
+    let at = |s: &str| l.iter().position(|x| x == s).unwrap();
+    // codex did not wait for claude's long first task to begin its second one.
+    assert!(at("+codex work c3") < at("-claude work c1"), "{l:?}");
+    // The task without the mark waits for the others, reviews included.
+    let join = at("+claude work c4");
+    assert!(
+        (1..=3).all(|c| l[..join]
+            .iter()
+            .any(|x| x.starts_with('-') && x.contains(&format!("review c{c}")))
+            || l[..join].iter().any(|x| x.starts_with('-')
+                && x.contains("review")
+                && x.contains(&format!("c{c}")))),
+        "{l:?}"
+    );
+    // Turn numbers stay unique.
+    let mut rounds: Vec<_> = e
+        .store
+        .messages()
+        .unwrap()
+        .iter()
+        .filter(|m| m.sender != "user")
+        .map(|m| m.round)
+        .collect();
+    let n = rounds.len();
+    rounds.sort_unstable();
+    rounds.dedup();
+    assert_eq!(rounds.len(), n);
+}
+
+#[test]
+fn work_stays_one_at_a_time_without_the_mark_or_with_parallel_off() {
+    for (plan, parallel) in [("task @claude: A\ntask @codex: B", true), (SPLIT, false)] {
+        let d = tempfile::tempdir().unwrap();
+        let log = Log::default();
+        let (a, b) = (
+            timed("claude", plan, &log, ""),
+            timed("codex", plan, &log, ""),
+        );
+        let mut c = cfg();
+        c.parallel = parallel;
+        let e = engine(d.path(), c, &[&a, &b]);
+        e.team("GOAL").unwrap();
+        assert_eq!(status(&e), RunStatus::Done);
+        assert_eq!(overlap(&log), (1, false));
+    }
+}
+
+#[test]
+fn an_agent_that_fails_beside_another_loses_only_its_own_work() {
+    let d = tempfile::tempdir().unwrap();
+    let log = Log::default();
+    let a = timed("claude", SPLIT, &log, "work c1");
+    let b = member(
+        "codex",
+        Box::new(|kind, ids| match kind {
+            "work" => Err(AdapterError::Failed("limit".into())),
+            k => routine(k, ids),
+        }),
+    );
+    let e = engine(d.path(), cfg(), &[&a, &b]);
+    e.team("GOAL").unwrap();
+    assert_eq!(status(&e), RunStatus::Done);
+    let done = e.store.messages().unwrap();
+    assert_eq!(
+        done.iter()
+            .filter(|m| m.kind == Kind::Work && m.sender == "claude")
+            .count(),
+        4
+    );
+}
+
+#[test]
+fn stopping_parallel_work_stops_all_and_resumes() {
+    let d = tempfile::tempdir().unwrap();
+    let slot: Arc<Mutex<Option<Arc<Engine>>>> = Arc::default();
+    let make = |n| {
+        let slot = slot.clone();
+        member(
+            n,
+            Box::new(move |kind, ids| {
+                if kind == "plan" {
+                    return Ok(SPLIT.into());
+                }
+                if kind == "work" {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if let Some(e) = slot.lock().unwrap().take() {
+                        e.control.cancel.store(true, Ordering::SeqCst);
+                    }
+                }
+                routine(kind, ids)
+            }),
+        )
+    };
+    let (a, b) = (make("claude"), make("codex"));
+    let e = Arc::new(engine(d.path(), cfg(), &[&a, &b]));
+    *slot.lock().unwrap() = Some(e.clone());
+    e.team("GOAL").unwrap();
+    assert_eq!(status(&e), RunStatus::Stopped);
+    e.resume().unwrap();
+    assert_eq!(status(&e), RunStatus::Done);
+}
+
+#[test]
+fn a_goal_of_one_task_takes_four_turns() {
+    let d = tempfile::tempdir().unwrap();
+    let make = |n| {
+        member(
+            n,
+            Box::new(|kind, ids| match kind {
+                "plan" => Ok("task @claude: all of it".into()),
+                k => routine(k, ids),
+            }),
+        )
+    };
+    let (a, b) = (make("claude"), make("codex"));
+    let e = engine(d.path(), cfg(), &[&a, &b]);
+    e.team("GOAL").unwrap();
+    assert_eq!(status(&e), RunStatus::Done);
+    assert_eq!(turns(&e).len(), 4, "{:?}", turns(&e));
+}
+
+// ---------------------------------------------------------------- one agent made of two
+
+/// Thinks, judges and works; `judge` writes the answer or the tasks.
+fn half(name: &'static str, think: &'static str, judge: &'static str) -> Arc<Mock> {
+    let mut m = Mock::new(name, move |_, t, _| {
+        let p = &t.prompt;
+        Ok(if p.contains("<answer id=") {
+            assert!(t.read_only);
+            judge.into()
+        } else if p.contains("the user gets one answer made of both") {
+            assert!(t.read_only);
+            think.into()
+        } else {
+            assert!(!t.read_only, "{p}");
+            let ids = |a: &str, b: &str| {
+                let rest = p.split_once(a).unwrap().1;
+                rest.split_once(b).unwrap().0.to_string()
+            };
+            if p.contains("Every task is approved") {
+                assert!(p.contains("write it as one assistant"));
+                "REPORT\n<notes>\nachieved\n</notes>".into()
+            } else if p.contains("\n\nReview ") {
+                format!(
+                    "ok\n<notes>\napprove {}: x\n</notes>",
+                    ids("\n\nReview ", ", done by")
+                )
+            } else {
+                format!(
+                    "did\n<notes>\nfinished {}: x\n</notes>",
+                    ids("\n\nDo ", " now, completely")
+                )
+            }
+        })
+    });
+    Arc::get_mut(&mut m).unwrap().works = true;
+    m
+}
+
+#[test]
+fn one_agent_thinks_works_and_reports_with_one_voice() {
+    let d = tempfile::tempdir().unwrap();
+    let judge = "WILL-DO\n<notes>\ntask @claude: [parallel] A\ntask @codex: [parallel] B\n</notes>";
+    let (a, b) = (half("claude", "IDEA", judge), half("codex", "IDEA", judge));
+    let e = engine(d.path(), cfg(), &[&a, &b]);
+    e.discuss(CollabMode::Fusion, "MAKE-IT", false).unwrap();
+    assert_eq!(status(&e), RunStatus::Done);
+    let said: Vec<_> = fused(&e).iter().map(|m| m.content.clone()).collect();
+    assert_eq!(said, ["WILL-DO", "REPORT"]);
+    // Two thoughts, a judge, two pieces of work, two reviews, one check.
+    assert_eq!(a.turns() + b.turns(), 8);
+    let ms = e.store.messages().unwrap();
+    for who in ["claude", "codex"] {
+        assert!(ms.iter().any(|m| m.sender == who && m.kind == Kind::Work));
+    }
+    // A question afterwards is answered; no old task comes back.
+    e.discuss(CollabMode::Fusion, "AGAIN", false).unwrap();
+    assert!(e.board().unwrap().iter().all(|t| !t.open));
+}
+
+#[test]
+fn trivial_messages_need_no_judge_and_think_never_works() {
+    let d = tempfile::tempdir().unwrap();
+    let hi = "HELLO\n<notes>\nsimple\n</notes>";
+    let task = "PLAN\n<notes>\ntask @claude: A\n</notes>";
+    let (a, b) = (half("claude", hi, task), half("codex", hi, task));
+    let e = engine(d.path(), cfg(), &[&a, &b]);
+    e.discuss(CollabMode::Fusion, "hi", false).unwrap();
+    assert_eq!(
+        (a.turns() + b.turns(), &*fused(&e)[0].content),
+        (2, "HELLO")
+    );
+
+    let d = tempfile::tempdir().unwrap();
+    let make = |n| {
+        Mock::new(n, |_, t, _| {
+            assert!(t.read_only);
+            Ok("X\n<notes>\ntask @claude: A\n</notes>".into())
+        })
+    };
+    let (a, b) = (make("claude"), make("codex"));
+    let e = engine(d.path(), cfg(), &[&a, &b]);
+    e.fuse("Q").unwrap();
+    assert!(e.board().unwrap().is_empty() && status(&e) == RunStatus::Done);
+}
+
+#[test]
+fn a_discussion_ends_when_only_the_user_can_go_on() {
+    let d = tempfile::tempdir().unwrap();
+    let a = Mock::new("claude", |_, _, _| {
+        Ok("plug it in\n<notes>\nquestion @user: is it on?\n</notes>".into())
+    });
+    let b = Mock::new(
+        "codex",
+        |_, _, _| Ok("same\n<notes>\ndone\n</notes>".into()),
+    );
+    let mut c = cfg();
+    c.max_rounds = 8;
+    let e = engine(d.path(), c, &[&a, &b]);
+    e.discuss(CollabMode::Collaborative, "Q", false).unwrap();
+    assert_eq!((a.turns(), b.turns()), (2, 2));
 }

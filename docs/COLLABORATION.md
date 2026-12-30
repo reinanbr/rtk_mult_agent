@@ -134,7 +134,9 @@ billing and model limits are controlled by each provider.
 3. When no task is open, two agents check the whole goal. What is missing becomes a new
    task; the goal is reached when both say so, and the last one writes the report.
 
-The agents take turns because they share the same files. Write at any time: the next turn
+Tasks the plan marks `[parallel]` (different files, no need of each other's result) are done at
+the same time, one per agent, reviews included; the others one after the other, because the
+agents share the same files. `parallel = false` turns this off. Write at any time: the next turn
 sees it, and the final check covers it. `/tasks` shows the board, `/pause`, `/stop` and
 `/resume` work as usual, also after a crash. The team stops and asks when every agent is
 blocked on a task, after three turns without progress, or after `team_max_turns` (60;
@@ -153,10 +155,30 @@ inside the project.
 
 Every turn is a full agent run, so a goal costs several times what one agent alone would.
 
-### Fusion mode
+### One agent made of all: `rma one`
 
-`/think QUESTION` (or `--mode fusion`, where every message works this way) gives one
-answer made of what all agents think:
+`rma one` (the same as `rma chat --mode fusion`) shows a single voice. A question is answered as
+with `/think` below. If the message asks for work, the agent that would write the answer
+writes the tasks instead, from what all of them proposed; then the team does them as above,
+without the separate plan and plan review, with one final check whose report is the answer.
+A greeting or thanks takes one round. `/history` shows everything behind it, `/tasks` the board.
+
+### Permission questions
+
+In a terminal, a call Claude Code may not make by your rules is put to you in the chat, with
+the whole command: `y` once, `a` always for the programs shown (it adds `/allow` rules to this
+conversation), `all` everything until you leave the chat, `n` no. Your deny rules win and are not
+asked about. Shells, `sudo`, `rm`, `xargs` and commands with `$(…)` can't be allowed for good.
+Without an answer for ten minutes the agent goes on without the call. Outside a terminal
+(`rma chat send`, MCP) nobody can be asked and such calls are refused.
+
+Codex never asks: its sandbox decides. It writes only in the project and has no network or local
+ports. `/allow network` lifts the second limit for the conversation; its commands can then also
+send data out.
+
+### Fusion: `/think`
+
+`/think QUESTION` gives one answer made of what all agents think:
 
 1. The agents answer at the same time, without seeing each other's answer.
 2. One of them, in a new CLI session and without being told who wrote what, writes the

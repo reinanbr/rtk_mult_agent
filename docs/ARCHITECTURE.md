@@ -311,6 +311,13 @@ this way:
   Agents move the board only with notes, and only as their turn allows: `finished` in a
   work turn, `approve`/`rework` in a review turn for the tasks under review, `achieved` in
   a check. A turn without a verdict counts as no progress.
+- **Screen** (`rma-cli/src/chat/screen.rs`): raw input with output processing left on, so the
+  rest of the chat prints as usual; the panel is erased before and redrawn after each print,
+  all from one thread.
+- **Permission questions** (`ask.rs`): `claude --permission-prompt-tool` calls `rma mcp --ask DIR`,
+  which exchanges files with the chat in the conversation's private directory.
+- **Parallel team work** (`engine/team.rs`): one thread per turn; the scheduler alone moves the
+  board, and gives a free agent the next piece of the leading `[parallel]` tasks.
 - **Fusion mode** (`engine/fusion.rs`): drafts and criticism are `Kind::Draft` messages
   addressed to nobody, and their notes are not filed, so no agent leans on another's draft.
   The judge runs outside its conversation session.

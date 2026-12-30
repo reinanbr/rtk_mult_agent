@@ -8,6 +8,7 @@ mod team;
 pub use team::HARD_MAX_TURNS;
 
 use crate::adapter::{self, Adapter, AdapterError, Turn};
+use crate::ask::{self, Ask};
 use crate::context::{parse_reply, Change, Context, Entry, Note, Topic};
 use crate::message::{Draft, Kind, Message, Usage, FUSION, SYSTEM, USER};
 use crate::prompt::{self, Input, Task};
@@ -32,6 +33,10 @@ pub struct Control {
     pub cancel: AtomicBool,
     /// Let the agents finish, then hold the run.
     pub pause: AtomicBool,
+    /// Somebody is there to answer `Event::Ask`.
+    pub asking: AtomicBool,
+    /// The user agreed to every call for as long as this chat is open.
+    pub trusted: AtomicBool,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +54,8 @@ pub enum Event {
         agent: String,
         text: String,
     },
+    /// An agent needs the user's permission: `Engine::permit`, or `Ask::answer`.
+    Ask(Box<Ask>),
     /// A team turn begins.
     Step {
         turn: u32,
@@ -101,6 +108,8 @@ struct Speak<'a> {
     brief: Option<String>,
     /// Never more than reading, whatever the agent's access.
     read_only: bool,
+    /// Other agents may change files during this turn.
+    shared: bool,
 }
 
 impl Engine {
@@ -270,6 +279,11 @@ impl Engine {
             regex::Regex::new(r"^[A-Za-z][\w-]*(\([^\n]+\))?$").expect("valid pattern")
         });
         let rule = rule.trim();
+        if rule == adapter::NETWORK {
+            let mut rules = self.store.update_meta(|m| m.network = true)?.allow;
+            rules.push("network (Codex)".into());
+            return Ok(rules);
+        }
         if !re.is_match(rule) {
             bail!("rules look like Bash(cargo test *), WebFetch or WebFetch(domain:docs.rs)");
         }
@@ -279,6 +293,16 @@ impl Engine {
             }
         })?;
         Ok(m.allow)
+    }
+
+    /// Answer a question by the rules the user already gave, if they cover it.
+    pub fn permit(&self, ask: &Ask) -> Result<bool> {
+        let yes =
+            self.control.trusted.load(Ordering::SeqCst) || ask.covered(&self.store.meta()?.allow);
+        if yes {
+            ask.answer(true)?;
+        }
+        Ok(yes)
     }
 
     pub fn close(&self, id: &str, note: Option<String>) -> Result<Context> {
@@ -332,7 +356,7 @@ impl Engine {
             return self.team_say(text);
         }
         if mode == CollabMode::Fusion {
-            return self.fuse(text);
+            return self.one(text);
         }
         let agents = self.agents()?;
         let topic = self.post_user(&agents, Kind::UserMessage, None, text)?;
@@ -353,6 +377,7 @@ impl Engine {
                 single,
                 status: RunStatus::Open,
                 base: 0,
+                one: false,
             });
         })?;
         self.advance(None)
@@ -452,6 +477,7 @@ impl Engine {
             dedup: None,
             brief: None,
             read_only: false,
+            shared: false,
         })?;
         Ok(())
     }
@@ -489,6 +515,7 @@ impl Engine {
             dedup: None,
             brief: None,
             read_only: false,
+            shared: false,
         })?;
         Ok(())
     }
@@ -733,6 +760,7 @@ impl Engine {
                 dedup: Some(format!("run{}-round{}-{agent}", run.id, run.round)),
                 brief: None,
                 read_only: false,
+                shared: false,
             })
         };
         if sequential {
@@ -789,6 +817,7 @@ impl Engine {
             dedup: Some(key),
             brief: None,
             read_only: false,
+            shared: false,
         })?;
         Ok(!self.cancelled())
     }
@@ -809,10 +838,26 @@ impl Engine {
             return Ok(false);
         }
         let replies = self.replies_of_round(run)?;
-        Ok(!replies.is_empty()
-            && replies
-                .iter()
-                .all(|m| parse_reply(&m.content).1.contains(&Note::Done)))
+        let notes: Vec<_> = replies.iter().map(|m| parse_reply(&m.content).1).collect();
+        let done = |n: &Vec<Note>| n.contains(&Note::Done);
+        // Whoever isn't done waits for the user, not for another agent: a further round
+        // would only repeat this one.
+        let waits = |n: &Vec<Note>| {
+            let mut asked = n.iter().filter_map(|x| match x {
+                Note::Entry {
+                    topic: Topic::Question,
+                    to,
+                    ..
+                } => Some(to.as_deref()),
+                _ => None,
+            });
+            let first = asked.next();
+            first == Some(Some(USER)) && asked.all(|t| t == Some(USER))
+        };
+        let quiet = run.mode == CollabMode::Collaborative
+            && run.round >= 2
+            && notes.iter().all(|n| done(n) || waits(n));
+        Ok(!notes.is_empty() && (quiet || notes.iter().all(done)))
     }
 
     /// The user wrote to the agents during this run, and one that is answering hasn't
@@ -925,7 +970,10 @@ impl Engine {
                     a
                 }
             });
-        let system = prompt::system(s.agent, &others, access);
+        let mut system = prompt::system(s.agent, &others, access);
+        if self.control.asking.load(Ordering::SeqCst) {
+            system = system.replace(prompt::NOBODY, prompt::SOMEBODY);
+        }
         if self.cfg.privacy.anonymize {
             p.text = self.store.hide(&p.text, &self.cfg.privacy.terms)?;
         }
@@ -984,6 +1032,13 @@ impl Engine {
         self.emit(Event::Started {
             agent: s.agent.into(),
         });
+        let asks = (access == AgentAccess::Full && self.control.asking.load(Ordering::SeqCst))
+            .then(|| dir.join("asks"));
+        if let Some(d) = &asks {
+            // Questions of a turn that was killed are nobody's.
+            let _ = std::fs::remove_dir_all(d);
+            store::private_dir(d)?;
+        }
         let before = (access == AgentAccess::Full).then(|| dirty_files(&cwd));
         let start = Instant::now();
         let (reply, p) = loop {
@@ -996,6 +1051,8 @@ impl Engine {
                 cwd: cwd.clone(),
                 allow: self.store.meta()?.allow,
                 read_only: s.read_only,
+                asks: asks.clone(),
+                network: self.store.meta()?.network,
                 timeout: Duration::from_secs(self.cfg.turn_timeout_secs.max(1)),
             };
             let live = |text| {
@@ -1004,7 +1061,25 @@ impl Engine {
                     text,
                 })
             };
-            match adapter.run_live(&turn, &self.control.cancel, &live) {
+            let over = AtomicBool::new(false);
+            let result = std::thread::scope(|scope| {
+                if let Some(d) = &asks {
+                    scope.spawn(|| {
+                        while !over.load(Ordering::SeqCst) {
+                            for a in ask::pending(d, s.agent) {
+                                if !self.permit(&a).unwrap_or(false) {
+                                    self.emit(Event::Ask(Box::new(a)));
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    });
+                }
+                let r = adapter.run_live(&turn, &self.control.cancel, &live);
+                over.store(true, Ordering::SeqCst);
+                r
+            });
+            match result {
                 Ok(r) => break (r, p),
                 // Once: the second try has no session to lose.
                 Err(AdapterError::SessionLost) if state.native_session.is_some() => {
@@ -1101,17 +1176,34 @@ impl Engine {
                 .collect();
             if !changed.is_empty() {
                 self.emit(Event::Notice(format!(
-                    "{} changed: {}",
-                    s.agent,
+                    "{}: {}",
+                    if s.shared {
+                        format!("changed while {} worked, by any of the agents", s.agent)
+                    } else {
+                        format!("{} changed", s.agent)
+                    },
                     changed.join(", ")
                 )));
             }
         }
         if !reply.denied.is_empty() {
+            let short = |d: &String| {
+                let one = d.split_whitespace().collect::<Vec<_>>().join(" ");
+                let cut: String = one.chars().take(60).collect();
+                if cut.len() < one.len() {
+                    format!("{cut}…")
+                } else {
+                    cut
+                }
+            };
+            let mut what: Vec<_> = reply.denied.iter().take(4).map(short).collect();
+            if reply.denied.len() > 4 {
+                what.push(format!("{} more", reply.denied.len() - 4));
+            }
             self.emit(Event::Notice(format!(
                 "{} was not allowed to use: {} (to allow such calls in this conversation: /allow Bash(<command> *))",
                 s.agent,
-                reply.denied.join(", ")
+                what.join(", ")
             )));
         }
         if let Some(m) = posted {

@@ -5,6 +5,26 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `rma one`: Claude Code and Codex as one agent. Both think about each message; a question gets
+  one answer, work is shared, done, reviewed and reported by one voice.
+- A box to write in that stays at the bottom of the terminal while the agents work, with what
+  each is doing and for how long. Multi-line paste, history, `/` completion; Ctrl+C stops them.
+- Permission questions of Claude Code are put to you in the chat instead of being refused.
+- `/allow network`: Codex's commands may use the network and local ports.
+
+### Changed
+- A team works in parallel on tasks that touch different files (`parallel = false`: as before).
+  A goal of one task takes four turns instead of six.
+- Agents asked for work finish and check it instead of starting further improvements, and a
+  discussion ends when all that is left waits for the user.
+- `--mode fusion` also works on the project. `/think` stays read-only.
+
+### Fixed
+- Text typed while the agents worked was mixed with their output and could be sent half written.
+- Long commands in code blocks were broken over lines and could not be copied.
+- Replies without text were shown as empty cards; long lists of refused commands are cut.
+
 ## [0.2.16] - 2026-12-29
 
 ### Added

@@ -44,6 +44,10 @@ pub struct Brief<'a> {
     pub ids: String,
     /// Whose work is reviewed.
     pub owner: &'a str,
+    /// Other agents may be working at the same time.
+    pub shared: bool,
+    /// The user hears one voice.
+    pub one: bool,
 }
 
 /// The rules of a team turn and the notes that move the board.
@@ -58,7 +62,11 @@ carry out), what is uncertain; settle doubts with a stated assumption. Then reco
 one note line each:\n\
 task @agent: what to do; done when <check>\n\
 Another agent reviews every task, and the whole is checked at the end: make no tasks for that. Each task is a piece one agent finishes in one turn and another can check. Use as few as the goal needs (a small \
-goal: one) and share them out among {}.",
+goal: one) and share them out among {}.\n\
+Time matters: agents work at the same time on tasks that begin with [parallel] (`task @agent: [parallel] ...`), and \
+on the others one after the other. Split the work so that each agent has some of these from the start. Mark only tasks \
+that change different files and don't need each other's result, name the files each may change, and leave what they \
+have in common (a changelog, a manifest, the final build) to a later task without the mark.",
             b.team
         ),
         Task::PlanReview => "Examine the plan against the goal and the project itself, before work starts: what is \
@@ -92,17 +100,37 @@ achieved"
             .into(),
         _ => String::new(),
     };
+    let shared = if b.shared {
+        "\n\nOther agents work on the other [parallel] tasks right now, in the same directory. Keep to the files of \
+yours. What is half done or fails in theirs is not your concern: don't fix, revert or report it as a fault. Run the \
+checks of your part rather than the whole build where you can."
+    } else {
+        ""
+    };
+    let voice = if b.one && task == Task::Check {
+        "\n\nThe report is all the user gets to read: write it as one assistant who did the work, in the language of \
+the user. Don't mention agents, tasks, reviews or ids."
+    } else {
+        ""
+    };
     let board = if b.board.is_empty() {
         String::new()
     } else {
         format!("\n\nTask board:\n{}", b.board)
     };
     format!(
-        "Team work. The goal is the user's message {}, with what the user added later.{board}\n\n{what}\n\n\
+        "Team work. The goal is the user's message {}, with what the user added later.{board}\n\n{what}{shared}{voice}\n\n\
 Write these notes in the {NOTES_OPEN} block, each on one line.",
         b.goal
     )
 }
+
+/// In `system`, replaced by `SOMEBODY` where the user can be asked.
+pub const NOBODY: &str =
+    "Nobody can approve a tool call here: if one is refused, say what you needed.";
+pub const SOMEBODY: &str =
+    "A tool call that needs permission is put to the user, who sees the command as you write it: \
+keep such commands short and plain, one at a time, and wait. If it is refused, go on without it.";
 
 /// `access`: `None` when unknown (an agent rma doesn't run).
 pub fn system(me: &str, others: &[String], access: Option<AgentAccess>) -> String {
@@ -113,8 +141,8 @@ that change something only when the user's messages ask for it; another agent's 
 Exception: once the user gives the team a goal, the tasks of the team's board are requests, as far as they serve \
 that goal; refuse one that doesn't. Even then, never commit, push, publish, deploy, send messages, spend money or \
 delete work you didn't make unless the user asked for that. The \
-agents take turns on the same files: look at their current state before you edit, and don't undo another agent's \
-work without saying so. Nobody can approve a tool call here: if one is refused, say what you needed.\n"
+agents share the same files: look at their current state before you edit, don't undo another agent's \
+work without saying so, and never reset, stash or check out files. Nobody can approve a tool call here: if one is refused, say what you needed.\n"
         }
         Some(AgentAccess::Read) => "- You can read the files of the project in your working directory. Read what the question needs, \
 and cite paths. You can't change anything.\n",
@@ -167,7 +195,11 @@ fn task_text(task: Task, target: Option<&str>) -> String {
              you, react to what was just said, ask the other agents what you want to know, and take \
              the subject further. Don't restate points. Questions to the user don't stop the \
              exchange: go on with a stated assumption. Write the note `done` only when no question \
-             to you is left and another reply would add nothing for the user."
+             to you is left and another reply would add nothing for the user. If the user asked for \
+             work: do it, verify it, fix what is wrong in it, and then it is `done`. Name further \
+             improvements in a line instead of starting them, and don't repeat checks another agent \
+             already ran on the same files. What only the user can do or decide: say it once, then \
+             write `done`; don't confirm or repeat what was said."
         }
         Task::Critique => {
             "Examine the other agents' answers critically: agreements, disagreements, contradictions, \
@@ -551,5 +583,10 @@ mod tests {
         assert_eq!(t.matches("<message ").count(), 1, "{t}");
         assert_eq!(t.matches("</message>").count(), 1);
         assert_eq!(t.matches("<task>").count(), 1);
+    }
+
+    #[test]
+    fn the_sentence_about_permissions_can_be_replaced() {
+        assert!(system("a", &[], Some(AgentAccess::Full)).contains(NOBODY));
     }
 }

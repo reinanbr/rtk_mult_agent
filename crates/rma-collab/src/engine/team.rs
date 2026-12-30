@@ -1,7 +1,8 @@
 //! Team mode: the agents work toward the user's goal. rma decides whose turn it is from
 //! what is on disk (the messages and the task board), so a run goes on after a stop or a
 //! crash: plan → plan review → each task done, then reviewed by another agent → the goal
-//! checked by two agents. One turn at a time, because they share the same files.
+//! checked by two agents. They share the same files, so only tasks the plan marks as
+//! independent are done at the same time.
 
 use super::{Engine, Event, Speak};
 use crate::context::{parse_reply, Change, Entry, Note, TaskState, Topic};
@@ -11,7 +12,9 @@ use crate::store::{Run, RunStatus};
 use anyhow::{bail, Result};
 use rma_core::config::{AgentAccess, CollabMode};
 use std::collections::BTreeSet;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 
 /// Turns a goal can get at a time, whatever the configuration says.
 pub const HARD_MAX_TURNS: u32 = 500;
@@ -22,7 +25,18 @@ const REWORKS_PER_OWNER: u32 = 3;
 /// Turns in a row that move nothing before the team stops to ask.
 const MAX_IDLE: u32 = 3;
 
-#[derive(Debug)]
+/// In the text of a task: it can be done while others with the mark are.
+const PARALLEL: &str = "[parallel]";
+
+/// A turn that is going on.
+struct Turned {
+    round: u32,
+    /// Of the shared context when it began.
+    version: usize,
+    step: Step,
+}
+
+#[derive(Debug, Clone)]
 struct Step {
     agent: String,
     task: Task,
@@ -76,6 +90,7 @@ impl Engine {
                 max_rounds: self.cfg.team_max_turns.clamp(1, HARD_MAX_TURNS),
                 single: false,
                 base,
+                one: false,
                 status: RunStatus::Open,
             });
         })?;
@@ -134,7 +149,7 @@ impl Engine {
     }
 
     /// Those that can change files.
-    fn workers(&self, agents: &[String], out: &BTreeSet<String>) -> Result<Vec<String>> {
+    pub(super) fn workers(&self, agents: &[String], out: &BTreeSet<String>) -> Result<Vec<String>> {
         let mut v = self.able(agents, out);
         let conf = self.cfg.resolved_agents()?;
         v.retain(|a| {
@@ -162,7 +177,7 @@ impl Engine {
         Ok(())
     }
 
-    fn team_run(&self, limit: Option<u32>) -> Result<()> {
+    pub(super) fn team_run(&self, limit: Option<u32>) -> Result<()> {
         let limit = limit.unwrap_or(if self.cfg.require_user_approval {
             1
         } else {
@@ -170,65 +185,177 @@ impl Engine {
         });
         let mut out = BTreeSet::new();
         let (mut idle, mut turns) = (0, 0);
-        loop {
+        let mut failed = None;
+        let mut running: Vec<Turned> = vec![];
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| loop {
             let run = self.current_run()?;
-            if self.cancelled() || self.control.pause.load(Ordering::SeqCst) {
-                return self.hold();
-            }
-            let step = match self.next(&run, &out)? {
-                Next::Do(s) => s,
-                Next::Done(by) => {
-                    self.update_run(|r| r.status = RunStatus::Done)?;
+            let stop =
+                failed.is_some() || self.cancelled() || self.control.pause.load(Ordering::SeqCst);
+            let mut step = None;
+            if running.is_empty() {
+                if let Some(e) = failed.take() {
+                    return Err(e);
+                }
+                if stop {
+                    return self.hold();
+                }
+                step = match self.next(&run, &out)? {
+                    Next::Do(s) => Some(s),
+                    Next::Done(by) => {
+                        if run.one {
+                            self.report(&run)?;
+                        }
+                        self.update_run(|r| r.status = RunStatus::Done)?;
+                        self.emit(Event::Notice(format!(
+                            "goal reached, checked by {} ({} turns)",
+                            by.join(" and "),
+                            run.round
+                        )));
+                        return Ok(());
+                    }
+                    Next::Stuck(why) => return self.wait_for_user(&why),
+                };
+                if idle >= MAX_IDLE {
+                    return self.wait_for_user(&format!(
+                        "{MAX_IDLE} turns without progress. Write what the team should do"
+                    ));
+                }
+                if run.round >= run.max_rounds {
+                    return self.wait_for_user(&format!(
+                        "{} turns used (team_max_turns): /resume for more",
+                        run.round
+                    ));
+                }
+                if turns >= limit {
                     self.emit(Event::Notice(format!(
-                        "goal reached, checked by {} ({} turns)",
-                        by.join(" and "),
+                        "turn {} done: /round for the next one, or write to steer the team",
                         run.round
                     )));
                     return Ok(());
                 }
-                Next::Stuck(why) => return self.wait_for_user(&why),
+            } else if !stop
+                && self.cfg.parallel
+                && idle < MAX_IDLE
+                && run.round < run.max_rounds
+                && turns < limit
+            {
+                match self.beside(&run, &out, &running) {
+                    Ok(s) => step = s,
+                    Err(e) => {
+                        failed = Some(e);
+                        continue;
+                    }
+                }
+            }
+            if let Some(step) = step {
+                let begun = self
+                    .update_run(|r| r.round += 1)
+                    .and_then(|run| Ok((run, self.store.context()?.version)));
+                let (run, version) = match begun {
+                    Ok(x) => x,
+                    Err(e) => {
+                        failed = Some(e);
+                        continue;
+                    }
+                };
+                turns += 1;
+                running.push(Turned {
+                    round: run.round,
+                    version,
+                    step: step.clone(),
+                });
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let r = catch_unwind(AssertUnwindSafe(|| self.team_turn(&run, &step)))
+                        .unwrap_or_else(|_| bail!("internal error in an agent's thread"));
+                    let _ = tx.send((run.round, r));
+                });
+                continue;
+            }
+            // Whoever finishes first gets the next piece of work at once.
+            let (round, result) = rx.recv()?;
+            let Some(i) = running.iter().position(|t| t.round == round) else {
+                continue;
             };
-            if idle >= MAX_IDLE {
-                return self.wait_for_user(&format!(
-                    "{MAX_IDLE} turns without progress. Write what the team should do"
-                ));
-            }
-            if run.round >= run.max_rounds {
-                return self.wait_for_user(&format!(
-                    "{} turns used (team_max_turns): /resume for more",
-                    run.round
-                ));
-            }
-            if turns >= limit {
-                self.emit(Event::Notice(format!(
-                    "turn {} done: /round for the next one, or write to steer the team",
-                    run.round
-                )));
-                return Ok(());
-            }
-            let run = self.update_run(|r| r.round += 1)?;
-            turns += 1;
-            let version = self.store.context()?.version;
-            match self.team_turn(&run, &step)? {
-                None if self.cancelled() => return self.hold(),
-                None => {
+            let Turned { step, version, .. } = running.swap_remove(i);
+            let applied = result.and_then(|m| {
+                let Some(m) = m else {
+                    return Ok(None);
+                };
+                let achieved = self.apply(&run, &step, &m, &out)?;
+                let moved = self.store.context()?.version != version;
+                // The plan's review may rightly change nothing.
+                Ok(Some(moved || achieved || step.task == Task::PlanReview))
+            });
+            match applied {
+                Err(e) => failed = Some(e),
+                Ok(None) if self.cancelled() => {}
+                Ok(None) => {
                     self.emit(Event::Notice(format!(
                         "{} is out for now: the others take over its work",
                         step.agent
                     )));
                     out.insert(step.agent);
-                    continue;
                 }
-                Some(m) => {
-                    let achieved = self.apply(&run, &step, &m, &out)?;
-                    let moved = self.store.context()?.version != version;
-                    // The plan's review may rightly change nothing.
-                    let fine = moved || achieved || step.task == Task::PlanReview;
+                Ok(Some(fine)) => {
                     idle = if fine { 0 } else { idle + 1 };
+                    self.emit(Event::Board(self.board().unwrap_or_default()));
                 }
             }
-            self.emit(Event::Board(self.board()?));
+        })
+    }
+
+    /// Open tasks that may be done at the same time: the leading ones marked so.
+    fn lane(&self) -> Result<Vec<Entry>> {
+        let mut v = self.board()?;
+        v.retain(|e| e.open);
+        let n = v.iter().take_while(|e| e.text.contains(PARALLEL)).count();
+        v.truncate(n);
+        Ok(v)
+    }
+
+    /// Something for a free agent to do while the others are at `running`.
+    fn beside(
+        &self,
+        run: &Run,
+        out: &BTreeSet<String>,
+        running: &[Turned],
+    ) -> Result<Option<Step>> {
+        let lane = self.lane()?;
+        let taken = |id: &String| running.iter().any(|t| t.step.ids.contains(id));
+        if running.iter().any(|t| {
+            t.step.ids.is_empty() || !t.step.ids.iter().all(|i| lane.iter().any(|e| &e.id == i))
+        }) {
+            return Ok(None);
         }
+        let able = self.able(&run.agents, out);
+        let workers = self.workers(&run.agents, out)?;
+        for a in &able {
+            if running.iter().any(|t| &t.step.agent == a) {
+                continue;
+            }
+            let free = |s: TaskState| lane.iter().filter(move |e| is(e, s) && !taken(&e.id));
+            let review = free(TaskState::Review).find(|e| after(&able, owner(e)) == *a);
+            let (task, ids, who) = if let Some(e) = review {
+                let same = free(TaskState::Review).filter(|x| x.to == e.to);
+                (Task::Review, same.map(|e| e.id.clone()).collect(), owner(e))
+            } else if let Some(e) = free(TaskState::Rework)
+                .chain(free(TaskState::Todo))
+                .find(|e| owner(e) == a && workers.contains(a))
+            {
+                (Task::Work, vec![e.id.clone()], owner(e))
+            } else {
+                continue;
+            };
+            return Ok(Some(Step {
+                agent: a.clone(),
+                task,
+                ids,
+                owner: who.into(),
+            }));
+        }
+        Ok(None)
     }
 
     fn wait_for_user(&self, why: &str) -> Result<()> {
@@ -259,14 +386,18 @@ impl Engine {
             .filter(|m| workers.contains(m))
             .unwrap_or(&workers[0]);
         let planners: Vec<_> = ms.iter().filter(|m| m.kind == Kind::Plan).collect();
+        let ctx = self.store.context()?;
+        // A goal of one task: its review is the examination, and one check is enough.
+        // So it is where the plan came out of everybody's thinking.
+        let planned = ctx.tasks(run.base).count();
+        let small = run.one || planned == 1;
         match planners[..] {
-            [] => return step(lead, Task::Plan, vec![]),
-            [p] if ms.len() == 1 && able.iter().any(|a| *a != p.sender) => {
+            [] if !run.one || planned == 0 => return step(lead, Task::Plan, vec![]),
+            [p] if ms.len() == 1 && !small && able.iter().any(|a| *a != p.sender) => {
                 return step(&after(&able, &p.sender), Task::PlanReview, vec![]);
             }
             _ => {}
         }
-        let ctx = self.store.context()?;
         let tasks: Vec<&Entry> = ctx.tasks(run.base).filter(|e| e.open).collect();
         // Review first: mistakes are cheapest before others build on them.
         if let Some(e) = tasks.iter().find(|e| is(e, TaskState::Review)) {
@@ -320,7 +451,7 @@ impl Engine {
         let mut order = able.clone();
         order.sort_by_key(|a| a == lead);
         order.retain(|a| !by.contains(a));
-        if by.len() >= able.len().min(2) || order.is_empty() {
+        if by.len() >= able.len().min(if small { 1 } else { 2 }) || order.is_empty() {
             by.reverse();
             return Ok(Next::Done(by));
         }
@@ -343,6 +474,11 @@ impl Engine {
             what,
         });
         let board = self.board()?;
+        let lane = self.lane()?;
+        let shared = self.cfg.parallel
+            && lane.len() > 1
+            && !s.ids.is_empty()
+            && s.ids.iter().all(|i| lane.iter().any(|e| &e.id == i));
         let team = self.workers(&run.agents, &BTreeSet::new())?;
         let brief = team_text(
             s.task,
@@ -352,6 +488,8 @@ impl Engine {
                 board: board.iter().map(|e| board_line(e, &s.ids)).collect(),
                 ids,
                 owner: &s.owner,
+                shared,
+                one: run.one,
             },
         );
         let key = format!("run{}-round{}-{}", run.id, run.round, s.agent);
@@ -367,12 +505,39 @@ impl Engine {
             dedup: Some(key.clone()),
             brief: Some(brief),
             read_only: false,
+            shared,
         })?;
         let ms = self.store.messages()?;
         Ok(ms
             .into_iter()
             .rev()
             .find(|m| ok && m.dedup_key.as_deref() == Some(&key)))
+    }
+
+    pub(super) fn add_task(
+        &self,
+        author: &str,
+        to: Option<&String>,
+        text: &str,
+        source: &str,
+        workers: &[String],
+    ) -> Result<()> {
+        let board = self.board()?;
+        if board.iter().filter(|e| e.open).count() >= MAX_OPEN_TASKS {
+            return Ok(());
+        }
+        let to = to
+            .filter(|t| workers.contains(t))
+            .unwrap_or_else(|| &workers[board.len() % workers.len()]);
+        self.store.change(Change::Add {
+            topic: Topic::Task,
+            author: author.into(),
+            text: text.into(),
+            source: Some(source.into()),
+            about: None,
+            to: Some(to.clone()),
+        })?;
+        Ok(())
     }
 
     /// Move the board by the notes of a turn. An agent only decides what its turn is
@@ -394,22 +559,7 @@ impl Engine {
                 // Not while working or reviewing: the board would grow faster than it is
                 // done (seen live). The final check finds what is missing.
                 (Note::Task { to, text }, Task::Plan | Task::PlanReview | Task::Check) => {
-                    let board = self.board()?;
-                    if board.iter().filter(|e| e.open).count() >= MAX_OPEN_TASKS {
-                        continue;
-                    }
-                    let to = to
-                        .clone()
-                        .filter(|t| workers.contains(t))
-                        .unwrap_or_else(|| workers[board.len() % workers.len()].clone());
-                    self.store.change(Change::Add {
-                        topic: Topic::Task,
-                        author: me.into(),
-                        text: text.clone(),
-                        source: Some(m.id.clone()),
-                        about: None,
-                        to: Some(to),
-                    })?;
+                    self.add_task(me, to.as_ref(), text, &m.id, &workers)?;
                 }
                 (Note::Drop(id @ Some(_), why), Task::Plan | Task::PlanReview | Task::Check) => {
                     if let Some(e) = find(id)? {

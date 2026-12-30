@@ -615,3 +615,51 @@ fn thinking_together_shows_one_voice() {
         "{t}"
     );
 }
+
+#[test]
+fn rma_one_is_one_voice() {
+    let dir = fixture();
+    let root = dir.path();
+    let out = run(root, &["one", "what", "is", "this"], "");
+    assert_eq!(out.matches("FUSION → ").count(), 1, "{out}");
+    assert!(
+        !out.contains("CLAUDE → ") && !out.contains("CODEX → "),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_permission_question_goes_through_the_mcp_server() {
+    let dir = fixture();
+    let asks = dir.path().join("asks");
+    fs::create_dir(&asks).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rma"))
+        .args(["mcp", "--ask"])
+        .arg(&asks)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"approve","arguments":{{"tool_name":"Bash","input":{{"command":"adb devices"}}}}}}}}"#).unwrap();
+    let q = loop {
+        let mut files = fs::read_dir(&asks).unwrap().flatten().map(|f| f.path());
+        if let Some(f) = files.find(|f| f.extension().is_some_and(|x| x == "ask")) {
+            break f;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    fs::write(q.with_extension("answer"), "allow").unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+        &mut line,
+    )
+    .unwrap();
+    assert!(
+        line.contains(r#"\"behavior\":\"allow\""#) && line.contains("adb devices"),
+        "{line}"
+    );
+    drop(stdin);
+    child.wait().unwrap();
+}

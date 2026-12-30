@@ -28,6 +28,10 @@ pub struct Turn {
     pub allow: Vec<String>,
     /// Reading at most, whatever the agent's access.
     pub read_only: bool,
+    /// Where Claude Code's permission questions go; `None`: nobody can answer them.
+    pub asks: Option<PathBuf>,
+    /// Codex's commands may use the network.
+    pub network: bool,
     pub timeout: Duration,
 }
 
@@ -130,6 +134,9 @@ fn or<'a>(s: &'a str, default: &'a str) -> &'a str {
 
 // ---------------------------------------------------------------- Claude Code
 
+/// What `/allow` and `allow` call the network for Codex.
+pub const NETWORK: &str = "network";
+
 pub struct ClaudeCode(pub CollabAgentConfig);
 
 impl ClaudeCode {
@@ -143,11 +150,26 @@ impl ClaudeCode {
             // of the user's allow rules.
             cmd.args(["--permission-mode", "acceptEdits"])
                 .args(["--append-system-prompt", &t.system]);
-            let rules: Vec<_> = c.allow.iter().chain(&t.allow).collect();
+            let rules: Vec<_> = c
+                .allow
+                .iter()
+                .chain(&t.allow)
+                .filter(|r| *r != NETWORK)
+                .collect();
             if !rules.is_empty() {
                 // On top of the user's settings; their deny rules still win.
                 let s = serde_json::json!({"permissions": {"allow": rules}});
                 cmd.args(["--settings", &s.to_string()]);
+            }
+            if let Some(d) = &t.asks {
+                let exe = std::env::current_exe().unwrap_or_default();
+                // Linux says so when rma was updated while the chat is open.
+                let exe = exe.to_string_lossy().replace(" (deleted)", "");
+                let args = serde_json::json!(["mcp", "--ask", d]);
+                let s = serde_json::json!({"mcpServers": {
+                    crate::ask::SERVER: {"command": exe, "args": args}}});
+                cmd.args(["--permission-prompt-tool", crate::ask::TOOL])
+                    .args(["--mcp-config", &s.to_string()]);
             }
         } else {
             // --safe-mode: no hooks (rma's own included), plugins, skills or CLAUDE.md.
@@ -325,6 +347,9 @@ impl CodexCli {
                 AgentAccess::Full => "sandbox_mode=\"workspace-write\"",
                 _ => "sandbox_mode=\"read-only\"",
             });
+        if access == AgentAccess::Full && (t.network || c.allow.iter().any(|r| r == NETWORK)) {
+            cmd.args(["-c", "sandbox_workspace_write.network_access=true"]);
+        }
         if access != AgentAccess::Full {
             Self::isolate(&mut cmd, access);
         }
@@ -808,6 +833,8 @@ mod tests {
             session: None,
             cwd: ".".into(),
             timeout: Duration::from_secs(1),
+            asks: None,
+            network: false,
         };
         let mut c = CollabAgentConfig {
             access: AgentAccess::None,
@@ -840,5 +867,32 @@ mod tests {
         assert!(x.contains(&"sandbox_mode=\"workspace-write\"".into()));
         assert!(!x.contains(&"--ignore-user-config".into()));
         assert!(!a.iter().chain(&x).any(|s| s.contains("bypass")));
+    }
+
+    #[test]
+    fn permission_questions_and_network_are_passed_on_only_with_full_access() {
+        let mut t = Turn {
+            system: String::new(),
+            prompt: String::new(),
+            session: None,
+            cwd: PathBuf::new(),
+            allow: vec!["Bash(go *)".into()],
+            read_only: false,
+            asks: Some("/x/asks".into()),
+            network: true,
+            timeout: Duration::from_secs(1),
+        };
+        let args = |c: Command| format!("{:?}", c.get_args().collect::<Vec<_>>());
+        let conf = CollabAgentConfig {
+            allow: vec![NETWORK.into()],
+            ..Default::default()
+        };
+        let claude = args(ClaudeCode(conf.clone()).command(&t));
+        assert!(claude.contains("--permission-prompt-tool") && claude.contains("/x/asks"));
+        assert!(!claude.contains(NETWORK), "{claude}");
+        assert!(args(CodexCli(conf.clone()).command(&t)).contains("network_access=true"));
+        t.read_only = true;
+        assert!(!args(ClaudeCode(conf.clone()).command(&t)).contains("--permission-prompt-tool"));
+        assert!(!args(CodexCli(conf).command(&t)).contains("network_access"));
     }
 }

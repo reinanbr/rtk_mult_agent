@@ -266,13 +266,14 @@ Talk
   /debate <subject>          debate: own analysis, criticism, revision, moderator
   /think <question>          one answer made of what all agents think, each on its own
   /mode [name]               independent, collaborative, debate, directed, moderator, team,
-                             fusion (every message as /think)
+                             fusion (as `rma one`: a single voice that also works)
 Work
   /team <goal>               the agents plan, share the tasks, do them, review each other
                              and check the result; write at any time to steer them
   /tasks                     the task board
-  /allow [rule]              let Claude Code make calls it was refused, in this
-                             conversation: Bash(npm test *); without a rule: the list
+  /allow [rule]              in this conversation, let Claude Code run something without
+                             asking: Bash(npm test *); network: let Codex use the
+                             network and local ports; without a rule: the list
 Control
   /round                     next round or team turn (one more, if the last is over)
   /pause  /resume  /stop     hold after this turn, go on, stop the agents now

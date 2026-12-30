@@ -7,7 +7,7 @@
 
 use super::{Contribution, Engine, Event, Speak};
 use crate::adapter::{AdapterError, Turn};
-use crate::context::{parse_reply, Topic};
+use crate::context::{parse_reply, Note, Topic};
 use crate::message::{Draft, Kind, Message, FUSION, SYSTEM, USER};
 use crate::prompt::{inert, Task};
 use crate::store::{Run, RunStatus};
@@ -37,6 +37,22 @@ agents or this process.\n\
 argument for each side and what would settle it.\n\
 - Be as short as the question allows.";
 
+const ONE_THINK: &str = "Answer the user's last message as well as you can, on your own. Another agent does the same \
+now, and the user gets one answer made of both. If it asks for work on the project (make, change, fix, run, test, \
+publish), don't do it now: look at what it concerns and say what should be done, in which files, how to check it and \
+what could go wrong. Look only at what you need: the user is waiting. Don't write a notes block, with one exception: if \
+the message is trivial (a greeting, thanks, a fact with one right answer), answer it in a line or two and end with\n\
+<notes>\nsimple\n</notes>";
+
+const ONE_WORK: &str = "\nIf the user's message asks for work on the project (make, change, fix, run, test), don't write \
+that it is done: you can't do it here. Write one to three sentences on what you will do now, then the tasks, taking the \
+best of the answers, in the order to do them:\n\
+<notes>\ntask @agent: what to do and in which files; done when <check>\n</notes>\n\
+They are done right after your message, each is reviewed, and the whole is checked at the end: make no tasks for that. \
+Use as few as needed; one is fine. Agents work at the same time on tasks that begin with [parallel] \
+(`task @agent: [parallel] ...`): split the work so that each has some, but only where they change different files and \
+don't need each other's result. Agents: ";
+
 /// `diverge: …` lines of a judge that found a conflict.
 fn conflicts(reply: &str) -> Vec<String> {
     reply
@@ -62,7 +78,23 @@ impl Engine {
         }
         let topic = self.post_user(&self.agents()?, Kind::UserMessage, None, question)?;
         self.begin();
-        self.fuse_on(&topic)
+        self.fuse_on(&topic, false)
+    }
+
+    /// Plain text in fusion mode: like `/think`, and work the user asks for is done.
+    pub(super) fn one(&self, text: &str) -> Result<()> {
+        if let Some(r) = self.store.meta()?.run {
+            if r.one && r.mode == CollabMode::Team && r.status != RunStatus::Done {
+                self.post_to_all(text)?;
+                return self.team_resume(None);
+            }
+        }
+        if self.thinkers()?.len() < 2 {
+            bail!("this mode needs two agents rma can run, such as claude and codex");
+        }
+        let topic = self.post_user(&self.agents()?, Kind::UserMessage, None, text)?;
+        self.begin();
+        self.fuse_on(&topic, true)
     }
 
     fn thinkers(&self) -> Result<Vec<String>> {
@@ -71,7 +103,7 @@ impl Engine {
         Ok(v)
     }
 
-    fn fuse_on(&self, topic: &Message) -> Result<()> {
+    fn fuse_on(&self, topic: &Message, one: bool) -> Result<()> {
         let agents = self.thinkers()?;
         self.store.update_meta(|m| {
             m.runs += 1;
@@ -84,6 +116,7 @@ impl Engine {
                 max_rounds: FINAL,
                 single: true,
                 base: 0,
+                one,
                 status: RunStatus::Open,
             });
         })?;
@@ -123,7 +156,9 @@ impl Engine {
                 .collect();
             let judged = said(JUDGED).last().map(|m| conflicts(&m.content));
             if judged.is_none() && !missing.is_empty() {
-                self.think(&run, DRAFTS, &missing, &mut out, |_| None)?;
+                self.think(&run, DRAFTS, &missing, &mut out, |_| {
+                    run.one.then(|| ONE_THINK.to_string())
+                })?;
                 continue;
             }
             if drafts.is_empty() {
@@ -139,6 +174,12 @@ impl Engine {
                     only.sender
                 )));
                 let text = parse_reply(&only.content).0;
+                self.post_fused(&run, &text, None)?;
+                return self.finish(&topic);
+            }
+            let trivial = |m: &&Message| m.content.lines().any(|l| l.trim() == "simple");
+            if run.one && judged.is_none() && drafts.iter().all(trivial) {
+                let text = parse_reply(&drafts[0].content).0;
                 self.post_fused(&run, &text, None)?;
                 return self.finish(&topic);
             }
@@ -186,14 +227,75 @@ impl Engine {
                 self.emit(Event::Notice(format!("diverged on: {}", points.join("; "))));
                 continue;
             }
-            self.post_fused(&run, &parse_reply(&text).0, Some(judge))?;
-            return self.finish(&topic);
+            let (prose, notes) = parse_reply(&text);
+            let tasks: Vec<_> = notes
+                .into_iter()
+                .filter_map(|n| match n {
+                    Note::Task { to, text } if run.one => Some((to, text)),
+                    _ => None,
+                })
+                .collect();
+            if tasks.is_empty() || self.workers(&run.agents, &out)?.is_empty() {
+                self.post_fused(&run, &prose, Some(judge))?;
+                return self.finish(&topic);
+            }
+            return self.work_on(&run, judge, &prose, tasks);
         }
     }
 
     fn turn(&self, run: &Run) -> usize {
         let first: usize = self.store.id().bytes().map(usize::from).sum();
         first + run.id as usize
+    }
+
+    /// What was thought out together becomes the plan of a team.
+    fn work_on(
+        &self,
+        run: &Run,
+        judge: &str,
+        prose: &str,
+        tasks: Vec<(Option<String>, String)>,
+    ) -> Result<()> {
+        let said = self.post_fused(run, prose, None)?;
+        let base = self.store.context()?.version;
+        for e in self.store.context()?.open(Topic::Task) {
+            self.close(&e.id, Some("left from an earlier goal".into()))?;
+        }
+        self.store.update_meta(|m| {
+            m.runs += 1;
+            m.run = Some(Run {
+                id: m.runs,
+                mode: CollabMode::Team,
+                round: 0,
+                max_rounds: self
+                    .cfg
+                    .team_max_turns
+                    .clamp(1, super::team::HARD_MAX_TURNS),
+                single: false,
+                base,
+                status: RunStatus::Open,
+                ..run.clone()
+            });
+        })?;
+        let workers = self.workers(&run.agents, &BTreeSet::new())?;
+        for (to, text) in tasks {
+            self.add_task(judge, to.as_ref(), &text, &said, &workers)?;
+        }
+        self.emit(Event::Board(self.board()?));
+        self.team_run(None)
+    }
+
+    /// The final check's report, as the answer to the user.
+    pub(super) fn report(&self, run: &Run) -> Result<()> {
+        let ms = self.store.messages()?;
+        if let Some(m) = ms
+            .iter()
+            .rev()
+            .find(|m| m.run == run.id && m.kind == Kind::Check)
+        {
+            self.post_fused(run, &parse_reply(&m.content).0, None)?;
+        }
+        Ok(())
     }
 
     /// Done, unless the user wrote something in the meantime.
@@ -205,7 +307,9 @@ impl Engine {
             .rev()
             .find(|m| m.sender == USER && m.kind == Kind::UserMessage && m.seq() > topic.seq());
         match newer {
-            Some(m) if !self.cancelled() && m.recipients.len() > 1 => self.fuse_on(m),
+            Some(m) if !self.cancelled() && m.recipients.len() > 1 => {
+                self.fuse_on(m, self.current_run()?.one)
+            }
             _ => Ok(()),
         }
     }
@@ -234,6 +338,7 @@ impl Engine {
                 dedup: Some(format!("run{}-round{round}-{a}", run.id)),
                 brief: brief(a),
                 read_only: true,
+                shared: false,
             })
         };
         let ok: Vec<Result<bool>> = if self.cfg.parallel {
@@ -329,6 +434,12 @@ impl Engine {
              diverge: <the point, and what each side says>\n\
              Different wording, emphasis or detail is not a conflict.\n</task>\n"
         });
+        if run.one {
+            let team = self.workers(&run.agents, &BTreeSet::new())?;
+            if !team.is_empty() {
+                p.push_str(&format!("{ONE_WORK}@{}\n", team.join(", @")));
+            }
+        }
         Ok(p)
     }
 
@@ -346,6 +457,7 @@ impl Engine {
             dedup: None,
             brief: None,
             read_only: true,
+            shared: false,
         };
         let limit = self.cfg.max_session_tokens;
         if limit > 0 && self.store.total_usage()?.total() >= limit {
@@ -372,6 +484,8 @@ impl Engine {
             cwd: self.cwd(agent, self.access(agent)?.min(AgentAccess::Read))?,
             allow: vec![],
             read_only: true,
+            asks: None,
+            network: false,
             timeout: Duration::from_secs(self.cfg.turn_timeout_secs.max(1)),
         };
         let live = |text| {
@@ -411,7 +525,7 @@ impl Engine {
         Ok(())
     }
 
-    fn post_fused(&self, run: &Run, text: &str, judge: Option<&String>) -> Result<()> {
+    fn post_fused(&self, run: &Run, text: &str, judge: Option<&String>) -> Result<String> {
         let m = super::record_reply(
             &self.store,
             Contribution {
@@ -421,15 +535,18 @@ impl Engine {
                 run: run.id,
                 round: FINAL,
                 reply_to: Some(run.topic.clone()),
-                origin: judge.map(|j| format!("put together by {j}")),
+                origin: judge
+                    .filter(|_| !run.one)
+                    .map(|j| format!("put together by {j}")),
                 usage: None,
                 dedup: Some(format!("run{}-fusion", run.id)),
             },
         )?;
+        let id = m.as_ref().map_or(run.topic.clone(), |m| m.id.clone());
         if let Some(m) = m {
             self.emit(Event::Message(Box::new(m)));
         }
-        Ok(())
+        Ok(id)
     }
 }
 

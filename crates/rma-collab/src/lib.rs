@@ -13,6 +13,7 @@
 //! Design and usage: docs/COLLABORATION.md.
 
 pub mod adapter;
+pub mod ask;
 pub mod bridge;
 pub mod command;
 pub mod context;

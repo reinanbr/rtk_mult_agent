@@ -12,6 +12,10 @@ const STRIKE: u8 = 16;
 const CODE: u8 = 32;
 const TITLE: u8 = 64;
 
+/// Begins a line of code: to be shown as it is, with nothing before it but spaces, so that
+/// it can be copied.
+pub const COPY: char = '\u{e000}';
+
 /// Text with a style; `\n` breaks the line.
 type Spans = Vec<(String, u8)>;
 
@@ -363,11 +367,9 @@ impl Render {
         let Some((lang, body)) = self.code.take() else {
             return;
         };
-        let room = self.room().saturating_sub(2).max(8);
         if !lang.is_empty() {
-            self.line(&paint(&format!("╭ {lang}"), DIM));
+            self.line(&paint(&lang, DIM));
         }
-        let bar = paint("│ ", DIM);
         for l in body.trim_end_matches('\n').split('\n') {
             let l = l.replace('\t', "    ");
             let color = match (lang.as_str(), l.as_bytes().first()) {
@@ -375,18 +377,8 @@ impl Render {
                 ("diff", Some(b'-')) => "31",
                 _ => "36",
             };
-            // Code keeps its spaces, so it is cut, not wrapped at words.
-            let (mut part, mut used) = (String::new(), 0);
-            for c in l.chars() {
-                let n = c.width().unwrap_or(0);
-                if used + n > room {
-                    self.line(&format!("{bar}\x1b[{color}m{part}\x1b[0m"));
-                    (part, used) = (String::new(), 0);
-                }
-                part.push(c);
-                used += n;
-            }
-            self.line(&format!("{bar}\x1b[{color}m{part}\x1b[0m"));
+            // Never cut: a command broken over lines can't be copied. The terminal wraps it.
+            self.line(&format!("{COPY}\x1b[{color}m{l}\x1b[0m"));
         }
         self.gap = true;
     }
@@ -495,7 +487,14 @@ mod tests {
     fn code_keeps_its_spaces_and_markdown() {
         assert_eq!(
             show("```rust\nfn a() {\n    **x**\n}\n```\nend", 40),
-            ["╭ rust", "│ fn a() {", "│     **x**", "│ }", "", "end"]
+            [
+                "rust",
+                "\u{e000}fn a() {",
+                "\u{e000}    **x**",
+                "\u{e000}}",
+                "",
+                "end"
+            ]
         );
     }
 
@@ -523,7 +522,10 @@ mod tests {
                   > citação longa o bastante para quebrar em duas linhas\n\n```\numa linha de código que passa da largura\n```";
         for w in [20, 33, 60, 100] {
             let l = show(md, w);
-            for x in &l {
+            assert!(l
+                .iter()
+                .any(|x| x.starts_with(COPY) && x.ends_with("passa da largura")));
+            for x in l.iter().filter(|x| !x.starts_with(COPY)) {
                 assert!(x.width() <= w.max(33), "{w}: {x:?} ({})", x.width());
             }
             let all = l.concat();
