@@ -28,6 +28,8 @@ pub enum Command {
     /// One answer made of all agents' answers.
     Think(String),
     Tasks,
+    /// Uncommitted changes in the project: the list, or one file's.
+    Diff(Option<String>),
     Allow(Option<String>),
     Mode(Option<CollabMode>),
     Round,
@@ -212,6 +214,7 @@ pub fn parse(line: &str, agents: &[String]) -> Result<Command> {
         "team" => Command::Team(need("<goal>")?),
         "think" => Command::Think(need("<question>")?),
         "tasks" => Command::Tasks,
+        "diff" => Command::Diff(opt()),
         "allow" => Command::Allow(opt()),
         "mode" => Command::Mode(opt().map(|m| parse_mode(&m)).transpose()?),
         "round" => Command::Round,
@@ -271,6 +274,7 @@ Work
   /team <goal>               the agents plan, share the tasks, do them, review each other
                              and check the result; write at any time to steer them
   /tasks                     the task board
+  /diff [file]               what is changed and not committed in the project
   /allow [rule]              in this conversation, let Claude Code run something without
                              asking: Bash(npm test *); network: let Codex use the
                              network and local ports; without a rule: the list
@@ -288,7 +292,10 @@ Agents rma can't run
   /prompt <agent>            a prompt to paste there
   /import <agent> <file>     bring the answer in
 Other
-  /summary (uses tokens)  /export [file.md|file.json]  /help  /quit";
+  /summary (uses tokens)  /export [file.md|file.json]  /help  /quit
+Keys
+  Tab completes commands and @file names · Alt+Enter: new line · Up: earlier messages
+  Ctrl+O shows or hides the work in detail · Ctrl+C stops the agents · Ctrl+D leaves";
 
 #[cfg(test)]
 mod tests {

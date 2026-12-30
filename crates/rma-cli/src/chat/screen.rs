@@ -8,8 +8,12 @@ use crossterm::{cursor, event, execute, queue, terminal};
 use rma_collab::command;
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// Suggestions shown at a time.
+const MENU: usize = 6;
 
 /// What a key means to the chat.
 #[derive(Debug, PartialEq)]
@@ -18,6 +22,8 @@ pub enum Act {
     Send(String),
     /// Ctrl+C with nothing written, or Esc.
     Interrupt,
+    /// Ctrl+O: the steps of the work, or only the results.
+    Details,
     Quit,
 }
 
@@ -31,6 +37,37 @@ pub struct Editor {
     /// Entry of `history` shown, counted from its end; 0 = what the user is writing.
     back: usize,
     draft: String,
+    /// Suggestion chosen with the arrows.
+    pick: usize,
+    agents: Vec<String>,
+    project: Option<PathBuf>,
+    /// The project's files, listed when the first `@` is typed.
+    files: Option<Vec<String>>,
+}
+
+/// Something to complete what is being written with.
+#[derive(Debug, Clone, PartialEq)]
+struct Hint {
+    insert: String,
+    about: String,
+}
+
+/// Files of a git project, as git lists them (ignored ones left out).
+fn files_of(dir: &Path) -> Vec<String> {
+    let o = std::process::Command::new("git")
+        .args(["ls-files", "-co", "--exclude-standard", "-z"])
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .output();
+    let Ok(o) = o else {
+        return vec![];
+    };
+    String::from_utf8_lossy(&o.stdout)
+        .split('\0')
+        .filter(|f| !f.is_empty() && !f.contains(char::is_control))
+        .take(50_000)
+        .map(String::from)
+        .collect()
 }
 
 impl Editor {
@@ -89,16 +126,81 @@ impl Editor {
         self.cur = self.text.len();
     }
 
-    /// Commands that begin with what is written, as the help shows them.
-    fn matching(&self) -> Vec<&'static str> {
-        if !self.text.starts_with('/') || self.text.contains(char::is_whitespace) {
+    /// The word being written at the cursor.
+    fn word(&self) -> (usize, &str) {
+        let from = self.text[..self.cur]
+            .rfind(char::is_whitespace)
+            .map_or(0, |i| {
+                i + self.text[i..].chars().next().map_or(1, char::len_utf8)
+            });
+        (from, &self.text[from..self.cur])
+    }
+
+    /// Commands or files that fit what is being written.
+    fn hints(&self) -> Vec<Hint> {
+        let (from, word) = self.word();
+        if let Some(part) = word.strip_prefix('@') {
+            let part = part.to_lowercase();
+            let mut found: Vec<_> = self
+                .files
+                .iter()
+                .flatten()
+                .filter_map(|f| {
+                    let low = f.to_lowercase();
+                    let name = low.rsplit('/').next().unwrap_or(&low);
+                    low.contains(&part)
+                        .then(|| (!name.starts_with(&part), f.len(), f))
+                })
+                .collect();
+            found.sort();
+            return found
+                .into_iter()
+                .take(MENU)
+                .map(|(.., f)| Hint {
+                    insert: format!("@{f} "),
+                    about: String::new(),
+                })
+                .collect();
+        }
+        if from != 0 || !word.starts_with('/') || self.cur != self.text.len() {
             return vec![];
         }
-        command::HELP
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.starts_with(&self.text))
-            .collect()
+        let mut out: Vec<Hint> = vec![];
+        for l in command::HELP.lines().filter(|l| l.starts_with("  /")) {
+            let parts: Vec<_> = l
+                .split("  ")
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .collect();
+            let about = parts.iter().rev().find(|p| !p.starts_with('/'));
+            for c in parts.iter().filter(|p| p.starts_with('/')) {
+                let (name, args) = c.split_once(' ').unwrap_or((c, ""));
+                if name.starts_with(word) && !name.contains('<') {
+                    let about = about.map_or("", |a| a);
+                    out.push(Hint {
+                        insert: format!("{name} "),
+                        about: format!("{args}  {about}").trim().into(),
+                    });
+                }
+            }
+        }
+        for a in &self.agents {
+            let name = format!("/{a}");
+            if name.starts_with(word) {
+                out.push(Hint {
+                    insert: format!("{name} "),
+                    about: format!("<text>  only {a} answers"),
+                });
+            }
+        }
+        out
+    }
+
+    fn accept(&mut self, h: &Hint) {
+        let (from, _) = self.word();
+        self.text.replace_range(from..self.cur, &h.insert);
+        self.cur = from + h.insert.len();
+        self.pick = 0;
     }
 
     pub fn paste(&mut self, s: &str) {
@@ -116,6 +218,31 @@ impl Editor {
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         let end = self.text.len();
+        let hints = self.hints();
+        let chosen = hints.get(self.pick.min(hints.len().saturating_sub(1)));
+        match (k.code, chosen) {
+            (KeyCode::Tab, Some(h)) => {
+                self.accept(h);
+                return Act::Edited;
+            }
+            (KeyCode::Up, Some(_)) => {
+                self.pick = self.pick.min(hints.len() - 1).saturating_sub(1);
+                return Act::Edited;
+            }
+            (KeyCode::Down, Some(_)) => {
+                self.pick = (self.pick + 1).min(hints.len() - 1);
+                return Act::Edited;
+            }
+            // An unfinished command would only be an error.
+            (KeyCode::Enter, Some(h))
+                if self.text.starts_with('/')
+                    && !hints.iter().any(|h| h.insert.trim() == self.text) =>
+            {
+                self.accept(h);
+                return Act::Edited;
+            }
+            _ => self.pick = 0,
+        }
         match k.code {
             KeyCode::Enter if alt || shift => self.insert("\n"),
             KeyCode::Char('j') if ctrl => self.insert("\n"),
@@ -160,16 +287,13 @@ impl Editor {
             KeyCode::End => self.cur = end,
             KeyCode::Up => self.recall(self.back + 1),
             KeyCode::Down if self.back > 0 => self.recall(self.back - 1),
-            KeyCode::Tab => {
-                if let Some(first) = self.matching().first() {
-                    self.text = first.split_whitespace().next().unwrap_or("").into();
-                    self.text.push(' ');
-                    self.cur = self.text.len();
-                }
-            }
+            KeyCode::Char('o') if ctrl => return Act::Details,
             // AltGr arrives as Ctrl+Alt on Windows and writes characters.
             KeyCode::Char(c) if ctrl == alt => self.insert(c.encode_utf8(&mut [0; 4])),
             _ => {}
+        }
+        if self.files.is_none() && self.word().1.starts_with('@') {
+            self.files = Some(self.project.as_deref().map_or(vec![], files_of));
         }
         Act::Edited
     }
@@ -252,6 +376,9 @@ fn cut(s: &str, width: usize) -> String {
     if s.width() <= width {
         return s.into();
     }
+    if width == 0 {
+        return String::new();
+    }
     let mut out = String::new();
     let mut w = 1;
     for c in s.chars() {
@@ -270,6 +397,20 @@ pub struct Screen {
     /// Mode, round and tokens; read from disk, so not on every redraw.
     pub status: String,
     pub busy: bool,
+    /// Every step is printed.
+    pub details: bool,
+    /// A question to the user that must not scroll away, and its answers: what is sent
+    /// for each, and what it means.
+    pub pinned: String,
+    pub answers: Vec<(&'static str, String)>,
+    /// Answer chosen with the arrows.
+    answer: usize,
+    asked: Instant,
+    /// The team's tasks, a line each, kept up to date in place.
+    pub tasks: Vec<String>,
+    /// Name on the box.
+    title: String,
+    opened: Instant,
     /// Width of each row on the screen now, and the row the cursor is in.
     drawn: Vec<usize>,
     row: usize,
@@ -277,7 +418,12 @@ pub struct Screen {
 
 impl Screen {
     /// `None` where only plain lines work (pipes, dumb terminals).
-    pub fn open() -> Result<Option<Screen>> {
+    pub fn open(
+        title: &str,
+        agents: Vec<String>,
+        project: Option<PathBuf>,
+        history: Vec<String>,
+    ) -> Result<Option<Screen>> {
         let dumb = std::env::var_os("TERM").is_some_and(|t| t == "dumb");
         if !std::io::stdin().is_terminal()
             || !std::io::stdout().is_terminal()
@@ -288,10 +434,23 @@ impl Screen {
         }
         terminal::enable_raw_mode()?;
         let s = Screen {
-            editor: Editor::default(),
+            editor: Editor {
+                agents,
+                project,
+                history,
+                ..Editor::default()
+            },
             live: BTreeMap::new(),
             status: String::new(),
             busy: false,
+            details: false,
+            pinned: String::new(),
+            answers: vec![],
+            answer: 0,
+            asked: Instant::now(),
+            tasks: vec![],
+            title: title.into(),
+            opened: Instant::now(),
             drawn: vec![],
             row: 0,
         };
@@ -331,8 +490,20 @@ impl Screen {
     }
 
     pub fn idle(&mut self) {
+        self.unpin();
+        self.tasks.clear();
         self.busy = false;
         self.live.clear();
+    }
+
+    pub fn pin(&mut self, question: String, answers: Vec<(&'static str, String)>) {
+        (self.pinned, self.answers, self.answer) = (question, answers, 0);
+        self.asked = Instant::now();
+    }
+
+    pub fn unpin(&mut self) {
+        self.pinned.clear();
+        self.answers.clear();
     }
 
     /// Take the panel away, to print above it.
@@ -363,54 +534,124 @@ impl Screen {
 
     /// Rows of the panel, and the cursor's row and column.
     fn panel(&self, cols: usize, rows: usize) -> (Vec<String>, usize, usize) {
-        let w = cols.saturating_sub(1).max(10);
+        let w = cols.saturating_sub(1).max(16);
         let mut out = vec![];
+        let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let spin = spin[(self.opened.elapsed().as_millis() / 250) as usize % spin.len()];
+        let names = self.live.keys().map(|a| a.width()).max().unwrap_or(0);
+        // Room for the agents, a question and the box comes first.
+        let space = rows.saturating_sub(16).min(8);
+        if space >= 2 && !self.tasks.is_empty() {
+            let more = self.tasks.len().saturating_sub(space);
+            let shown = space - usize::from(more > 0);
+            out.extend(self.tasks.iter().take(shown).map(|l| clip(l, w)));
+            if more > 0 {
+                out.push(ui::dim(&format!("  … {} more: /tasks", more + 1)));
+            }
+        }
         for (a, l) in &self.live {
-            let head = format!(" {a} {} ", took(l.since.elapsed()));
+            let pad = " ".repeat(names - a.width());
+            let head = format!(" {spin} {a}{pad} ");
             let done = Some(l.summary()).filter(|s| !s.is_empty());
-            let rest = done.map_or(String::new(), |d| format!("· {d} "));
-            let rest = cut(
-                &format!("{rest}› {}", l.last),
-                w.saturating_sub(head.width()),
-            );
-            out.push(format!("{}{}", super::tint(a, &head), ui::dim(&rest)));
+            let done = done.map_or(String::new(), |d| format!(" · {d}"));
+            let time = format!("{:>6}  ", took(l.since.elapsed()));
+            let room = w.saturating_sub(head.width() + time.width());
+            let act = cut(&l.last, room.saturating_sub(done.width()).max(room / 2));
+            let rest = cut(&done, room.saturating_sub(act.width()));
+            out.push(format!(
+                "{}{}{act}{}",
+                super::tint(a, &cut(&head, w)),
+                ui::dim(&cut(&time, w.saturating_sub(head.width()))),
+                ui::dim(&rest)
+            ));
         }
         if self.busy && self.live.is_empty() {
-            out.push(ui::dim(" starting…"));
+            out.push(ui::dim(&format!(" {spin} starting")));
         }
-        out.push(ui::dim(&"─".repeat(w)));
+        if !self.pinned.is_empty() {
+            out.push(ui::yellow(&cut(&format!(" ? {}", self.pinned), w)));
+            for (i, (key, means)) in self.answers.iter().enumerate() {
+                let on = i == self.answer && self.editor.text.is_empty();
+                let mark = if on { "❯" } else { " " };
+                let l = cut(&format!("   {mark} {key:<4} {means}"), w);
+                out.push(if on { ui::bold_cyan(&l) } else { ui::dim(&l) });
+            }
+        }
+        let edge = |s: &str| {
+            if self.pinned.is_empty() {
+                ui::dim(s)
+            } else {
+                ui::yellow(s)
+            }
+        };
+        let title = cut(&format!(" {} ", self.title), w - 6);
+        let rest = "─".repeat(w - 3 - title.width());
+        out.push(format!(
+            "{}{}{}",
+            edge("╭─"),
+            ui::bold(&title),
+            edge(&format!("{rest}╮"))
+        ));
         let first = out.len();
-        let (text, row, col) = self.editor.layout(w - 2);
+        let inner = w - 6;
+        let (text, row, col) = self.editor.layout(inner);
         // A long text scrolls inside the box.
         let room = (rows / 3).max(1);
         let from = (row + 1).saturating_sub(room);
         for (i, l) in text.iter().enumerate().skip(from).take(room) {
-            let mark = if i == 0 { "> " } else { "  " };
-            if self.editor.text.is_empty() {
-                let hint = if self.busy {
-                    "write to the agents while they work"
-                } else {
-                    "write a message"
-                };
-                out.push(format!("{mark}{}", ui::dim(&cut(hint, w - 2))));
+            let mark = if i == 0 {
+                ui::bold_cyan("›")
             } else {
-                out.push(format!("{mark}{l}"));
-            }
+                " ".into()
+            };
+            let (shown, wide) = if self.editor.text.is_empty() {
+                let hint = if !self.pinned.is_empty() {
+                    "arrows and Enter to answer, or type a letter"
+                } else if self.busy {
+                    "write to them while they work"
+                } else {
+                    "what do you want done?  / commands  @ files"
+                };
+                let hint = cut(hint, inner);
+                (ui::dim(&hint), hint.width())
+            } else {
+                (l.clone(), l.width())
+            };
+            let pad = " ".repeat(inner.saturating_sub(wide));
+            out.push(format!("{} {mark} {shown}{pad} {}", edge("│"), edge("│")));
         }
-        out.push(ui::dim(&"─".repeat(w)));
-        let found = self.editor.matching();
+        out.push(edge(&format!("╰{}╯", "─".repeat(w - 2))));
+        let found = self.editor.hints();
         if found.is_empty() {
             let keys = if self.busy {
-                "Enter sends · Ctrl+C stops them"
+                "Ctrl+C stop · Ctrl+O details"
             } else {
-                "/help · Ctrl+D leaves"
+                "/help · Ctrl+D leave"
             };
-            out.push(ui::dim(&cut(&format!(" {keys} · {}", self.status), w)));
+            let line = if self.status.is_empty() {
+                format!("  {keys}")
+            } else {
+                format!("  {} · {keys}", self.status)
+            };
+            out.push(ui::dim(&cut(&line, w)));
         }
-        for l in found.iter().take(6) {
-            out.push(ui::dim(&cut(&format!(" {l}"), w)));
+        let pick = self.editor.pick.min(found.len().saturating_sub(1));
+        let top = (pick + 1).saturating_sub(MENU);
+        let names = found.iter().map(|h| h.insert.width()).max().unwrap_or(0);
+        for (i, h) in found.iter().enumerate().skip(top).take(MENU) {
+            let l = cut(&format!("  {:<names$} {}", h.insert, h.about), w);
+            out.push(if i == pick {
+                ui::bold_cyan(&l)
+            } else {
+                ui::dim(&l)
+            });
         }
-        (out, first + row - from, col + 2)
+        let mut at = first + row - from;
+        // Taller than the terminal, it could not be erased again.
+        let over = (out.len() + 1).saturating_sub(rows).min(first - 1);
+        out.drain(..over);
+        at -= over;
+        (out, at, col + 4)
     }
 
     pub fn draw(&mut self) -> Result<()> {
@@ -437,6 +678,22 @@ impl Screen {
     /// `None`: nothing to do for the chat but to redraw.
     pub fn on(&mut self, ev: Event) -> Option<Act> {
         match ev {
+            Event::Key(k)
+                if k.kind != KeyEventKind::Release
+                    && !self.answers.is_empty()
+                    && self.editor.text.is_empty()
+                    && matches!(k.code, KeyCode::Up | KeyCode::Down | KeyCode::Enter) =>
+            {
+                let last = self.answers.len() - 1;
+                match k.code {
+                    KeyCode::Up => self.answer = self.answer.saturating_sub(1),
+                    KeyCode::Down => self.answer = (self.answer + 1).min(last),
+                    // An Enter meant for something else doesn't agree to anything.
+                    _ if self.asked.elapsed() < Duration::from_millis(700) => {}
+                    _ => return Some(Act::Send(self.answers[self.answer].0.into())),
+                }
+                None
+            }
             Event::Key(k) if k.kind != KeyEventKind::Release => {
                 Some(self.editor.key(k)).filter(|a| *a != Act::Edited)
             }
@@ -447,6 +704,29 @@ impl Screen {
             _ => None,
         }
     }
+}
+
+/// At most `width` columns of a line with color codes.
+fn clip(l: &str, width: usize) -> String {
+    if visible(l) <= width {
+        return l.into();
+    }
+    let (mut out, mut n, mut code) = (String::new(), 0, false);
+    for c in l.chars() {
+        match c {
+            '\x1b' => code = true,
+            'm' if code => code = false,
+            _ if code => {}
+            c => {
+                n += c.width().unwrap_or(0);
+                if n > width {
+                    break;
+                }
+            }
+        }
+        out.push(c);
+    }
+    out + "\x1b[0m"
 }
 
 /// Columns of a line without its color codes.
@@ -539,12 +819,43 @@ mod tests {
     }
 
     #[test]
-    fn commands_are_offered_and_completed() {
+    fn commands_are_offered_and_chosen() {
         let mut e = typed("/te");
-        assert!(e.matching()[0].starts_with("/team <goal>"));
+        assert_eq!(e.hints()[0].insert, "/team ");
+        // Enter completes an unfinished command instead of sending it.
+        let k = press(&mut e, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!((k, e.text.as_str()), (Act::Edited, "/team "));
+        assert!(e.hints().is_empty());
+        let mut e = typed("/p");
+        press(&mut e, KeyCode::Down, KeyModifiers::NONE);
+        let second = e.hints()[1].insert.clone();
         press(&mut e, KeyCode::Tab, KeyModifiers::NONE);
-        assert_eq!(e.text, "/team ");
-        assert!(e.matching().is_empty());
+        assert_eq!(e.text, second);
+        let mut e = typed("/tasks");
+        let sent = press(&mut e, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(sent, Act::Send("/tasks".into()));
+        // Every command of the help can be reached.
+        for c in ["/stop", "/resume", "/decide", "/quit", "/diff"] {
+            assert!(typed(c).hints().iter().any(|h| h.insert.trim() == c), "{c}");
+        }
+    }
+
+    #[test]
+    fn files_are_completed_where_the_cursor_is() {
+        let mut e = Editor {
+            files: Some(vec!["src/chat/screen.rs".into(), "docs/a screen.md".into()]),
+            ..Editor::default()
+        };
+        e.paste("fix é @scr");
+        assert_eq!(e.hints().len(), 2);
+        press(&mut e, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(e.text, "fix é @src/chat/screen.rs ");
+        // `@` never holds a message back.
+        e.paste("@scr");
+        assert!(matches!(
+            press(&mut e, KeyCode::Enter, KeyModifiers::NONE),
+            Act::Send(_)
+        ));
     }
 
     #[test]
@@ -565,6 +876,14 @@ mod tests {
             live: BTreeMap::new(),
             status: "s".repeat(300),
             busy: true,
+            details: false,
+            pinned: "q".repeat(300),
+            answers: vec![("y", "z".repeat(300)), ("n", "no".into())],
+            answer: 0,
+            asked: Instant::now(),
+            tasks: vec![format!("\x1b[2m{}\x1b[0m", "t".repeat(300)); 30],
+            title: "t".repeat(90),
+            opened: Instant::now(),
             drawn: vec![],
             row: 0,
         };
@@ -574,8 +893,21 @@ mod tests {
             let (lines, row, col) = s.panel(cols, rows);
             assert!(lines.iter().all(|l| visible(l) < cols), "{cols}");
             assert!(row < lines.len() && col < cols);
+            assert!(lines.len() < rows.max(8), "{} of {rows}", lines.len());
         }
         assert_eq!(s.finished("claude"), "1 command");
+        // The arrows choose an answer only while nothing is being written, and an Enter
+        // that was on its way doesn't choose.
+        let key = |c| Event::Key(KeyEvent::new(c, KeyModifiers::NONE));
+        s.editor = Editor::default();
+        assert_eq!(s.on(key(KeyCode::Enter)), None);
+        s.asked = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        s.on(key(KeyCode::Down));
+        assert_eq!(s.on(key(KeyCode::Enter)), Some(Act::Send("n".into())));
+        s.on(key(KeyCode::Char('x')));
+        assert_eq!(s.on(key(KeyCode::Enter)), Some(Act::Send("x".into())));
         // Nothing drawn by these tests.
         std::mem::forget(s);
     }

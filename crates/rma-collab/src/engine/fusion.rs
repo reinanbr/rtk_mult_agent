@@ -7,7 +7,7 @@
 
 use super::{Contribution, Engine, Event, Speak};
 use crate::adapter::{AdapterError, Turn};
-use crate::context::{parse_reply, Note, Topic};
+use crate::context::{notes_start, parse_reply, Note, Topic};
 use crate::message::{Draft, Kind, Message, FUSION, SYSTEM, USER};
 use crate::prompt::{inert, Task};
 use crate::store::{Run, RunStatus};
@@ -45,7 +45,8 @@ the message is trivial (a greeting, thanks, a fact with one right answer), answe
 <notes>\nsimple\n</notes>";
 
 const ONE_WORK: &str = "\nIf the user's message asks for work on the project (make, change, fix, run, test), don't write \
-that it is done: you can't do it here. Write one to three sentences on what you will do now, then the tasks, taking the \
+that it is done: you can't do it here. Write one to three sentences, in the first person, on what you \
+will do now (nothing about limits, tools, tasks or who does it), then the tasks, taking the \
 best of the answers, in the order to do them:\n\
 <notes>\ntask @agent: what to do and in which files; done when <check>\n</notes>\n\
 They are done right after your message, each is reviewed, and the whole is checked at the end: make no tasks for that. \
@@ -235,7 +236,9 @@ impl Engine {
                     _ => None,
                 })
                 .collect();
-            if tasks.is_empty() || self.workers(&run.agents, &out)?.is_empty() {
+            // Notes that aren't understood mean work all the same: the team plans it then.
+            let work = run.one && (!tasks.is_empty() || notes_start(&text).is_some());
+            if !work || self.workers(&run.agents, &out)?.is_empty() {
                 self.post_fused(&run, &prose, Some(judge))?;
                 return self.finish(&topic);
             }

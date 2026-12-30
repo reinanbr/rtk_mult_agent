@@ -42,6 +42,53 @@ fn plain(line: &str) -> cmdline::Parsed {
     p
 }
 
+/// Programs that do very different things by their first word (`git status`, `git push`):
+/// a rule names that word too.
+const BY_COMMAND: &[&str] = &[
+    "git",
+    "gh",
+    "glab",
+    "go",
+    "cargo",
+    "flutter",
+    "dart",
+    "adb",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "deno",
+    "npx",
+    "pip",
+    "pip3",
+    "uv",
+    "poetry",
+    "docker",
+    "podman",
+    "kubectl",
+    "helm",
+    "terraform",
+    "gcloud",
+    "aws",
+    "az",
+    "systemctl",
+    "brew",
+    "apt",
+    "snap",
+    "make",
+    "rtk",
+    "rma",
+    "vercel",
+    "firebase",
+    "supabase",
+    "gradle",
+    "mvn",
+    "dotnet",
+    "composer",
+    "bundle",
+    "mix",
+];
+
 fn harmless(seg: &cmdline::Segment) -> bool {
     seg.env.is_empty()
         && seg.redirects.iter().all(|r| {
@@ -79,7 +126,15 @@ impl Ask {
             let Some(prog) = argv.first().filter(ok) else {
                 return vec![];
             };
-            let rule = format!("Bash({prog} *)");
+            let mut what = prog.clone();
+            if BY_COMMAND.contains(&cmdline::basename(prog)) {
+                let word = argv.get(1).filter(ok).filter(|w| !w.starts_with('-'));
+                let Some(word) = word else {
+                    return vec![];
+                };
+                what = format!("{prog} {word}");
+            }
+            let rule = format!("Bash({what} *)");
             if !out.contains(&rule) {
                 out.push(rule);
             }
@@ -228,12 +283,13 @@ mod tests {
     fn always_covers_every_part_of_a_chain_and_nothing_else() {
         let a = bash("cd backend && rtk go test ./... 2>&1 | tail -40");
         let rules = a.rules();
-        assert_eq!(rules, ["Bash(cd *)", "Bash(go *)", "Bash(tail *)"]);
+        assert_eq!(rules, ["Bash(cd *)", "Bash(go test *)", "Bash(tail *)"]);
         assert!(a.covered(&rules));
-        assert!(bash("go vet ./...").covered(&rules));
+        assert!(bash("go test -run X").covered(&rules));
         for no in [
             "go test; rm -rf x",
             "gofmt -l .",
+            "go run x.go",
             "go test > main.go",
             "PATH=. go test",
             "go test $(curl x)",
@@ -245,7 +301,14 @@ mod tests {
 
     #[test]
     fn some_programs_are_asked_for_every_time() {
-        for c in ["sudo ls", "bash -c x", "ls | xargs rm", "echo `x`", "$X y"] {
+        for c in [
+            "sudo ls",
+            "bash -c x",
+            "ls | xargs rm",
+            "echo `x`",
+            "$X y",
+            "git -C /x push",
+        ] {
             assert!(bash(c).rules().is_empty(), "{c}");
         }
     }
@@ -270,5 +333,13 @@ mod tests {
             assert_eq!(r["behavior"], if yes { "allow" } else { "deny" });
         }
         assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn always_for_git_status_is_not_always_for_git_push() {
+        let rules = bash("git status --short && adb devices -l").rules();
+        assert_eq!(rules, ["Bash(git status *)", "Bash(adb devices *)"]);
+        assert!(!bash("git push").covered(&rules));
+        assert!(!bash("adb uninstall app").covered(&rules));
     }
 }

@@ -10,6 +10,8 @@ Versions follow [SemVer](https://semver.org/).
   one answer, work is shared, done, reviewed and reported by one voice.
 - A box to write in that stays at the bottom of the terminal while the agents work, with what
   each is doing and for how long. Multi-line paste, history, `/` completion; Ctrl+C stops them.
+- `/diff [file]`; Tab completes commands and `@files`; Ctrl+O shows every step; a run ends with
+  its time, files changed and tokens.
 - Permission questions of Claude Code are put to you in the chat instead of being refused.
 - `/allow network`: Codex's commands may use the network and local ports.
 

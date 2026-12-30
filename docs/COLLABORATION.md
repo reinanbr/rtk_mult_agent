@@ -163,12 +163,24 @@ writes the tasks instead, from what all of them proposed; then the team does the
 without the separate plan and plan review, with one final check whose report is the answer.
 A greeting or thanks takes one round. `/history` shows everything behind it, `/tasks` the board.
 
+### The screen
+
+The box at the bottom takes Alt+Enter for a new line, pastes of several lines, Up and Down for
+earlier messages, Tab for commands (`/`) and project files (`@`). Above it is what each agent
+does now and for how long. Ctrl+O prints every step as it happens (in `rma one` also what the
+agents write to each other). Ctrl+C clears the text, then stops the agents, then leaves.
+`/diff` lists what is not committed in the project, whoever changed it; `/diff FILE` shows it.
+A run ends with its time, the files changed and the tokens used; the terminal bell rings if it
+took more than half a minute. Pipes and `TERM=dumb` get plain lines instead.
+
 ### Permission questions
 
 In a terminal, a call Claude Code may not make by your rules is put to you in the chat, with
-the whole command: `y` once, `a` always for the programs shown (it adds `/allow` rules to this
+the whole command. Choose with the arrows and Enter, or type: `y` once, `a` always for the programs shown (it adds `/allow` rules to this
 conversation), `all` everything until you leave the chat, `n` no. Your deny rules win and are not
-asked about. Shells, `sudo`, `rm`, `xargs` and commands with `$(…)` can't be allowed for good.
+asked about. For
+`git`, `adb`, `npm` and the like only the command shown is allowed: `git status`, not `git push`.
+Shells, `sudo`, `rm`, `xargs` and commands with `$(…)` can't be allowed for good.
 Without an answer for ten minutes the agent goes on without the call. Outside a terminal
 (`rma chat send`, MCP) nobody can be asked and such calls are refused.
 

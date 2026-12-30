@@ -361,19 +361,24 @@ pub fn parse_reply(reply: &str) -> (String, Vec<Note>) {
     let prose = format!("{}\n{}", reply[..start].trim_end(), after.trim())
         .trim()
         .to_string();
-    (
-        prose,
-        body.lines()
-            .flat_map(|l| {
-                let team = parse_team_note(l);
-                if team.is_empty() {
-                    parse_note(l).into_iter().collect()
-                } else {
-                    team
-                }
-            })
-            .collect(),
-    )
+    (prose, parse_notes(body))
+}
+
+fn parse_notes(body: &str) -> Vec<Note> {
+    let mut out: Vec<Note> = vec![];
+    for l in body.lines().filter(|l| !l.trim().is_empty()) {
+        let mut found = parse_team_note(l);
+        if found.is_empty() {
+            found.extend(parse_note(l));
+        }
+        // A task written over several lines.
+        if let ([], Some(Note::Task { text, .. })) = (&found[..], out.last_mut()) {
+            text.push(' ');
+            text.push_str(l.trim());
+        }
+        out.extend(found);
+    }
+    out
 }
 
 /// `task @codex: …`, `finished c12: …`, `approve c12 c13`, `achieved`.
@@ -386,7 +391,22 @@ fn parse_team_note(line: &str) -> Vec<Note> {
         .expect("valid pattern")
     });
     let Some(c) = re.captures(line) else {
-        return vec![];
+        // `@codex: …`: models leave the word out (seen live).
+        let l = line.trim().trim_start_matches(['-', '*']).trim_start();
+        return l
+            .strip_prefix('@')
+            .and_then(|l| l.split_once(':'))
+            .filter(|(to, text)| {
+                !to.is_empty()
+                    && to.chars().all(|c| c.is_alphanumeric() || "-_".contains(c))
+                    && !text.trim().is_empty()
+            })
+            .map(|(to, text)| Note::Task {
+                to: Some(to.to_lowercase()),
+                text: text.trim().into(),
+            })
+            .into_iter()
+            .collect();
     };
     let word = c[1].to_lowercase();
     let text = c[3].trim().to_string();
@@ -551,6 +571,24 @@ mod tests {
         assert_eq!(parse_reply(text), (text.to_string(), vec![]));
         let r = parse_reply(&format!("{text}\n  <notes>\ndone\n</notes>"));
         assert_eq!(r, (text.to_string(), vec![Note::Done]));
+    }
+
+    #[test]
+    fn tasks_are_understood_without_the_word_and_over_lines() {
+        let r = parse_reply(
+            "ok\n<notes>\n@Claude: [parallel] do A\n  - then B\n\ntask @codex: C\n</notes>",
+        );
+        let task = |to: &str, text: &str| Note::Task {
+            to: Some(to.into()),
+            text: text.into(),
+        };
+        assert_eq!(
+            r.1,
+            [
+                task("claude", "[parallel] do A - then B"),
+                task("codex", "C")
+            ]
+        );
     }
 
     #[test]

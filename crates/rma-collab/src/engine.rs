@@ -1233,7 +1233,8 @@ fn delivered(st: &mut AgentState, p: prompt::Prompt) {
 }
 
 /// Uncommitted files of a git project and when each last changed; empty outside git.
-fn dirty_files(dir: &Path) -> BTreeMap<String, Option<std::time::SystemTime>> {
+/// Uncommitted files of a git project and when they were written.
+pub fn dirty_files(dir: &Path) -> BTreeMap<String, Option<std::time::SystemTime>> {
     let Ok(o) = std::process::Command::new("git")
         .args(["status", "--porcelain", "-z", "--no-renames", "-uall"])
         .current_dir(dir)

@@ -1453,3 +1453,24 @@ fn a_discussion_ends_when_only_the_user_can_go_on() {
     e.discuss(CollabMode::Collaborative, "Q", false).unwrap();
     assert_eq!((a.turns(), b.turns()), (2, 2));
 }
+
+#[test]
+fn a_plan_that_isnt_understood_is_made_by_the_team() {
+    let d = tempfile::tempdir().unwrap();
+    let make = |n: &'static str| {
+        let inner = half(n, "IDEA", "WILL-DO\n<notes>\nstep one, step two\n</notes>");
+        let mut m = Mock::new(n, move |_, t, c| {
+            if t.prompt.contains("Plan the team's work") {
+                return Ok("P\n<notes>\ntask @claude: A\n</notes>".into());
+            }
+            inner.run(t, c).map(|r| r.text)
+        });
+        Arc::get_mut(&mut m).unwrap().works = true;
+        m
+    };
+    let (a, b) = (make("claude"), make("codex"));
+    let e = engine(d.path(), cfg(), &[&a, &b]);
+    e.discuss(CollabMode::Fusion, "MAKE-IT", false).unwrap();
+    assert_eq!(status(&e), RunStatus::Done);
+    assert_eq!(fused(&e).last().unwrap().content, "REPORT");
+}

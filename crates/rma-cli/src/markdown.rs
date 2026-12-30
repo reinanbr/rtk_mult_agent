@@ -367,7 +367,7 @@ impl Render {
         let Some((lang, body)) = self.code.take() else {
             return;
         };
-        if !lang.is_empty() {
+        if !matches!(lang.as_str(), "" | "text" | "txt" | "plaintext") {
             self.line(&paint(&lang, DIM));
         }
         for l in body.trim_end_matches('\n').split('\n') {

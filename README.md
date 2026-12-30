@@ -117,9 +117,13 @@ rma one
    the other did. The rest is done one after the other.
 4. **Keep writing.** The box at the bottom is always there: "use semicolons, not commas" reaches
    them at their next turn. Ctrl+C stops them, `/resume` goes on.
-5. **Answer when Claude Code needs permission** for a command: `y` once, `a` always for that
-   program in this conversation, `all` for everything until you leave, `n` no.
-6. **Read the report**, then `git diff`. They are told not to commit or publish unless you ask.
+5. **Answer when Claude Code needs permission** for a command, with the arrows and Enter
+   or a letter: `y` once, `a` always in
+   this conversation (`git status`, not all of `git`), `all` for everything until you leave, `n` no.
+6. **Read the report**, then `/diff` (or `/diff FILE`). They are told not to commit or publish unless you ask.
+
+`/` lists the commands, `@` completes file names, Up brings back what you wrote, and Ctrl+O shows
+every step they take.
 
 Next day, `rma one --resume` goes on where you left off. A question works too, and changes no
 files: `rma one "why is the login slow?"`.
