@@ -318,7 +318,8 @@ in parallel. Parallel Bash calls were rare in the real ledger (6 such calls in 1
 ## Conversations
 
 Run `rma chat --agents claude,codex` to start a persistent conversation. Enter
-a message and the agents talk it over until none has more to add. `/debate QUESTION`
+a message and the agents talk it over until none has more to add. `/team GOAL`
+makes them plan, share out, do, review and check the work on a project. `/debate QUESTION`
 starts from independent answers and goes on to cross-critique. Type to join in, `/stop` to end.
 `rma chat --resume` continues the latest conversation. Both CLIs use their own
 accounts and may incur charges. See [commands, storage and privacy](docs/COLLABORATION.md).

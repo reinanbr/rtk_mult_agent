@@ -22,10 +22,36 @@ pub enum Topic {
     Agreement,
     Disagreement,
     Question,
+    /// Team mode: a piece of work with an owner (`to`) and a [`TaskState`].
+    Task,
+}
+
+/// Where an open task stands. An approved or dropped one is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Todo,
+    /// Its owner says it is done; another agent has to confirm.
+    Review,
+    /// A reviewer sent it back.
+    Rework,
+    /// Its owner can't do it.
+    Blocked,
+}
+
+impl TaskState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskState::Todo => "todo",
+            TaskState::Review => "in review",
+            TaskState::Rework => "rework",
+            TaskState::Blocked => "blocked",
+        }
+    }
 }
 
 impl Topic {
-    pub const ALL: [Topic; 9] = [
+    pub const ALL: [Topic; 10] = [
         Topic::Fact,
         Topic::Decision,
         Topic::Evidence,
@@ -35,6 +61,7 @@ impl Topic {
         Topic::Agreement,
         Topic::Disagreement,
         Topic::Question,
+        Topic::Task,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -48,6 +75,7 @@ impl Topic {
             Topic::Agreement => "agreement",
             Topic::Disagreement => "disagreement",
             Topic::Question => "question",
+            Topic::Task => "task",
         }
     }
 
@@ -62,6 +90,7 @@ impl Topic {
             Topic::Agreement => "Agreements",
             Topic::Disagreement => "Disagreements",
             Topic::Question => "Open questions",
+            Topic::Task => "Tasks",
         }
     }
 
@@ -94,12 +123,24 @@ pub enum Change {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
+    /// A task moves on; `to` hands it to another agent.
+    Mark {
+        id: String,
+        author: String,
+        state: TaskState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
+    },
 }
 
 impl Change {
     pub fn author(&self) -> &str {
         match self {
-            Change::Add { author, .. } | Change::Close { author, .. } => author,
+            Change::Add { author, .. }
+            | Change::Close { author, .. }
+            | Change::Mark { author, .. } => author,
         }
     }
 }
@@ -117,6 +158,14 @@ pub struct Entry {
     pub open: bool,
     pub closed_by: Option<String>,
     pub note: Option<String>,
+    /// Tasks only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<TaskState>,
+    /// Times a task was sent back, and times its owner was blocked.
+    #[serde(skip)]
+    pub reworks: u32,
+    #[serde(skip)]
+    pub blocks: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -155,7 +204,29 @@ impl Context {
                 open: true,
                 closed_by: None,
                 note: None,
+                state: (*topic == Topic::Task).then_some(TaskState::Todo),
+                reworks: 0,
+                blocks: 0,
             }),
+            Change::Mark {
+                id,
+                state,
+                note,
+                to,
+                ..
+            } => {
+                if let Some(e) = self.entries.iter_mut().find(|e| &e.id == id && e.open) {
+                    e.state = Some(*state);
+                    e.reworks += u32::from(*state == TaskState::Rework);
+                    e.blocks += u32::from(*state == TaskState::Blocked);
+                    if note.is_some() {
+                        e.note = note.clone();
+                    }
+                    if to.is_some() {
+                        e.to = to.clone();
+                    }
+                }
+            }
             Change::Close { id, author, note } => {
                 if let Some(e) = self.entries.iter_mut().find(|e| &e.id == id) {
                     e.open = false;
@@ -170,6 +241,13 @@ impl Context {
         self.entries
             .iter()
             .filter(move |e| e.open && e.topic == topic)
+    }
+
+    /// Tasks added after context version `base`, closed ones included.
+    pub fn tasks(&self, base: usize) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().filter(move |e| {
+            e.topic == Topic::Task && e.id[1..].parse::<usize>().is_ok_and(|n| n > base)
+        })
     }
 
     pub fn get(&self, id: &str) -> Option<&Entry> {
@@ -236,6 +314,18 @@ pub enum Note {
     },
     /// An open question (`c7`) this reply answers.
     Answers(String),
+    /// Team mode. A missing id means the task of the turn.
+    Task {
+        to: Option<String>,
+        text: String,
+    },
+    Finished(Option<String>, String),
+    Approve(Option<String>, String),
+    Rework(Option<String>, String),
+    Blocked(Option<String>, String),
+    Drop(Option<String>, String),
+    /// The user's goal is reached.
+    Achieved,
     /// Nothing to add: a run ends when every agent says so.
     Done,
     /// Send me the full text of this older message.
@@ -256,7 +346,58 @@ pub fn parse_reply(reply: &str) -> (String, Vec<Note>) {
     let prose = format!("{}\n{}", reply[..start].trim_end(), after.trim())
         .trim()
         .to_string();
-    (prose, body.lines().filter_map(parse_note).collect())
+    (
+        prose,
+        body.lines()
+            .flat_map(|l| {
+                let team = parse_team_note(l);
+                if team.is_empty() {
+                    parse_note(l).into_iter().collect()
+                } else {
+                    team
+                }
+            })
+            .collect(),
+    )
+}
+
+/// `task @codex: …`, `finished c12: …`, `approve c12 c13`, `achieved`.
+fn parse_team_note(line: &str) -> Vec<Note> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^\s*[-*]?\s*(task|finished|approved?|rework|blocked|drop|achieved)\b((?:[\s,]+(?:@[\w-]+|\[?c\d+\]?))*)\s*[:–—-]?\s*(.*)$",
+        )
+        .expect("valid pattern")
+    });
+    let Some(c) = re.captures(line) else {
+        return vec![];
+    };
+    let word = c[1].to_lowercase();
+    let text = c[3].trim().to_string();
+    let (mut to, mut ids) = (None, vec![]);
+    for r in c[2].split(|c: char| c.is_whitespace() || c == ',') {
+        let r = r.trim_matches(|c| matches!(c, '[' | ']'));
+        match r.strip_prefix('@') {
+            Some(name) => to = Some(name.to_lowercase()),
+            None if !r.is_empty() => ids.push(Some(r.to_lowercase())),
+            None => {}
+        }
+    }
+    let make = match word.as_str() {
+        "achieved" => return vec![Note::Achieved],
+        "task" if text.is_empty() => return vec![],
+        "task" => return vec![Note::Task { to, text }],
+        "finished" => Note::Finished,
+        "rework" => Note::Rework,
+        "blocked" => Note::Blocked,
+        "drop" => Note::Drop,
+        _ => Note::Approve,
+    };
+    if ids.is_empty() {
+        ids.push(None);
+    }
+    ids.into_iter().map(|i| make(i, text.clone())).collect()
 }
 
 fn parse_note(line: &str) -> Option<Note> {
@@ -387,5 +528,29 @@ mod tests {
         );
         assert_eq!(parse_reply(" plain ").0, "plain");
         assert_eq!(parse_reply("x\n<notes>\ndone\n</notes>").1, [Note::Done]);
+    }
+
+    #[test]
+    fn team_notes() {
+        let n = parse_reply(
+            "x\n<notes>\n- task @Codex: do it; done when it runs\nfinished c12: ran\napprove c3, c4\n\
+             rework [c5] - wrong\nachieved\ntaskforce: no\n</notes>",
+        )
+        .1;
+        let id = |s: &str| Some(s.to_string());
+        assert_eq!(
+            n,
+            [
+                Note::Task {
+                    to: id("codex"),
+                    text: "do it; done when it runs".into()
+                },
+                Note::Finished(id("c12"), "ran".into()),
+                Note::Approve(id("c3"), String::new()),
+                Note::Approve(id("c4"), String::new()),
+                Note::Rework(id("c5"), "wrong".into()),
+                Note::Achieved,
+            ]
+        );
     }
 }

@@ -7,8 +7,8 @@
 use crate::message::Usage;
 use rma_core::config::{AdapterKind, AgentAccess, CollabAgentConfig};
 use serde_json::Value;
-use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -24,6 +24,8 @@ pub struct Turn {
     pub session: Option<String>,
     /// Working directory (an empty one unless the agent may read the project).
     pub cwd: PathBuf,
+    /// Permission rules of this conversation.
+    pub allow: Vec<String>,
     pub timeout: Duration,
 }
 
@@ -36,7 +38,14 @@ pub struct Reply {
     pub cumulative: bool,
     /// Tool calls its CLI refused: nobody is there to approve them.
     pub denied: Vec<String>,
+    /// Size of its CLI session now, if known. `usage` counts every request of the turn.
+    pub context: Option<u64>,
+    /// Tool calls it made.
+    pub calls: u64,
 }
+
+/// Told what an agent is doing while it works ("Edit src/main.rs").
+pub type Live<'a> = &'a dyn Fn(String);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdapterError {
@@ -65,6 +74,15 @@ pub trait Adapter: Send + Sync {
     fn provider(&self) -> String;
     /// Blocks until the agent answers. Must return soon after `cancel` is set.
     fn run(&self, turn: &Turn, cancel: &AtomicBool) -> Result<Reply, AdapterError>;
+    /// `run`, reporting tool calls as they happen where the CLI tells.
+    fn run_live(
+        &self,
+        turn: &Turn,
+        cancel: &AtomicBool,
+        _live: Live,
+    ) -> Result<Reply, AdapterError> {
+        self.run(turn, cancel)
+    }
     /// Can continue its own session; otherwise every turn gets a snapshot.
     fn resumes(&self) -> bool {
         true
@@ -108,12 +126,18 @@ impl ClaudeCode {
     fn command(&self, t: &Turn) -> Command {
         let c = &self.0;
         let mut cmd = Command::new(or(&c.binary, "claude"));
-        cmd.args(["-p", "--output-format", "json"]);
+        cmd.args(["-p", "--output-format", "stream-json", "--verbose"]);
         if c.access == AgentAccess::Full {
             // As the user runs it. Edits inside the project pass; anything else needs one
             // of the user's allow rules.
             cmd.args(["--permission-mode", "acceptEdits"])
                 .args(["--append-system-prompt", &t.system]);
+            let rules: Vec<_> = c.allow.iter().chain(&t.allow).collect();
+            if !rules.is_empty() {
+                // On top of the user's settings; their deny rules still win.
+                let s = serde_json::json!({"permissions": {"allow": rules}});
+                cmd.args(["--settings", &s.to_string()]);
+            }
         } else {
             // --safe-mode: no hooks (rma's own included), plugins, skills or CLAUDE.md.
             cmd.args(["--safe-mode", "--strict-mcp-config"])
@@ -153,15 +177,50 @@ impl Adapter for ClaudeCode {
         or(&self.0.provider, "Anthropic, through Claude Code").into()
     }
     fn run(&self, t: &Turn, cancel: &AtomicBool) -> Result<Reply, AdapterError> {
-        let out = run_process(self.command(t), &t.prompt, t, cancel)?;
-        parse_claude(&out)
+        self.run_live(t, cancel, &|_| {})
+    }
+    fn run_live(&self, t: &Turn, cancel: &AtomicBool, live: Live) -> Result<Reply, AdapterError> {
+        let (mut context, mut calls) = (None, 0);
+        let out = run_process(self.command(t), &t.prompt, t, cancel, &mut |l| {
+            let Ok(v) = serde_json::from_str::<Value>(l) else {
+                return true;
+            };
+            // Subagents have a context of their own.
+            if v["type"] == "assistant" && v["parent_tool_use_id"].is_null() {
+                let u = &v["message"]["usage"];
+                let n = |k: &str| u[k].as_u64().unwrap_or(0);
+                context = Some(
+                    n("input_tokens")
+                        + n("cache_creation_input_tokens")
+                        + n("cache_read_input_tokens"),
+                )
+                .filter(|n| *n > 0)
+                .or(context);
+                for c in v["message"]["content"].as_array().into_iter().flatten() {
+                    if c["type"] == "tool_use" {
+                        calls += 1;
+                        let name = c["name"].as_str().unwrap_or("tool");
+                        live(activity(name, tool_target(&c["input"]), t));
+                    }
+                }
+            }
+            // Tool results can be large and the final line has all we need.
+            v.is_array() || v["type"] == "result"
+        })?;
+        let mut r = parse_claude(&out)?;
+        (r.context, r.calls) = (context, calls);
+        Ok(r)
     }
 }
 
 fn parse_claude(o: &Output) -> Result<Reply, AdapterError> {
     // With `--verbose` in the user's settings the result is the last item of an array.
-    let v: Option<Value> = serde_json::from_str::<Value>(o.stdout.trim())
-        .ok()
+    let whole = serde_json::from_str::<Value>(o.stdout.trim()).ok();
+    let v: Option<Value> = whole
+        .or_else(|| {
+            let mut lines = o.stdout.lines().rev();
+            lines.find_map(|l| serde_json::from_str(l).ok())
+        })
         .and_then(|v| match v {
             Value::Array(a) => a.into_iter().next_back(),
             v => Some(v),
@@ -194,18 +253,44 @@ fn parse_claude(o: &Output) -> Result<Reply, AdapterError> {
             .into_iter()
             .flatten()
             .map(|d| {
-                let i = &d["tool_input"];
-                let what = ["command", "file_path", "url"]
-                    .iter()
-                    .find_map(|k| i[*k].as_str())
-                    .unwrap_or_default();
+                let what = tool_target(&d["tool_input"]);
                 clip(&format!(
                     "{}({what})",
                     d["tool_name"].as_str().unwrap_or("tool")
                 ))
             })
             .collect(),
+        ..Default::default()
     })
+}
+
+/// What a tool call is about, from its input.
+fn tool_target(input: &Value) -> &str {
+    [
+        "command",
+        "file_path",
+        "notebook_path",
+        "pattern",
+        "url",
+        "query",
+        "path",
+        "description",
+    ]
+    .iter()
+    .find_map(|k| input[*k].as_str())
+    .unwrap_or_default()
+}
+
+/// One line for the user, without secrets, paths relative to the project.
+fn activity(verb: &str, what: &str, t: &Turn) -> String {
+    let cwd = format!("{}{}", t.cwd.display(), std::path::MAIN_SEPARATOR);
+    let what = rma_core::redact::redact(&what.replace(&cwd, "")).0;
+    let words = what.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut s: String = words.chars().take(160).collect();
+    if s.len() < words.len() {
+        s.push('…');
+    }
+    format!("{verb} {s}").trim().to_string()
 }
 
 // ---------------------------------------------------------------- Codex CLI
@@ -277,14 +362,77 @@ impl Adapter for CodexCli {
         or(&self.0.provider, "OpenAI, through Codex CLI").into()
     }
     fn run(&self, t: &Turn, cancel: &AtomicBool) -> Result<Reply, AdapterError> {
+        self.run_live(t, cancel, &|_| {})
+    }
+    fn run_live(&self, t: &Turn, cancel: &AtomicBool, live: Live) -> Result<Reply, AdapterError> {
         let input = if t.session.is_some() {
             t.prompt.clone()
         } else {
             format!("{}\n\n{}", t.system, t.prompt)
         };
-        let out = run_process(self.command(t), &input, t, cancel)?;
-        parse_codex(&out)
+        let mut calls = 0;
+        let absent = sandbox_mounts(&t.cwd);
+        let out = run_process(self.command(t), &input, t, cancel, &mut |l| {
+            let Ok(v) = serde_json::from_str::<Value>(l) else {
+                return true;
+            };
+            let i = &v["item"];
+            match (
+                v["type"].as_str().unwrap_or_default(),
+                i["type"].as_str().unwrap_or_default(),
+            ) {
+                ("item.started", "command_execution") => {
+                    calls += 1;
+                    let c = i["command"].as_str().unwrap_or_default();
+                    // `/bin/bash -lc "…"`: the shell is noise.
+                    let c = c.split_once(" -lc ").map_or(c, |(_, c)| c);
+                    live(activity("Run", c.trim_matches(['"', '\'']), t));
+                }
+                ("item.completed", "file_change") => {
+                    calls += 1;
+                    let files: Vec<_> = i["changes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| c["path"].as_str())
+                        .collect();
+                    live(activity("Edit", &files.join(", "), t));
+                }
+                ("item.completed", "web_search") => {
+                    calls += 1;
+                    live(activity("Search", tool_target(i), t));
+                }
+                ("item.completed", "agent_message") => {
+                    if i["phase"] == "commentary" {
+                        live(activity("", i["text"].as_str().unwrap_or_default(), t));
+                    }
+                    return true;
+                }
+                (kind, _) => return !kind.starts_with("item."),
+            }
+            false
+        });
+        if out.is_err() {
+            // Only empty ones: `remove_dir` refuses the rest.
+            for d in absent {
+                let _ = std::fs::remove_dir(d);
+            }
+        }
+        let mut r = parse_codex(&out?)?;
+        r.calls = calls;
+        Ok(r)
     }
+}
+
+/// Folders Codex's sandbox creates in the project and the temporary directory to protect
+/// them, and leaves behind when it is stopped during a command (0.180.0, whatever the
+/// signal). An empty `.git` would confuse git. Those that don't exist yet.
+fn sandbox_mounts(cwd: &Path) -> Vec<PathBuf> {
+    [cwd.to_path_buf(), std::env::temp_dir()]
+        .iter()
+        .flat_map(|d| [".git", ".agents", ".codex", ".aws"].map(|n| d.join(n)))
+        .filter(|p| p.symlink_metadata().is_err())
+        .collect()
 }
 
 fn parse_codex(o: &Output) -> Result<Reply, AdapterError> {
@@ -357,7 +505,8 @@ impl Adapter for CommandLine {
         };
         let mut cmd = Command::new(bin);
         cmd.args(args);
-        let out = run_process(cmd, &format!("{}\n\n{}", t.system, t.prompt), t, cancel)?;
+        let input = format!("{}\n\n{}", t.system, t.prompt);
+        let out = run_process(cmd, &input, t, cancel, &mut |_| true)?;
         let text = out.stdout.trim();
         if !out.ok || text.is_empty() {
             return Err(out.failure("\0"));
@@ -439,6 +588,25 @@ fn collect(mut r: impl Read + Send + 'static) -> mpsc::Receiver<String> {
     rx
 }
 
+/// Lines as they come. One without an end is cut at `MAX_OUTPUT`.
+fn lines(r: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut r = BufReader::new(r);
+        loop {
+            let mut b = Vec::new();
+            match r.by_ref().take(MAX_OUTPUT).read_until(b'\n', &mut b) {
+                Ok(n) if n > 0 => {}
+                _ => return,
+            }
+            if tx.send(String::from_utf8_lossy(&b).into_owned()).is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
 fn stop(child: &mut Child) {
     // SIGTERM first: the CLIs close their session files and their own children.
     #[cfg(unix)]
@@ -469,6 +637,8 @@ fn run_process(
     input: &str,
     t: &Turn,
     cancel: &AtomicBool,
+    // Sees each line of stdout; false: not needed for the result.
+    on_line: &mut dyn FnMut(&str) -> bool,
 ) -> Result<Output, AdapterError> {
     if cancel.load(Ordering::SeqCst) {
         return Err(AdapterError::Cancelled);
@@ -492,7 +662,13 @@ fn run_process(
     std::thread::spawn(move || {
         let _ = stdin.write_all(input.as_bytes());
     });
-    let out = collect(child.stdout.take().expect("piped"));
+    let out = lines(child.stdout.take().expect("piped"));
+    let mut stdout = String::new();
+    let mut take = |l: String| {
+        if on_line(&l) && ((stdout.len() + l.len()) as u64) < MAX_OUTPUT {
+            stdout.push_str(&l);
+        }
+    };
     let err = collect(child.stderr.take().expect("piped"));
     let start = Instant::now();
     let status = loop {
@@ -509,13 +685,23 @@ fn run_process(
             stop(&mut child);
             return Err(AdapterError::TimedOut(t.timeout.as_secs()));
         }
-        std::thread::sleep(Duration::from_millis(25));
+        if let Ok(l) = out.recv_timeout(Duration::from_millis(25)) {
+            take(l);
+            out.try_iter().for_each(&mut take);
+        } else {
+            // Returns at once when stdout is closed but the process still runs.
+            std::thread::sleep(Duration::from_millis(5));
+        }
     };
     // A grandchild may keep the pipes open after the CLI is gone.
     let grace = Duration::from_secs(5);
+    let end = Instant::now() + grace;
+    while let Ok(l) = out.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        take(l);
+    }
     Ok(Output {
         ok: status.success(),
-        stdout: out.recv_timeout(grace).unwrap_or_default(),
+        stdout,
         stderr: err.recv_timeout(grace).unwrap_or_default(),
     })
 }
@@ -545,7 +731,7 @@ mod tests {
                 output: 5,
             },
             cumulative: false,
-            denied: vec![],
+            ..Default::default()
         };
         assert_eq!(parse_claude(&out(true, ok, "")).unwrap(), want);
         assert_eq!(
@@ -599,6 +785,7 @@ mod tests {
     #[test]
     fn agents_get_no_tools_unless_allowed() {
         let mut t = Turn {
+            allow: vec![],
             system: "rules".into(),
             prompt: "PRIVATE".into(),
             session: None,

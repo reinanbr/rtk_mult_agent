@@ -22,6 +22,7 @@ struct Mock {
     seen: Mutex<Vec<Turn>>,
     manual: bool,
     cumulative: bool,
+    works: bool,
 }
 
 impl Mock {
@@ -35,6 +36,7 @@ impl Mock {
             seen: Mutex::default(),
             manual: false,
             cumulative: false,
+            works: false,
         })
     }
     /// `<name>-says-<turn>`
@@ -59,6 +61,9 @@ impl Adapter for Mock {
     fn manual(&self) -> bool {
         self.manual
     }
+    fn works_in_project(&self) -> bool {
+        self.works
+    }
     fn run(&self, t: &Turn, cancel: &AtomicBool) -> Result<Reply, AdapterError> {
         let n = {
             let mut s = self.seen.lock().unwrap();
@@ -76,7 +81,7 @@ impl Adapter for Mock {
                 output: 10 * k,
             },
             cumulative: self.cumulative,
-            denied: vec![],
+            ..Default::default()
         })
     }
 }
@@ -690,6 +695,7 @@ mod processes {
 
     fn turn(cwd: &Path, secs: u64) -> Turn {
         Turn {
+            allow: vec![],
             system: "SYS".into(),
             prompt: "PROMPT".into(),
             session: None,
@@ -742,4 +748,253 @@ mod processes {
         });
         assert!(t.elapsed() < Duration::from_secs(15));
     }
+}
+
+// ---------------------------------------------------------------- team mode
+
+type TeamScript = dyn Fn(&str, &str) -> Result<String, AdapterError> + Send + Sync;
+
+/// A team member: gets the turn's kind and the ids it is about, answers with notes.
+fn member(name: &'static str, f: Box<TeamScript>) -> Arc<Mock> {
+    let mut m = Mock::new(name, move |_, t, _| {
+        let p = &t.prompt;
+        let ids = |a: &str, b: &str| {
+            let rest = p.split_once(a).unwrap().1;
+            rest.split_once(b).unwrap().0.to_string()
+        };
+        let (kind, ids) = if p.contains("Plan the team's work") {
+            ("plan", String::new())
+        } else if p.contains("Examine the plan") {
+            ("plan review", String::new())
+        } else if p.contains("Every task is approved") {
+            ("check", String::new())
+        } else if p.contains("\n\nReview ") {
+            ("review", ids("\n\nReview ", ", done by"))
+        } else {
+            ("work", ids("\n\nDo ", " now, completely"))
+        };
+        f(kind, &ids).map(|n| format!("{name} {kind} {ids}\n<notes>\n{n}\n</notes>"))
+    });
+    Arc::get_mut(&mut m).unwrap().works = true;
+    m
+}
+
+/// What each one normally does.
+fn routine(kind: &str, ids: &str) -> Result<String, AdapterError> {
+    Ok(match kind {
+        "plan" => "task @claude: build A; done when A runs\ntask @codex: write B".into(),
+        "work" => format!("finished {ids}: ran it"),
+        "review" => format!("approve {ids}: looked"),
+        "check" => "achieved".into(),
+        _ => "done".into(),
+    })
+}
+
+/// `claude:plan`, `codex:review`, …
+fn turns(e: &Engine) -> Vec<String> {
+    let ms = e.store.messages().unwrap();
+    ms.iter()
+        .filter(|m| m.sender != "user" && m.kind != Kind::Error)
+        .map(|m| format!("{}:{}", m.sender, m.kind))
+        .collect()
+}
+
+fn status(e: &Engine) -> RunStatus {
+    e.store.meta().unwrap().run.unwrap().status
+}
+
+#[test]
+fn a_team_plans_works_reviews_and_checks() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = (
+        member("claude", Box::new(routine)),
+        member("codex", Box::new(routine)),
+    );
+    let e = engine(d.path(), cfg(), &[&a, &b]);
+    e.team("THE-GOAL").unwrap();
+    assert_eq!(
+        turns(&e),
+        [
+            "claude:plan",
+            "codex:plan",
+            "claude:work",
+            "codex:review",
+            "codex:work",
+            "claude:review",
+            "codex:check",
+            "claude:check"
+        ]
+    );
+    assert_eq!(status(&e), RunStatus::Done);
+    assert!(a.prompt(1).contains("THE-GOAL") && a.prompt(1).contains("@claude, @codex"));
+    assert!(
+        b.prompt(2).contains("[in review] @claude: build A"),
+        "{}",
+        b.prompt(2)
+    );
+    let board = e.board().unwrap();
+    assert!(board.len() == 2 && board.iter().all(|t| !t.open));
+    assert!(e.resume().is_err());
+    // The next goal starts with an empty board.
+    e.team("ANOTHER").unwrap();
+    assert_eq!(e.board().unwrap().len(), 2);
+    assert_eq!(turns(&e).len(), 16);
+}
+
+#[test]
+fn work_sent_back_is_done_again_and_changes_hands() {
+    let d = tempfile::tempdir().unwrap();
+    let left = Mutex::new(3);
+    let a = member("claude", Box::new(routine));
+    let b = member(
+        "codex",
+        Box::new(move |k, ids| {
+            let mut n = left.lock().unwrap();
+            if k == "review" && *n > 0 {
+                *n -= 1;
+                return Ok(format!("approve {ids}\nrework {ids}: NOT-YET"));
+            }
+            match k {
+                "plan review" => Ok("drop c2: not needed".into()),
+                _ => routine(k, ids),
+            }
+        }),
+    );
+    let e = engine(d.path(), cfg(), &[&a, &b]);
+    e.team("Q").unwrap();
+    // Three tries by claude; then codex does it and claude reviews.
+    assert!(a.prompt(3).contains("sent back by codex: NOT-YET"));
+    assert_eq!(
+        turns(&e)[2..],
+        [
+            "claude:work",
+            "codex:review",
+            "claude:work",
+            "codex:review",
+            "claude:work",
+            "codex:review",
+            "codex:work",
+            "claude:review",
+            "codex:check",
+            "claude:check"
+        ]
+    );
+    assert_eq!(status(&e), RunStatus::Done);
+}
+
+#[test]
+fn nobody_approves_their_own_work_and_a_failed_agent_is_replaced() {
+    let d = tempfile::tempdir().unwrap();
+    // claude claims everything at once in its work turn.
+    let a = member(
+        "claude",
+        Box::new(|k, ids| match k {
+            "work" => Ok(format!(
+                "finished {ids}: x\napprove {ids}\nachieved\ntask @codex: more"
+            )),
+            _ => routine(k, ids),
+        }),
+    );
+    let b = member("codex", Box::new(routine));
+    let e = engine(d.path(), cfg(), &[&a, &b]);
+    e.team("Q").unwrap();
+    assert_eq!(turns(&e)[2..4], ["claude:work", "codex:review"]);
+    assert_eq!(e.board().unwrap().len(), 2, "no new tasks from a work turn");
+
+    let down = member(
+        "codex",
+        Box::new(|_, _| Err(AdapterError::Failed("usage limit".into()))),
+    );
+    let d = tempfile::tempdir().unwrap();
+    let a = member("claude", Box::new(routine));
+    let e = engine(d.path(), cfg(), &[&a, &down]);
+    e.team("Q").unwrap();
+    assert_eq!(down.turns(), 1);
+    assert_eq!(status(&e), RunStatus::Done);
+    assert!(e.board().unwrap().iter().all(|t| !t.open));
+}
+
+#[test]
+fn a_blocked_task_goes_round_and_then_to_the_user() {
+    let d = tempfile::tempdir().unwrap();
+    let free = Arc::new(AtomicBool::new(false));
+    let make = |name| {
+        let free = free.clone();
+        member(
+            name,
+            Box::new(move |k, ids| match k {
+                "plan" => Ok("task @claude: deploy".into()),
+                "work" if !free.load(Ordering::SeqCst) => Ok(format!("blocked {ids}: no PASSWORD")),
+                _ => routine(k, ids),
+            }),
+        )
+    };
+    let (a, b) = (make("claude"), make("codex"));
+    let e = engine(d.path(), cfg(), &[&a, &b]);
+    e.discuss(CollabMode::Team, "Q", false).unwrap();
+    assert_eq!(turns(&e)[2..], ["claude:work", "codex:work"]);
+    assert_eq!(status(&e), RunStatus::Paused);
+    // Plain text answers the team instead of starting another goal.
+    free.store(true, Ordering::SeqCst);
+    e.discuss(CollabMode::Team, "USE-THIS-ONE", false).unwrap();
+    assert_eq!(status(&e), RunStatus::Done);
+    assert_eq!(e.store.meta().unwrap().runs, 1);
+    assert!(b.prompt(3).contains("USE-THIS-ONE"));
+}
+
+#[test]
+fn a_team_without_progress_or_turns_stops() {
+    let d = tempfile::tempdir().unwrap();
+    let vague = |k: &str, ids: &str| match k {
+        "check" => Ok("done".to_string()),
+        _ => routine(k, ids),
+    };
+    let (a, b) = (
+        member("claude", Box::new(vague)),
+        member("codex", Box::new(vague)),
+    );
+    let e = engine(d.path(), cfg(), &[&a, &b]);
+    e.team("Q").unwrap();
+    assert_eq!(turns(&e).len(), 6 + 3);
+    assert_eq!(status(&e), RunStatus::Paused);
+
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = (
+        member("claude", Box::new(routine)),
+        member("codex", Box::new(routine)),
+    );
+    let mut c = cfg();
+    c.team_max_turns = 5;
+    let e = engine(d.path(), c, &[&a, &b]);
+    e.team("Q").unwrap();
+    assert_eq!((turns(&e).len(), status(&e)), (5, RunStatus::Paused));
+    // Another process picks it up where it was.
+    let s = Store::open(d.path(), &e.store.meta().unwrap().id).unwrap();
+    drop(e);
+    let (e, _) = engine_on(s, cfg(), &[&a, &b]);
+    e.resume().unwrap();
+    assert_eq!((turns(&e).len(), status(&e)), (8, RunStatus::Done));
+}
+
+#[test]
+fn what_the_user_adds_during_the_final_check_is_checked_too() {
+    let d = tempfile::tempdir().unwrap();
+    let slot: Arc<Mutex<Option<Arc<Engine>>>> = Arc::default();
+    let s2 = slot.clone();
+    let a = member(
+        "claude",
+        Box::new(move |k, ids| {
+            if let Some(e) = s2.lock().unwrap().take_if(|_| k == "check") {
+                e.post_to_all("ALSO-THIS").unwrap();
+            }
+            routine(k, ids)
+        }),
+    );
+    let b = member("codex", Box::new(routine));
+    let e = Arc::new(engine(d.path(), cfg(), &[&a, &b]));
+    *slot.lock().unwrap() = Some(e.clone());
+    e.team("Q").unwrap();
+    assert_eq!(status(&e), RunStatus::Done);
+    let last = a.turns();
+    assert!(a.prompt(last).contains("ALSO-THIS"), "{}", a.prompt(last));
 }

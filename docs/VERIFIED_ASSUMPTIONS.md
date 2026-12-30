@@ -300,6 +300,13 @@ Claude Code PreToolUse(Bash) ──▶ rma hook (only Bash rewriter)
 
 Probed on 2026-12-29 with Claude Code 2.1.358 and codex-cli 0.180.0 (ChatGPT login) [PROBE].
 
+- **Live events (2026-12-29).** `claude -p --output-format stream-json --verbose` prints
+  `assistant` lines with `tool_use` blocks and the request's `usage`, then the same `result`
+  line as `json`. `codex exec --json` prints `item.started`/`item.completed` with
+  `command_execution`. Its `file_change` and `web_search` shapes were not seen here.
+- **Claude Code's sandbox** (`sandbox.enabled`) can't start on Ubuntu with
+  `kernel.apparmor_restrict_unprivileged_userns = 1` (`apply-seccomp … Permission denied`),
+  so rma doesn't rely on it.
 - **Claude Code.** `claude -p --output-format json` reads the prompt on stdin and prints one
   object: `result`, `session_id`, `is_error`, `usage` (this turn only; `input_tokens`
   excludes cached tokens). `--resume ID` keeps the id. An unknown id: exit 1, stderr `No

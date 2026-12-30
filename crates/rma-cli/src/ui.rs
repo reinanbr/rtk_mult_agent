@@ -68,6 +68,13 @@ pub fn magenta(s: &str) -> String {
     paint("35", s)
 }
 
+/// Columns to write in: the terminal's, at most 100 so that text stays readable.
+pub fn width() -> usize {
+    terminal_size::terminal_size()
+        .map_or(80, |(w, _)| w.0 as usize)
+        .clamp(30, 100)
+}
+
 /// Status marks for check lists.
 pub fn ok_mark() -> String {
     bold_green("✓")

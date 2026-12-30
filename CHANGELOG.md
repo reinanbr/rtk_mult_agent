@@ -5,6 +5,27 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `rma chat` team mode: `/team GOAL` (or `--mode team`) for any kind of project. The
+  agents plan, examine the plan, share a task board, do the tasks one at a time, review
+  each other's work and check the goal, two of them, before it counts as reached. Work can
+  be sent back; a blocked task or one whose agent fails goes to another agent; the team
+  asks the user when nobody can go on. `/tasks` shows the board. `--turns` and
+  `team_max_turns` (60) limit a run; `/resume` continues it.
+- `/allow RULE`, `--allow` and `allow` in an agent's config: permission rules for Claude Code
+  in a chat, where nobody can approve a call.
+- The chat shows what each agent is doing while it works: files read, edits, commands.
+
+### Changed
+- In a terminal, `rma chat` renders Markdown (headings, lists, tables, code, quotes) and
+  marks who speaks by color. Piped output is unchanged.
+- An agent's CLI session is renewed by its real size, not by the tokens of all requests
+  of a turn, so agents that work on files keep their memory between turns.
+
+### Fixed
+- Stopping Codex during a command left empty `.git`, `.agents`, `.codex` and `.aws` folders
+  of its sandbox in the project and in `/tmp`; rma now removes them.
+
 ## [0.2.15] - 2026-12-29
 
 ### Added

@@ -23,6 +23,10 @@ pub enum Command {
         text: String,
     },
     Debate(String),
+    /// A goal for the agents to reach together.
+    Team(String),
+    Tasks,
+    Allow(Option<String>),
     Mode(Option<CollabMode>),
     Round,
     Pause,
@@ -68,6 +72,7 @@ impl Command {
                 | Ask { .. }
                 | Reply { .. }
                 | Debate(_)
+                | Team(_)
                 | Round
                 | Resume
                 | Summary
@@ -133,7 +138,8 @@ pub fn parse_mode(s: &str) -> Result<CollabMode> {
         "debate" => CollabMode::Debate,
         "directed" => CollabMode::Directed,
         "moderator" => CollabMode::Moderator,
-        _ => bail!("modes: independent, collaborative, debate, directed, moderator"),
+        "team" => CollabMode::Team,
+        _ => bail!("modes: independent, collaborative, debate, directed, moderator, team"),
     })
 }
 
@@ -144,6 +150,7 @@ pub fn mode_name(m: CollabMode) -> &'static str {
         CollabMode::Debate => "debate",
         CollabMode::Directed => "directed",
         CollabMode::Moderator => "moderator",
+        CollabMode::Team => "team",
     }
 }
 
@@ -197,6 +204,9 @@ pub fn parse(line: &str, agents: &[String]) -> Result<Command> {
             Command::Reply { id, text }
         }
         "debate" => Command::Debate(need("<subject>")?),
+        "team" => Command::Team(need("<goal>")?),
+        "tasks" => Command::Tasks,
+        "allow" => Command::Allow(opt()),
         "mode" => Command::Mode(opt().map(|m| parse_mode(&m)).transpose()?),
         "round" => Command::Round,
         "pause" => Command::Pause,
@@ -248,9 +258,15 @@ Talk
   /ask <agent> [id] <text>   a question; with a message id, the agent answers that message
   /reply <id> <text>         answer a message; its author goes next
   /debate <subject>          debate: own analysis, criticism, revision, moderator
-  /mode [name]               independent, collaborative, debate, directed, moderator
+  /mode [name]               independent, collaborative, debate, directed, moderator, team
+Work
+  /team <goal>               the agents plan, share the tasks, do them, review each other
+                             and check the result; write at any time to steer them
+  /tasks                     the task board
+  /allow [rule]              let Claude Code make calls it was refused, in this
+                             conversation: Bash(npm test *); without a rule: the list
 Control
-  /round                     next round (one more, if the last is over)
+  /round                     next round or team turn (one more, if the last is over)
   /pause  /resume  /stop     hold after this turn, go on, stop the agents now
   /checkpoint [name]         save the conversation as it is
 Look (no tokens)

@@ -1,16 +1,18 @@
 //! `rma chat`: the terminal side of [`rma_collab`] (docs/COLLABORATION.md).
 
-use crate::ui;
+use crate::{markdown, ui};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use rma_collab::bridge::Bridge;
 use rma_collab::command::{self, mode_name, Command, Filter};
-use rma_collab::context::{parse_reply, Context as Shared, Topic, NOTES_OPEN};
+use rma_collab::context::{
+    parse_reply, Context as Shared, Entry, Note, TaskState, Topic, NOTES_OPEN,
+};
 use rma_collab::engine::{self, Engine, Event};
 use rma_collab::message::{Kind, Message, USER};
 use rma_collab::privacy::printable;
 use rma_collab::prompt::Task;
-use rma_collab::store::{self, Store};
+use rma_collab::store::{self, RunStatus, Store};
 use rma_core::config::{AdapterKind, AgentAccess, CollabMode, CollaborationConfig};
 use rma_core::{paths, Config};
 use std::collections::VecDeque;
@@ -28,12 +30,19 @@ pub struct StartOpts {
     /// Agents that take part (default: every enabled one that is installed).
     #[arg(long, value_delimiter = ',')]
     agents: Vec<String>,
-    /// independent, collaborative, debate, directed or moderator.
+    /// independent, collaborative, debate, directed, moderator or team.
     #[arg(long)]
     mode: Option<String>,
     /// Most rounds per discussion.
     #[arg(long)]
     rounds: Option<u32>,
+    /// Most turns a team takes for a goal before it asks (/team, --mode team).
+    #[arg(long)]
+    turns: Option<u32>,
+    /// Permission rule for Claude Code in this conversation, e.g. "Bash(npm test *)".
+    /// Can be repeated.
+    #[arg(long)]
+    allow: Vec<String>,
     /// Go on without waiting for /round (the default; overrides the config).
     #[arg(long)]
     auto: bool,
@@ -160,7 +169,7 @@ pub fn run(
                 Some(id) => reopen(id.as_deref(), cfg, &opts)?,
                 None => start(cfg, &opts)?,
             };
-            interactive(s, cfg)
+            interactive(s, cfg, &opts.allow)
         }
         Some(ChatAction::Send {
             session,
@@ -172,7 +181,7 @@ pub fn run(
                 Some(id) => reopen(Some(&id), cfg, &opts)?,
                 None => start(cfg, &opts)?,
             };
-            one_shot(s, cfg, &line.join(" "), json)
+            one_shot(s, cfg, &line.join(" "), json, &opts.allow)
         }
         Some(ChatAction::List) => {
             let all = store::list(&root());
@@ -360,6 +369,12 @@ fn tuned(mut cfg: CollaborationConfig, o: &StartOpts) -> Result<CollaborationCon
         }
         cfg.max_rounds = r;
     }
+    if let Some(t) = o.turns {
+        if !(1..=engine::HARD_MAX_TURNS).contains(&t) {
+            bail!("choose 1 to {} turns", engine::HARD_MAX_TURNS);
+        }
+        cfg.team_max_turns = t;
+    }
     if o.auto {
         cfg.require_user_approval = false;
     }
@@ -527,7 +542,7 @@ fn work(e: &Engine, c: Command) -> Result<()> {
         }
         Command::Say(t) => e.discuss(mode, &t, false),
         Command::All(t) => e.discuss(
-            if mode == CollabMode::Directed {
+            if matches!(mode, CollabMode::Directed | CollabMode::Team) {
                 CollabMode::Debate
             } else {
                 mode
@@ -536,6 +551,7 @@ fn work(e: &Engine, c: Command) -> Result<()> {
             true,
         ),
         Command::Debate(t) => e.discuss(CollabMode::Debate, &t, false),
+        Command::Team(t) => e.team(&t),
         Command::Direct { agent, text } => e.direct(&agent, None, false, &text),
         Command::Ask { agent, about, text } => e.direct(&agent, about.as_deref(), true, &text),
         Command::Reply { id, text } => e.reply(&id, &text),
@@ -546,9 +562,18 @@ fn work(e: &Engine, c: Command) -> Result<()> {
     }
 }
 
-fn one_shot(s: Store, cfg: CollaborationConfig, line: &str, json: bool) -> Result<i32> {
+fn one_shot(
+    s: Store,
+    cfg: CollaborationConfig,
+    line: &str,
+    json: bool,
+    allow: &[String],
+) -> Result<i32> {
     let (tx, rx) = mpsc::channel();
     let e = engine_with(s, cfg, &tx)?;
+    for r in allow {
+        e.allow(r)?;
+    }
     let c = command::parse(line, &e.store.meta()?.agents)?;
     if !c.runs_agents() {
         local(&e, c)?;
@@ -571,6 +596,12 @@ fn one_shot(s: Store, cfg: CollaborationConfig, line: &str, json: bool) -> Resul
             }
             In::Idle(r) => {
                 r?;
+                // A team works around an agent that fails; what counts is the goal.
+                if let Some(run) = e.store.meta()?.run {
+                    if run.mode == CollabMode::Team {
+                        code = i32::from(run.status != RunStatus::Done);
+                    }
+                }
                 eprintln!("{}", ui::dim(&format!("conversation {}", e.store.id())));
                 return Ok(code);
             }
@@ -579,9 +610,12 @@ fn one_shot(s: Store, cfg: CollaborationConfig, line: &str, json: bool) -> Resul
     }
 }
 
-fn interactive(s: Store, cfg: CollaborationConfig) -> Result<i32> {
+fn interactive(s: Store, cfg: CollaborationConfig, allow: &[String]) -> Result<i32> {
     let (tx, rx) = mpsc::channel();
     let e = engine_with(s, cfg, &tx)?;
+    for r in allow {
+        e.allow(r)?;
+    }
     let tty = std::io::stdin().is_terminal();
     println!(
         "{} {}",
@@ -671,7 +705,8 @@ fn interactive(s: Store, cfg: CollaborationConfig) -> Result<i32> {
                 c @ (Command::Direct { .. }
                 | Command::Ask { .. }
                 | Command::Reply { .. }
-                | Command::Debate(_))
+                | Command::Debate(_)
+                | Command::Team(_))
                     if busy =>
                 {
                     e.control.cancel.store(true, Ordering::SeqCst);
@@ -736,8 +771,13 @@ fn status(e: &Engine) -> Result<String> {
     let mut s = format!("── {}", mode_name(m.mode));
     if let Some(r) = &m.run {
         s.push_str(&format!(
-            " · {} round {}/{} {:?}",
+            " · {} {} {}/{} {:?}",
             mode_name(r.mode),
+            if r.mode == CollabMode::Team {
+                "turn"
+            } else {
+                "round"
+            },
             r.round,
             r.max_rounds,
             r.status
@@ -783,7 +823,25 @@ fn local(e: &Engine, c: Command) -> Result<()> {
                 );
             }
         }
-        Command::Context => print!("{}", printable(&s.context()?.markdown())),
+        Command::Context => show_markdown(&s.context()?.markdown()),
+        Command::Allow(rule) => {
+            let rules = match rule {
+                Some(r) => e.allow(&r)?,
+                None => s.meta()?.allow,
+            };
+            println!(
+                "Claude Code may also use, in this conversation: {}",
+                if rules.is_empty() {
+                    "nothing yet".into()
+                } else {
+                    printable(&rules.join(", "))
+                }
+            );
+        }
+        Command::Tasks => match e.board()? {
+            b if b.is_empty() => println!("no tasks: /team <goal> gives the agents one"),
+            b => println!("{}", board(&b)),
+        },
         Command::History(f) => {
             for m in f.apply(&s.messages()?) {
                 print_message(m);
@@ -791,7 +849,7 @@ fn local(e: &Engine, c: Command) -> Result<()> {
         }
         Command::Show(id) => {
             let m = s.message(&id)?;
-            print!("{}", printable(&store::markdown_message(&m)));
+            show_markdown(&store::markdown_message(&m));
         }
         Command::Consensus => {
             let c = s.context()?;
@@ -920,7 +978,141 @@ fn name(who: &str) -> String {
     }
 }
 
+fn show_markdown(md: &str) {
+    let md = printable(md);
+    if !ui::enabled() {
+        return print!("{md}");
+    }
+    for l in markdown::render(&md, ui::width()) {
+        println!("{l}");
+    }
+}
+
+/// The color of who speaks.
+fn tint(who: &str, s: &str) -> String {
+    match who {
+        USER => ui::green(s),
+        "claude" => ui::yellow(s),
+        "codex" => ui::cyan(s),
+        _ => ui::magenta(s),
+    }
+}
+
+/// How a kind of note is shown: its mark and its text.
+fn note_line(n: &Note) -> Option<(String, String)> {
+    let id = |i: &Option<String>| i.clone().unwrap_or_default();
+    let (mark, text) = match n {
+        Note::Entry {
+            topic,
+            text,
+            about,
+            to,
+        } => {
+            let mark = match topic {
+                Topic::Agreement => ui::green("+ "),
+                Topic::Disagreement => ui::red("- "),
+                Topic::Question => ui::yellow("? "),
+                _ => ui::dim("· "),
+            };
+            let mut head = topic.as_str().to_string();
+            if let Some(a) = about {
+                head.push_str(&format!(" {a}"));
+            }
+            if let Some(t) = to {
+                head.push_str(&format!(" @{t}"));
+            }
+            (mark, format!("*{head}:* {text}"))
+        }
+        Note::Task { to, text } => {
+            let to = to.as_ref().map_or(String::new(), |t| format!("**@{t}** "));
+            (ui::dim("☐ "), format!("{to}{text}"))
+        }
+        Note::Finished(i, t) => (ui::green("✔ "), format!("**{} finished** {t}", id(i))),
+        Note::Approve(i, t) => (ui::green("✔ "), format!("**{} approved** {t}", id(i))),
+        Note::Rework(i, t) => (ui::red("↺ "), format!("**{} sent back** {t}", id(i))),
+        Note::Blocked(i, t) => (ui::red("■ "), format!("**{} blocked** {t}", id(i))),
+        Note::Drop(i, t) => (ui::dim("✕ "), format!("**{} dropped** {t}", id(i))),
+        Note::Achieved => (ui::green("★ "), "**goal reached**".into()),
+        // Bookkeeping between the agents and rma.
+        Note::Answers(_) | Note::Need(_) | Note::Done => return None,
+    };
+    Some((mark, printable(&text)))
+}
+
+/// The task board, one line per task.
+fn board(tasks: &[Entry]) -> String {
+    let done = tasks.iter().filter(|e| !e.open).count();
+    let mut out = format!(
+        "{} {}",
+        ui::bold(&format!("Tasks {done}/{}", tasks.len())),
+        ui::bar(done as f64 / tasks.len().max(1) as f64, 20)
+    );
+    for e in tasks {
+        let who = e.to.as_deref().unwrap_or("?");
+        let dropped = e.note.as_deref().is_some_and(|n| n.starts_with("dropped"));
+        let (mark, state) = match e.state {
+            _ if !e.open && dropped => (ui::dim("✕"), "dropped"),
+            _ if !e.open => (ui::green("✔"), ""),
+            Some(TaskState::Review) => (ui::yellow("◐"), "in review"),
+            Some(TaskState::Rework) => (ui::red("↺"), "sent back"),
+            Some(TaskState::Blocked) => (ui::red("■"), "blocked"),
+            _ => (ui::dim("☐"), ""),
+        };
+        let room = ui::width().saturating_sub(24 + who.len() + state.len());
+        let one = printable(&e.text).replace('\n', " ");
+        let mut text: String = one.chars().take(room).collect();
+        if text.len() < one.len() {
+            text.push('…');
+        }
+        let text = if e.open { text } else { ui::dim(&text) };
+        out.push_str(&format!(
+            "\n  {mark} {} {} {text} {}",
+            ui::dim(&format!("{:<4}", e.id)),
+            tint(who, who),
+            ui::dim(state)
+        ));
+    }
+    out
+}
+
+/// In a terminal: a colored edge in the speaker's color, Markdown rendered inside.
+fn print_card(m: &Message) {
+    let edge = tint(&m.sender, "┃");
+    let mut info = vec![];
+    if m.recipients.len() == 1 && m.recipients[0] != USER {
+        info.push(format!("to {}", m.recipients[0]));
+    }
+    if !matches!(m.kind, Kind::AgentResponse | Kind::UserMessage) {
+        info.push(m.kind.as_str().replace('_', " "));
+    }
+    info.push(m.id.clone());
+    if let Some(o) = &m.origin {
+        info.push(printable(o));
+    }
+    println!(
+        "\n{edge} {}  {}",
+        name(&m.sender),
+        ui::dim(&info.join(" · "))
+    );
+    let (prose, notes) = parse_reply(&m.content);
+    for l in markdown::render(&printable(&prose), ui::width() - 2) {
+        println!("{edge} {l}");
+    }
+    let notes: Vec<_> = notes.iter().filter_map(note_line).collect();
+    if m.sender != USER && !notes.is_empty() {
+        println!("{edge}");
+        for (mark, text) in notes {
+            for (i, l) in markdown::render(&text, ui::width() - 4).iter().enumerate() {
+                println!("{edge} {}{l}", if i == 0 { &mark } else { "  " });
+            }
+        }
+    }
+}
+
 fn print_message(m: &Message) {
+    if ui::enabled() {
+        return print_card(m);
+    }
     let to = match m.recipients.len() {
         0 => String::new(),
         1 => format!(" → {}", m.recipients[0]),
@@ -948,10 +1140,38 @@ fn print_message(m: &Message) {
     }
 }
 
+fn heading(s: &str) -> String {
+    if !ui::enabled() {
+        return format!("\n{s}");
+    }
+    let rest = ui::width().saturating_sub(s.chars().count() + 4);
+    format!(
+        "\n{} {} {}",
+        ui::dim("──"),
+        ui::bold(s),
+        ui::dim(&"─".repeat(rest))
+    )
+}
+
 fn event_line(e: &Event) -> Option<String> {
     Some(match e {
         Event::Message(_) => return None,
-        Event::Round { round, max } => ui::bold(&format!("\nRound {round}/{max}")),
+        Event::Round { round, max } => heading(&format!("Round {round}/{max}")),
+        Event::Step {
+            turn,
+            max,
+            agent,
+            what,
+        } => heading(&format!("Turn {turn}/{max} · {agent} {what}")),
+        Event::Activity { agent, text } => {
+            let text: String = printable(text)
+                .chars()
+                .take(ui::width().saturating_sub(4))
+                .collect();
+            format!("{} {}", tint(agent, "  ›"), ui::dim(&text))
+        }
+        Event::Board(tasks) if tasks.is_empty() => return None,
+        Event::Board(tasks) => format!("\n{}", board(tasks)),
         Event::Started { agent } => ui::dim(&format!("{agent} is thinking…")),
         Event::Finished { agent, usage, secs } => ui::dim(&format!(
             "{agent} answered in {secs} s ({} tokens in, {} out)",

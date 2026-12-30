@@ -70,6 +70,7 @@ fn timeout_and_cancel_providers_with_blocked_stdin() {
         ..Default::default()
     });
     let mut turn = Turn {
+        allow: vec![],
         system: String::new(),
         prompt: "x".repeat(200_000),
         session: None,
@@ -111,4 +112,39 @@ fn a_released_conversation_can_be_opened_again_at_once() {
         failed
     });
     assert_eq!(failed, 0);
+}
+
+/// Codex leaves empty folders of its sandbox in the project when it is interrupted.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_codex_leaves_no_folders_behind() {
+    use rma_collab::adapter::{Adapter, AdapterError, CodexCli, Turn};
+    use std::os::unix::fs::PermissionsExt;
+    let bin = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let exe = bin.path().join("codex");
+    std::fs::write(
+        &exe,
+        "#!/bin/sh\nmkdir .git .agents .codex; echo mine > .codex/file; sleep 10\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir(dir.path().join(".aws")).unwrap();
+    let codex = CodexCli(rma_core::config::CollabAgentConfig {
+        binary: exe.display().to_string(),
+        ..Default::default()
+    });
+    let turn = Turn {
+        allow: vec![],
+        system: String::new(),
+        prompt: String::new(),
+        session: None,
+        cwd: dir.path().to_owned(),
+        timeout: std::time::Duration::from_millis(400),
+    };
+    let r = codex.run(&turn, &std::sync::atomic::AtomicBool::new(false));
+    assert!(matches!(r, Err(AdapterError::TimedOut(_))), "{r:?}");
+    let has = |n: &str| dir.path().join(n).exists();
+    assert!(!has(".git") && !has(".agents"));
+    assert!(has(".codex") && has(".aws"), "not empty, or there before");
 }

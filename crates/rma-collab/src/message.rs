@@ -24,11 +24,16 @@ pub enum Kind {
     Summary,
     ContextUpdate,
     Moderation,
+    /// Team mode: planning, a task's work, its review, the check of the whole goal.
+    Plan,
+    Work,
+    Review,
+    Check,
     Error,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 13] = [
+    pub const ALL: [Kind; 17] = [
         Kind::UserMessage,
         Kind::AgentResponse,
         Kind::Question,
@@ -41,6 +46,10 @@ impl Kind {
         Kind::Summary,
         Kind::ContextUpdate,
         Kind::Moderation,
+        Kind::Plan,
+        Kind::Work,
+        Kind::Review,
+        Kind::Check,
         Kind::Error,
     ];
 
@@ -58,6 +67,10 @@ impl Kind {
             Kind::Summary => "summary",
             Kind::ContextUpdate => "context_update",
             Kind::Moderation => "moderation",
+            Kind::Plan => "plan",
+            Kind::Work => "work",
+            Kind::Review => "review",
+            Kind::Check => "check",
             Kind::Error => "error",
         }
     }

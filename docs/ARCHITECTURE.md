@@ -306,6 +306,13 @@ this way:
 - **Opinions aren't facts.** Agents record notes in a `<notes>` block. `fact` from an agent
   is filed as an interpretation; the store refuses facts and decisions from anyone but the
   user. A moderator's or summary's notes are ignored except questions.
+- **Team mode** (`engine/team.rs`): whose turn it is follows from the messages and the
+  board (`Topic::Task` entries moved by `Change::Mark`), so nothing is lost in a crash.
+  Agents move the board only with notes, and only as their turn allows: `finished` in a
+  work turn, `approve`/`rework` in a review turn for the tasks under review, `achieved` in
+  a check. A turn without a verdict counts as no progress.
+- **Live activity**: `Adapter::run_live` reads the CLIs' event streams
+  (`--output-format stream-json`, `codex exec --json`), redacted and cut to one line.
 - **Untrusted replies.** Agents' text goes to the others inside tags it can't close, under
   a rule to judge it and not obey it; it is never run as a command, and control characters
   are removed before printing. Imported answers can't be signed as the user or as an agent

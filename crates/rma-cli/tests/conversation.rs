@@ -327,3 +327,81 @@ printf '%s\n' '{"type":"result","session_id":"s","result":"DONE","permission_den
     assert!(err.contains("claude changed: made.txt"), "{err}");
     assert!(err.contains("Bash(npm publish)"), "{err}");
 }
+
+#[test]
+fn a_terminal_gets_markdown_and_live_activity() {
+    let dir = fixture();
+    let root = dir.path();
+    executable(
+        root,
+        "claude",
+        r#"
+cat > /dev/null
+printf '%s\n' '{"type":"assistant","parent_tool_use_id":null,"message":{"usage":{"input_tokens":7},"content":[{"type":"tool_use","name":"Read","input":{"file_path":"src/x.rs"}}]}}' '{"type":"user","message":{"content":"FILE-BODY"}}' '{"type":"result","session_id":"s","result":"**bold** \u001b[2Jtail\n\n| a | b |\n|---|---|\n| 1 | 2 |\n<notes>\nquestion @user: \u001b[31mwhy\n</notes>","usage":{"input_tokens":10,"output_tokens":2}}'
+"#,
+    );
+    let show = |color: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_rma"))
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env("HOME", root)
+            .env("RMA_HOME", root)
+            .env(color, "1")
+            .current_dir(root)
+            .args(["chat", "send", "--agents", "claude", "/all", "hi"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            err.contains("Read src/x.rs") && !err.contains("FILE-BODY"),
+            "{err}"
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let out = show("CLICOLOR_FORCE");
+    assert!(
+        out.contains("\x1b[1mbold\x1b[0m") && out.contains("┼"),
+        "{out}"
+    );
+    // The agent's own escape codes never reach the terminal.
+    assert!(
+        !out.contains("\x1b[2J") && !out.contains("\x1b[31mwhy"),
+        "{out}"
+    );
+    let out = show("NO_COLOR");
+    assert!(out.contains("**bold**") && !out.contains('\x1b'), "{out}");
+}
+
+#[test]
+fn only_the_users_rules_reach_claude_code() {
+    let dir = fixture();
+    let root = dir.path();
+    let args = || fs::read_to_string(root.join("claude.args")).unwrap();
+    run(
+        root,
+        &["chat"],
+        "/allow Bash(npm test *)\n/allow --bad\n/ask claude hi\n",
+    );
+    assert!(
+        args().contains(r#"{"permissions":{"allow":["Bash(npm test *)"]}}"#),
+        "{}",
+        args()
+    );
+    run(root, &["chat", "--resume"], "/ask claude again\n");
+    assert!(args().contains("npm test"), "kept with the conversation");
+    run(root, &["chat"], "/ask claude hi\n");
+    assert!(
+        !args().contains("--settings"),
+        "another conversation has none"
+    );
+    run(
+        root,
+        &["chat", "--access", "read", "--allow", "Bash(x *)"],
+        "/ask claude hi\n",
+    );
+    assert!(
+        !args().contains("--settings"),
+        "access read stays read-only"
+    );
+}

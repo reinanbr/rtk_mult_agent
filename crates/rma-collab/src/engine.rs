@@ -1,9 +1,13 @@
-//! Who speaks when. The engine runs one operation at a time and returns; nothing makes
-//! agents answer each other outside a run, and a run has a fixed number of rounds, so a
+//! Who speaks when. Team mode is in [`team`].
+//! The engine runs one operation at a time and returns; nothing makes
+//! agents answer each other outside a run, and a run has a limit of rounds, so a
 //! conversation cannot loop on its own.
 
+mod team;
+pub use team::HARD_MAX_TURNS;
+
 use crate::adapter::{self, Adapter, AdapterError, Turn};
-use crate::context::{parse_reply, Change, Context, Note, Topic};
+use crate::context::{parse_reply, Change, Context, Entry, Note, Topic};
 use crate::message::{Draft, Kind, Message, Usage, SYSTEM, USER};
 use crate::prompt::{self, Input, Task};
 use crate::store::{self, AgentState, EngineLock, Run, RunStatus, Store};
@@ -39,6 +43,20 @@ pub enum Event {
     Started {
         agent: String,
     },
+    /// What an agent is doing: a file read, a command.
+    Activity {
+        agent: String,
+        text: String,
+    },
+    /// A team turn begins.
+    Step {
+        turn: u32,
+        max: u32,
+        agent: String,
+        what: String,
+    },
+    /// The team's tasks, after a change.
+    Board(Vec<Entry>),
     Finished {
         agent: String,
         usage: Usage,
@@ -77,6 +95,7 @@ struct Speak<'a> {
     blind: bool,
     reply_to: Option<String>,
     dedup: Option<String>,
+    brief: Option<String>,
 }
 
 impl Engine {
@@ -238,6 +257,25 @@ impl Engine {
         })
     }
 
+    /// `/allow`: Claude Code may make these calls without asking, in this conversation.
+    /// Only the user gets here; nothing an agent writes does.
+    pub fn allow(&self, rule: &str) -> Result<Vec<String>> {
+        static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let re = RE.get_or_init(|| {
+            regex::Regex::new(r"^[A-Za-z][\w-]*(\([^\n]+\))?$").expect("valid pattern")
+        });
+        let rule = rule.trim();
+        if !re.is_match(rule) {
+            bail!("rules look like Bash(cargo test *), WebFetch or WebFetch(domain:docs.rs)");
+        }
+        let m = self.store.update_meta(|m| {
+            if !m.allow.iter().any(|r| r == rule) {
+                m.allow.push(rule.into());
+            }
+        })?;
+        Ok(m.allow)
+    }
+
     pub fn close(&self, id: &str, note: Option<String>) -> Result<Context> {
         self.store.change(Change::Close {
             id: id.into(),
@@ -285,6 +323,9 @@ impl Engine {
         if mode == CollabMode::Directed {
             bail!("directed mode: say who should answer, with /<agent> or /ask");
         }
+        if mode == CollabMode::Team {
+            return self.team_say(text);
+        }
         let agents = self.agents()?;
         let topic = self.post_user(&agents, Kind::UserMessage, None, text)?;
         let single = single || mode == CollabMode::Independent;
@@ -303,6 +344,7 @@ impl Engine {
                 },
                 single,
                 status: RunStatus::Open,
+                base: 0,
             });
         })?;
         self.advance(None)
@@ -312,6 +354,9 @@ impl Engine {
     /// adds a single round.
     pub fn round(&self) -> Result<()> {
         let run = self.current_run()?;
+        if run.mode == CollabMode::Team {
+            return self.team_resume(Some(1));
+        }
         if self.unanswered(&run)?.is_empty() {
             if run.mode == CollabMode::Independent {
                 bail!("independent mode has one round: use /debate, or /mode to change");
@@ -331,6 +376,9 @@ impl Engine {
     /// last round get another try.
     pub fn resume(&self) -> Result<()> {
         let run = self.current_run()?;
+        if run.mode == CollabMode::Team {
+            return self.team_resume(None);
+        }
         let missing = self.without_reply(&run)?;
         if missing.is_empty() && run.status == RunStatus::Done {
             bail!("nothing to resume: /round adds a round");
@@ -388,6 +436,7 @@ impl Engine {
             blind: false,
             reply_to: Some(reply_to),
             dedup: None,
+            brief: None,
         })?;
         Ok(())
     }
@@ -423,6 +472,7 @@ impl Engine {
             blind: false,
             reply_to: None,
             dedup: None,
+            brief: None,
         })?;
         Ok(())
     }
@@ -665,6 +715,7 @@ impl Engine {
                 blind: run.mode == CollabMode::Independent,
                 reply_to: Some(run.topic.clone()),
                 dedup: Some(format!("run{}-round{}-{agent}", run.id, run.round)),
+                brief: None,
             })
         };
         if sequential {
@@ -719,6 +770,7 @@ impl Engine {
             blind: false,
             reply_to: Some(run.topic.clone()),
             dedup: Some(key),
+            brief: None,
         })?;
         Ok(!self.cancelled())
     }
@@ -824,9 +876,10 @@ impl Engine {
             summarize: self.cfg.context.summarize,
             snapshot_chars: self.cfg.context.snapshot_chars,
             task: s.task,
-            target: (s.task == Task::Direct)
+            target: (s.task == Task::Direct || s.brief.is_some())
                 .then_some(s.reply_to.as_deref())
                 .flatten(),
+            brief: s.brief.as_deref(),
         });
         let others: Vec<_> = self
             .agents()?
@@ -914,9 +967,16 @@ impl Engine {
                 prompt: p.text.clone(),
                 session: state.native_session.clone(),
                 cwd: cwd.clone(),
+                allow: self.store.meta()?.allow,
                 timeout: Duration::from_secs(self.cfg.turn_timeout_secs.max(1)),
             };
-            match adapter.run(&turn, &self.control.cancel) {
+            let live = |text| {
+                self.emit(Event::Activity {
+                    agent: s.agent.into(),
+                    text,
+                })
+            };
+            match adapter.run_live(&turn, &self.control.cancel, &live) {
                 Ok(r) => break (r, p),
                 // Once: the second try has no session to lose.
                 Err(AdapterError::SessionLost) if state.native_session.is_some() => {
@@ -978,7 +1038,9 @@ impl Engine {
                 Usage::default()
             };
             st.native_session = reply.session.clone();
-            st.last_input = usage.input;
+            // Every request of the turn re-reads the session: without the CLI's own number,
+            // the average is the best estimate of its size.
+            st.last_input = reply.context.unwrap_or(usage.input / (reply.calls + 1));
             st.access = Some(access);
             st.turns += 1;
             st.usage.add(usage);
@@ -1019,7 +1081,7 @@ impl Engine {
         }
         if !reply.denied.is_empty() {
             self.emit(Event::Notice(format!(
-                "{} was not allowed to use: {} (add a permission rule in its own settings to allow it)",
+                "{} was not allowed to use: {} (to allow such calls in this conversation: /allow Bash(<command> *))",
                 s.agent,
                 reply.denied.join(", ")
             )));
@@ -1148,7 +1210,8 @@ pub fn record_reply(store: &Store, c: Contribution) -> Result<Option<Message>> {
                     })?;
                 }
             }
-            Note::Need(_) | Note::Done => {}
+            // Team notes are applied by the turn that asked for them.
+            _ => {}
         }
     }
     Ok(Some(m))
@@ -1179,6 +1242,10 @@ pub fn import(
         | Kind::Summary
         | Kind::Moderation
         | Kind::ContextUpdate
+        | Kind::Plan
+        | Kind::Work
+        | Kind::Review
+        | Kind::Check
         | Kind::Error),
     ) = kind
     {
@@ -1249,6 +1316,7 @@ pub fn export_prompt(
         snapshot_chars: cfg.context.snapshot_chars,
         task,
         target: None,
+        brief: None,
     });
     let others: Vec<_> = agents.into_iter().filter(|a| a != agent).collect();
     let text = if cfg.privacy.anonymize || store.meta()?.anonymize {

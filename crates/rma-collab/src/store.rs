@@ -52,6 +52,9 @@ pub struct Run {
     /// `/all`: one round, no moderator. `/round` adds rounds one by one.
     #[serde(default)]
     pub single: bool,
+    /// Team mode: context version when the goal was given. Its tasks come after.
+    #[serde(default)]
+    pub base: usize,
     pub status: RunStatus,
 }
 
@@ -65,6 +68,9 @@ pub struct Meta {
     pub updated: String,
     pub mode: CollabMode,
     pub agents: Vec<String>,
+    /// Permission rules the user gave Claude Code in this conversation (`/allow`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
     /// Project the agents may read, with `access = "read"`.
     pub project: Option<PathBuf>,
     #[serde(default)]
@@ -272,6 +278,7 @@ impl Store {
         let (id, dir) = allocate(root)?;
         let t = now();
         let meta = Meta {
+            allow: vec![],
             anonymize: false,
             id: id.clone(),
             title: title.into(),
@@ -444,10 +451,23 @@ impl Store {
                 author,
                 note: note.map(|n| rma_core::redact::redact(&n).0),
             },
+            Change::Mark {
+                id,
+                author,
+                state,
+                note,
+                to,
+            } => Change::Mark {
+                id,
+                author,
+                state,
+                note: note.map(|n| rma_core::redact::redact(&n).0),
+                to,
+            },
         })?;
         let _l = self.locked()?;
         let mut i = self.refreshed()?;
-        if let Change::Close { id, .. } = &change {
+        if let Change::Close { id, .. } | Change::Mark { id, .. } = &change {
             if Context::replay(&i.changes.items).get(id).is_none() {
                 bail!("no context entry {id}");
             }

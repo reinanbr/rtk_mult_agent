@@ -61,6 +61,9 @@ pub enum CollabMode {
     Directed,
     /// Everyone answers, then the moderator organises the answers.
     Moderator,
+    /// The agents work toward a goal: plan, share tasks, do them, review each other's
+    /// work and check the result.
+    Team,
 }
 
 /// `[collaboration]`: conversations between the user and several agents.
@@ -72,6 +75,8 @@ pub struct CollaborationConfig {
     pub mode: CollabMode,
     /// A run ends when no agent has anything to add, at the latest after this many rounds; `/round` adds one at a time.
     pub max_rounds: u32,
+    /// Turns (plan, task, review, check) a team may take before it waits for `/resume`.
+    pub team_max_turns: u32,
     /// Agents of a round answer at the same time (collaborative mode is sequential).
     pub parallel: bool,
     /// Stop after every round until the user types `/round`.
@@ -97,6 +102,7 @@ impl Default for CollaborationConfig {
             enabled: true,
             mode: CollabMode::default(),
             max_rounds: 8,
+            team_max_turns: 60,
             parallel: true,
             require_user_approval: false,
             stop_on_consensus: false,
@@ -119,8 +125,8 @@ pub struct CollabContextConfig {
     /// Snapshots use the last summary in place of the messages before it. The original
     /// messages are always kept on disk either way.
     pub summarize: bool,
-    /// When an agent's turn reads more than this many tokens, its next turn starts a new
-    /// CLI session from a snapshot (0 = never).
+    /// When an agent's CLI session has grown past this many tokens, its next turn starts a
+    /// new one from a snapshot (0 = never).
     pub max_agent_tokens: u64,
     /// Most characters of past messages in a snapshot; older ones are listed by id.
     pub snapshot_chars: usize,
@@ -183,6 +189,9 @@ pub struct CollabAgentConfig {
     pub model: String,
     pub effort: String,
     pub access: AgentAccess,
+    /// `claude_code` with full access: permission rules besides the user's own, such as
+    /// `Bash(cargo test *)`. Nobody can approve a call in a chat.
+    pub allow: Vec<String>,
     /// `claude_code`: account of `rma account` to use.
     pub account: String,
     /// `command` adapter: program and arguments.
@@ -200,6 +209,7 @@ impl Default for CollabAgentConfig {
             model: String::new(),
             effort: String::new(),
             access: AgentAccess::Full,
+            allow: vec![],
             account: String::new(),
             command: vec![],
             provider: String::new(),

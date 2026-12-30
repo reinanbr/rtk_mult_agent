@@ -184,8 +184,9 @@ channel = false
 # rma chat. Applies only when explicitly starting a conversation.
 [collaboration]
 enabled = true
-mode = "collaborative" # independent | collaborative | debate | directed | moderator
+mode = "collaborative" # independent | collaborative | debate | directed | moderator | team
 max_rounds = 8 # a conversation ends sooner when no agent has more to add
+team_max_turns = 60 # turns a team may take for a goal before it asks
 parallel = true
 require_user_approval = false # true: wait for /round after every round
 stop_on_consensus = false
@@ -208,6 +209,7 @@ adapter = "claude_code"
 # full: what the CLI does on its own in the project (read, edit, run commands), with your
 # settings and permission rules. read: only read files. none: only talk.
 access = "full"
+# allow = ["Bash(npm test *)"] # calls Claude Code would ask about; nobody can answer in a chat
 
 [collaboration.agents.codex]
 adapter = "codex_cli"

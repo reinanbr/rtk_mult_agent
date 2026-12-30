@@ -119,8 +119,44 @@ billing and model limits are controlled by each provider.
 
 ## Commands
 
+### Team mode
+
+`/team GOAL` lets the agents work until the goal is reached, on any kind of project:
+
+```text
+/team Write a CLI that summarises vendas.csv, with tests and a README
+```
+
+1. The lead (`moderator`, else the first agent) looks at the project and records tasks.
+   Another agent examines the plan.
+2. Each task is done by its owner, then reviewed by another agent, which approves it or
+   sends it back. After three returns it changes hands.
+3. When no task is open, two agents check the whole goal. What is missing becomes a new
+   task; the goal is reached when both say so, and the last one writes the report.
+
+The agents take turns because they share the same files. Write at any time: the next turn
+sees it, and the final check covers it. `/tasks` shows the board, `/pause`, `/stop` and
+`/resume` work as usual, also after a crash. The team stops and asks when every agent is
+blocked on a task, after three turns without progress, or after `team_max_turns` (60;
+`--turns N`). If an agent fails (a usage limit, a timeout), the others take over its work;
+with one agent left, that agent also reviews its own work. Team mode needs
+`access = "full"`. The agents are told never to commit, push, publish, deploy, send
+messages or spend money unless you ask. That is an instruction, not a lock: the limits are
+each CLI's own permission rules and sandbox.
+
+Claude Code refuses commands your own rules don't allow, because nobody can answer its
+question in a chat; the chat names them. `/allow Bash(python3 *)` (or `--allow`, or `allow`
+in its config section) lets it use them, for that conversation only; your deny rules still
+win. A program such as `python3` or `npm` can do anything your account can, so allow only
+what you would approve by hand. Codex runs commands in its own sandbox, which writes only
+inside the project.
+
+Every turn is a full agent run, so a goal costs several times what one agent alone would.
+
+### Modes
+
 Use `/mode NAME` to change how plain text is routed. The name is one of
-`independent`, `collaborative`, `debate`, `directed` or `moderator`.
+`independent`, `collaborative`, `debate`, `directed`, `moderator` or `team`.
 Independent gives each agent a separate turn. Collaborative lets later
 speakers read earlier replies. Debate freezes the input for each round.
 Directed requires a named recipient. Moderator adds a moderator turn each

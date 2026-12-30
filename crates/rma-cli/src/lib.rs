@@ -3,6 +3,7 @@
 pub mod account;
 pub mod chat;
 pub mod install;
+mod markdown;
 pub mod proxy_cmd;
 pub mod settings;
 pub mod setup;
