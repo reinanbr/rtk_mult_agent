@@ -6,6 +6,7 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 
 | Version | Date | Bugs fixed | Area |
 |---|---|---|---|
+| [0.2.15](#0215--2026-12-29) | 2026-12-29 | 2 | `rma chat`: conversation lock, Windows lint (found before release) |
 | [0.2.14](#0214--2026-12-18) | 2026-12-18 | 1 | peers channel not loaded from `--mcp-config` (found before release) |
 | [0.2.13](#0213--2026-12-17) | 2026-12-17 | 1 | proxy refused to start after an update |
 | [0.2.12](#0212--2026-12-17) | 2026-12-17 | 2 | rules on rewritten commands; RTK hook forms from upstream PRs |
@@ -23,6 +24,15 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 | [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
 
 ---
+
+## 0.2.15 — 2026-12-29
+
+1. **A chat just closed could be reported as "open in another rma chat"** (`0889b34`, fixed
+   before release). A child process being started by another thread holds a copy of the
+   lock file until its `exec`. A stress test failed 474 of 3000 times; the lock is now
+   retried for up to 500 ms, and the test passes.
+2. **The Windows build failed** (`ae9e553`, fixed before release): a `mut` only Unix needs,
+   with warnings as errors in CI.
 
 ## 0.2.14 — 2026-12-18
 

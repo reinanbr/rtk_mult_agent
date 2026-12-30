@@ -5,6 +5,8 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.15] - 2026-12-29
+
 ### Added
 - `rma chat`: one conversation between you and several agents (Claude Code, Codex CLI, any
   command, or a chat you paste into by hand). Modes: independent, collaborative, debate,
