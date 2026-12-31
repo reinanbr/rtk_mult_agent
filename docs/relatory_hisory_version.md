@@ -6,6 +6,7 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 
 | Version | Date | Bugs fixed | Area |
 |---|---|---|---|
+| [0.2.23](#0223--2026-12-31) | 2026-12-31 | 3 | a part one agent handed another never done; a message for both answered by one; builds failing in Codex's sandbox |
 | [0.2.22](#0222--2026-12-30) | 2026-12-30 | 3 | terminal closing (full in-memory /tmp), orphaned agents, nothing could be copied |
 | [0.2.21](#0221--2026-12-30) | 2026-12-30 | 2 | adb and local ports blocked in Codex's sandbox without a word; empty `/tmp/.git` taken for a repository |
 | [0.2.19](#0219--2026-12-30) | 2026-12-30 | 1 | empty task board shown outside team work |
@@ -28,6 +29,21 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 | [0.2.2](#022--2026-12-15) | 2026-12-15 | 1 | CLI messages |
 | [0.2.1](#021--2026-12-14) | 2026-12-14 | 1 | release workflow |
 | [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
+
+---
+
+## 0.2.23 — 2026-12-31
+
+1. **A part handed to the other agent was never done** (`050d94b`). Codex ended its answer with
+   `question @claude: apply the recommendations…`, the turn was over and the user had to write
+   "claude, do what was said". The question was only recorded. Now the agent it is for takes it
+   up at once, told what the user asked; three hand-offs at most in a row.
+2. **"codex, the UI; claude, the code" was answered by Codex alone** (`050d94b`). A message
+   starting with an agent's name went to that agent only, whoever else it spoke to. It goes to
+   everyone when it also calls another by name.
+3. **Flutter's tests failed in Codex's sandbox** (`050d94b`). The sandbox let Codex write only in
+   the project, and Flutter, Gradle, Cargo and npm write to caches outside it ("Read-only file
+   system"). The caches that exist on the machine are now writable to it.
 
 ---
 

@@ -5,6 +5,8 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.23] - 2026-12-31
+
 ### Added
 - The hook in Codex CLI: `rma init --codex` (and `rma setup`, when Codex is installed) adds rma to
   `~/.codex/hooks.json` for Codex's commands, which then go through RTK's filters and the shared
