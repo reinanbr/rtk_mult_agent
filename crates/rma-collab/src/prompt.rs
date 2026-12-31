@@ -182,7 +182,7 @@ evidence: ...\n\
 conclusion: ...\n\
 agreement m0003: what you agree with\n\
 disagreement m0003: what you dispute, and why\n\
-question @{}: ... (or @user)\n\
+question @{}: ... (or @user; to an agent, it hands that agent the part: rma runs it right after you)\n\
 answers c7 (you answered open question c7)\n\
 need m0002 (send me that message in full)\n\
 done (you have nothing useful to add; the exchange ends when every agent says so)\n\

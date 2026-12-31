@@ -164,7 +164,7 @@ impl Server {
                 let mut g = sink.lock().unwrap_or_else(|e| e.into_inner());
                 if l.starts_with("Turn ") || l.starts_with("Round ") {
                     (g.step, g.doing) = (l, String::new());
-                } else if let Some(d) = l.strip_prefix("  › ") {
+                } else if let Some(d) = l.strip_prefix("  • ").or(l.strip_prefix("  › ")) {
                     g.doing = d.into();
                 } else if ["the team needs you", "✗", "Error", "diverged on: ", "only "]
                     .iter()

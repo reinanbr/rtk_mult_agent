@@ -484,7 +484,7 @@ The daemon starts on demand and exits after 30 idle minutes. See
 - **Several terminals share one daemon**, but each needs the hook: install per project, or
   `rma init --global` (opt-in, see Install).
 - **Handoff compression does not apply to independent sessions**: they don't report to a
-  parent. Hook integration supports Claude Code. The chat command also supports Codex CLI.
+  parent. Hook integration supports Claude Code, and Codex CLI 0.180+ with `rma init --codex`. The chat command also supports Codex CLI.
 - **Different repos share little.** Command results are keyed by repo state; across repos
   only dependency-store reads, `--version`/`--help` and opt-in external queries are shared.
 - **The proxy transforms change behaviour.** `subagent_model` and `subagent_effort` trade

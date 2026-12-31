@@ -2,6 +2,7 @@
 
 pub mod account;
 pub mod chat;
+pub mod codex;
 pub mod install;
 mod markdown;
 pub mod proxy_cmd;
@@ -81,6 +82,9 @@ enum Cmd {
         /// Install in ~/.claude/settings.json instead, replacing RTK's own Bash hook entry.
         #[arg(long)]
         global: bool,
+        /// Install in Codex CLI (~/.codex/hooks.json) instead, and have Codex trust it.
+        #[arg(long, conflicts_with = "global")]
+        codex: bool,
         /// Show what would change, write nothing.
         #[arg(long)]
         dry_run: bool,
@@ -95,6 +99,9 @@ enum Cmd {
     Uninstall {
         #[arg(long)]
         global: bool,
+        /// Remove it from Codex CLI.
+        #[arg(long, conflicts_with = "global")]
+        codex: bool,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -220,6 +227,8 @@ enum Cmd {
 #[derive(Clone, Copy, ValueEnum)]
 enum HookAgent {
     Claude,
+    /// Codex CLI, which speaks Claude Code's hook protocol (`rma init --codex`).
+    Codex,
 }
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
@@ -251,9 +260,7 @@ pub fn main() -> ! {
 
 fn run(cli: Cli) -> Result<i32> {
     match cli.cmd {
-        Cmd::Hook {
-            agent: HookAgent::Claude,
-        } => hook_claude(),
+        Cmd::Hook { agent } => hook(matches!(agent, HookAgent::Codex)),
         Cmd::Setup {
             undo,
             dry_run,
@@ -268,10 +275,26 @@ fn run(cli: Cli) -> Result<i32> {
             allow_reads,
         }),
         Cmd::Init {
+            codex: true,
+            dry_run,
+            show,
+            ..
+        } => {
+            let plan = codex::install(dry_run)?;
+            print_plan("init", &plan, dry_run);
+            if dry_run && show {
+                if let Some(c) = &plan.new_content {
+                    println!("--- {} (after)\n{c}", plan.path.display());
+                }
+            }
+            Ok(0)
+        }
+        Cmd::Init {
             global,
             dry_run,
             project,
             show,
+            ..
         } => {
             let project = resolve_project(project)?;
             let plan = install::init(
@@ -289,9 +312,19 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Uninstall {
+            codex: true,
+            dry_run,
+            ..
+        } => {
+            let plan = codex::uninstall(dry_run)?;
+            print_plan("uninstall", &plan, dry_run);
+            Ok(0)
+        }
+        Cmd::Uninstall {
             global,
             dry_run,
             project,
+            ..
         } => {
             let project = resolve_project(project)?;
             let plan = install::uninstall(scope(global), &project, dry_run)?;
@@ -471,7 +504,11 @@ pub(crate) fn print_plan(what: &str, plan: &install::Plan, dry_run: bool) {
     }
     if !dry_run && !plan.changes.is_empty() {
         let next = if what == "init" {
-            "next: `rma doctor`, then use Claude Code as usual and see `rma gain`"
+            if plan.path.ends_with("hooks.json") {
+                "next: `rma doctor`, then use Codex as usual and see `rma gain --by-agent`"
+            } else {
+                "next: `rma doctor`, then use Claude Code as usual and see `rma gain`"
+            }
         } else {
             "done"
         };
@@ -479,9 +516,12 @@ pub(crate) fn print_plan(what: &str, plan: &install::Plan, dry_run: bool) {
     }
 }
 
-fn hook_claude() -> Result<i32> {
+fn hook(codex: bool) -> Result<i32> {
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
+    if codex {
+        input = codex::tag(&input);
+    }
     let cfg = Config::load_or_default();
     let sink = rma_hook::daemon::LazyDaemon::new(&cfg);
     let ctx = rma_hook::Ctx {
@@ -1261,6 +1301,30 @@ fn doctor() -> Result<i32> {
             format!("rma Bash hook in {}", ours.join(", "))
         },
     );
+    if codex::present() {
+        match codex::status() {
+            (false, _) => check(
+                false,
+                "rma hook not installed in Codex: its commands run unfiltered (run `rma init --codex`)"
+                    .into(),
+            ),
+            (true, Ok(t)) if !t.is_empty() && t.iter().all(|t| t == "trusted" || t == "managed") => {
+                check(true, format!("rma Bash hook in {}", codex::hooks_file().display()))
+            }
+            (true, Ok(t)) => check(
+                false,
+                format!(
+                    "rma hook in {} but Codex does not run it ({}): run `rma init --codex` again",
+                    codex::hooks_file().display(),
+                    if t.is_empty() { "not listed".into() } else { t.join(", ") }
+                ),
+            ),
+            (true, Err(e)) => check(
+                false,
+                format!("rma hook in {}, trust unknown: {e:#}", codex::hooks_file().display()),
+            ),
+        }
+    }
     if !ours.is_empty() && !rtk.is_empty() {
         println!(
             "  {} {}",

@@ -622,6 +622,26 @@ fn launch(e: &Arc<Engine>, c: Command, tx: &Sender<In>) {
 
 fn work(e: &Engine, c: Command) -> Result<()> {
     let mode = e.store.meta()?.mode;
+    // In a debate or a team, questions between agents are part of the work.
+    let hands = match &c {
+        Command::Say(_) => !matches!(mode, CollabMode::Debate | CollabMode::Team),
+        Command::Think(_)
+        | Command::Direct { .. }
+        | Command::Ask { .. }
+        | Command::Reply { .. }
+        | Command::Resume
+        | Command::GoOn(_) => true,
+        _ => false,
+    };
+    let since = e.store.messages()?.len();
+    run_command(e, c, mode)?;
+    if hands {
+        e.hand_off(since)?;
+    }
+    Ok(())
+}
+
+fn run_command(e: &Engine, c: Command, mode: CollabMode) -> Result<()> {
     match c {
         Command::Say(t) if mode == CollabMode::Directed => {
             // The agent the user last spoke to.
@@ -1613,12 +1633,15 @@ fn on_screen(screen: &mut Option<Screen>, ev: &Event) -> Option<String> {
             } else {
                 format!(" · {did}")
             };
-            return Some(ui::dim(&format!(
-                "{agent} answered in {}{did} · {} tokens in, {} out",
+            // A rule, as Codex closes a turn: "─ Worked for 1m02s ─".
+            let text = format!(
+                "─ {agent} worked for {}{did} · {} tokens in, {} out ",
                 screen::took(Duration::from_secs(*secs)),
                 ui::human(usage.input),
                 ui::human(usage.output)
-            )));
+            );
+            let rest = ui::width().saturating_sub(text.chars().count() + 1);
+            return Some(ui::dim(&format!("{text}{}", "─".repeat(rest))));
         }
         Event::Failed { agent, .. } => {
             s.finished(agent);
@@ -2176,11 +2199,11 @@ fn event_line(e: &Event) -> Option<String> {
             ..
         } => heading(&format!("Turn {turn}/{max} · {agent} {what}")),
         Event::Activity { agent, text } => {
-            let text: String = printable(text)
+            let text: String = screen::said(&printable(text).replace('\n', " "))
                 .chars()
                 .take(ui::width().saturating_sub(4))
                 .collect();
-            format!("{} {}", tint(agent, "  ›"), ui::dim(&text))
+            format!("{} {}", tint(agent, "  •"), ui::dim(&text))
         }
         Event::Board(tasks) if tasks.is_empty() => return None,
         Event::Board(tasks) => format!("\n{}", board(tasks, &[])),

@@ -410,7 +410,18 @@ impl CodexCli {
         if access == AgentAccess::Full && (t.network || c.allow.iter().any(|r| r == NETWORK)) {
             cmd.args(["-c", "sandbox_workspace_write.network_access=true"]);
         }
-        if access != AgentAccess::Full {
+        if access == AgentAccess::Full {
+            // Builds write to their tools' caches, outside the project: without these
+            // `flutter test`, `cargo build` or `gradle` fail in the sandbox.
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let roots = tool_caches(home.as_deref(), &which_dirs("flutter"));
+            if !roots.is_empty() {
+                let list: Vec<String> = roots.iter().map(|p| p.display().to_string()).collect();
+                let list = serde_json::to_string(&list).unwrap_or_default();
+                cmd.arg("-c")
+                    .arg(format!("sandbox_workspace_write.writable_roots={list}"));
+            }
+        } else {
             Self::isolate(&mut cmd, access);
         }
         let pick = t.choice.over(&Choice::new(&c.model, &c.effort));
@@ -554,6 +565,60 @@ impl Adapter for CodexCli {
 /// Folders Codex's sandbox creates in the project and the temporary directory to protect
 /// them, and leaves behind when it is stopped during a command (0.180.0, whatever the
 /// signal). An empty `.git` would confuse git. Those that don't exist yet.
+/// Where `bin` is found on PATH: each directory holding it, links followed.
+fn which_dirs(bin: &str) -> Vec<PathBuf> {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| d.join(bin))
+        .filter(|f| f.is_file())
+        .filter_map(|f| std::fs::canonicalize(f).ok())
+        .filter_map(|f| f.parent().map(Path::to_path_buf))
+        .collect()
+}
+
+/// The caches build tools write to that exist here: Dart and Flutter, Gradle and Android,
+/// Cargo, Go, npm, and `~/.cache`. `flutter_bins`: where `flutter` is, for its SDK's cache.
+fn tool_caches(home: Option<&Path>, flutter_bins: &[PathBuf]) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = vec![];
+    if let Some(h) = home {
+        for d in [
+            ".pub-cache",
+            ".dart-tool",
+            ".dartServer",
+            ".flutter",
+            ".config/flutter",
+            ".gradle",
+            ".android",
+            ".cargo/registry",
+            ".cargo/git",
+            "go/pkg",
+            ".npm",
+            ".cache",
+            // rtk's history, for `rma gain` to match what it saved under Codex.
+            ".local/share/rtk",
+            // Flutter from snap keeps its SDK here.
+            "snap/flutter/common",
+        ] {
+            v.push(h.join(d));
+        }
+    }
+    if let Some(r) = std::env::var_os("FLUTTER_ROOT") {
+        v.push(PathBuf::from(r).join("bin/cache"));
+    }
+    for b in flutter_bins {
+        // <sdk>/bin/flutter; snap's /snap/bin/flutter is a launcher, not the SDK.
+        if b.ends_with("bin") && !b.starts_with("/snap") && !b.starts_with("/usr") {
+            v.push(b.join("cache"));
+        }
+    }
+    v.retain(|p| p.is_dir());
+    v.sort();
+    v.dedup();
+    v
+}
+
 fn sandbox_mounts(cwd: &Path, tmp: Option<&Path>) -> Vec<PathBuf> {
     let tmp = tmp.map_or_else(std::env::temp_dir, Path::to_path_buf);
     [cwd.to_path_buf(), tmp]
@@ -1078,6 +1143,19 @@ mod tests {
         assert!(claude.contains("--permission-prompt-tool") && claude.contains("/x/asks"));
         assert!(!claude.contains(NETWORK), "{claude}");
         assert!(args(CodexCli(conf.clone()).command(&t)).contains("network_access=true"));
+        let home = tempfile::tempdir().unwrap();
+        let sdk = home.path().join("flutter/bin");
+        for d in [".pub-cache", ".gradle", "flutter/bin/cache"] {
+            std::fs::create_dir_all(home.path().join(d)).unwrap();
+        }
+        assert_eq!(
+            tool_caches(Some(home.path()), &[sdk.clone(), "/snap/bin".into()]),
+            [
+                home.path().join(".gradle"),
+                home.path().join(".pub-cache"),
+                sdk.join("cache")
+            ]
+        );
         t.read_only = true;
         assert!(!args(ClaudeCode(conf.clone()).command(&t)).contains("--permission-prompt-tool"));
         assert!(!args(CodexCli(conf).command(&t)).contains("network_access"));

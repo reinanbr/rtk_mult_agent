@@ -306,6 +306,14 @@ fn setup(o: &Opts, shell: Shell) -> Result<i32> {
     )?;
     crate::print_plan("1. hook", &plan, o.dry_run);
     allow_reads_step(o, &project)?;
+    if crate::codex::present() {
+        println!();
+        crate::print_plan(
+            "1c. codex hook",
+            &crate::codex::install(o.dry_run)?,
+            o.dry_run,
+        );
+    }
 
     if o.no_proxy {
         println!(
@@ -452,6 +460,13 @@ fn undo(o: &Opts) -> Result<i32> {
         Err(e) => {
             println!("{}", ui::bold_cyan("1. hook"));
             println!("  {} {}", ui::warn_mark(), ui::yellow(&format!("{e:#}")));
+        }
+    }
+    if crate::codex::hooks_file().exists() {
+        println!();
+        match crate::codex::uninstall(o.dry_run) {
+            Ok(plan) => crate::print_plan("1c. codex hook", &plan, o.dry_run),
+            Err(e) => println!("  {} {}", ui::warn_mark(), ui::yellow(&format!("{e:#}"))),
         }
     }
 

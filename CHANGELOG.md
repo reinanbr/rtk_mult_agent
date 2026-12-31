@@ -5,6 +5,34 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- The hook in Codex CLI: `rma init --codex` (and `rma setup`, when Codex is installed) adds rma to
+  `~/.codex/hooks.json` for Codex's commands, which then go through RTK's filters and the shared
+  cache as Claude Code's do, and asks Codex's app-server to trust it (Codex runs no untrusted
+  hook). Codex's calls show as `codex` in `rma gain --by-agent`; `rma doctor` says whether Codex
+  runs the hook; `rma uninstall --codex` takes it out. Verified with codex-cli 0.180.0: the
+  PreToolUse payload and `updatedInput` answer are Claude Code's.
+
+### Fixed
+- An agent that hands another a part (`question @claude: apply the new icon`) gets it done: the
+  other takes it up at once, as if the user had called it, instead of the turn ending with the
+  user left to pass it on. It is told what the user asked and weighs the part against that;
+  three hand-offs at most in a row. Not in debates and teams, where questions are the work.
+- A message that gives each agent its part ("codex, the UI; claude, the code") goes to everyone:
+  it started with a name, so only that agent answered. A name only mentioned ("compare with
+  what claude did") still leaves the message to the one called.
+- Codex can build and test: its sandbox may write to the caches of the build tools that exist
+  here (Dart/Flutter and its SDK's cache, Gradle, Android, Cargo, Go, npm, `~/.cache`). Flutter's
+  tests failed with "Read-only file system".
+
+### Changed
+- The chat's panel reads like Codex's and Claude Code's. Each agent at work has a header saying
+  what it does (Exploring, Editing, Running, Thinking) with its time and counts, and under it a
+  tree of its last steps: what is done in the past tense, reads in a row on one line, what it
+  does now with how long it has been at it. The footer has the keys on the left and the state
+  on the right; `?` in an empty box lists every key. A turn ends with a rule: "─ claude worked
+  for 1m02s · 3 reads · … ─". With Ctrl+O each step is logged as "• Read lib/a.dart".
+
 ## [0.2.22] - 2026-12-30
 
 ### Added

@@ -44,6 +44,8 @@ pub struct Editor {
     project: Option<PathBuf>,
     /// The project's files, listed when the first `@` is typed.
     files: Option<Vec<String>>,
+    /// The keys are listed: `?` in an empty box.
+    help: bool,
 }
 
 /// Something to complete what is being written with.
@@ -219,6 +221,12 @@ impl Editor {
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         let end = self.text.len();
+        // Any key hides the list of keys; `?` in an empty box shows it.
+        let help = std::mem::take(&mut self.help);
+        if k.code == KeyCode::Char('?') && self.text.is_empty() && !ctrl && !alt {
+            self.help = !help;
+            return Act::Edited;
+        }
         let hints = self.hints();
         let chosen = hints.get(self.pick.min(hints.len().saturating_sub(1)));
         match (k.code, chosen) {
@@ -334,8 +342,8 @@ impl Editor {
 /// An agent at work.
 struct Live {
     since: Instant,
-    /// The last steps, in plain words, and when each began.
-    recent: Vec<(String, Instant)>,
+    /// The last steps, the newest last.
+    recent: Vec<Step>,
     /// Reads, edits, commands, others.
     did: [usize; 4],
 }
@@ -343,7 +351,8 @@ struct Live {
 pub fn took(d: Duration) -> String {
     match d.as_secs() {
         s @ 0..60 => format!("{s}s"),
-        s => format!("{}m{:02}s", s / 60, s % 60),
+        s @ 60..3600 => format!("{}m{:02}s", s / 60, s % 60),
+        s => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
     }
 }
 
@@ -353,17 +362,26 @@ fn plural(n: usize, one: &str) -> Option<String> {
 
 impl Live {
     fn act(&mut self, text: &str) {
-        let i = match text.split_whitespace().next().unwrap_or("") {
-            "Read" | "Grep" | "Glob" => 0,
-            "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => 1,
-            "Bash" | "Run" => 2,
+        let s = Step::of(text);
+        let i = match s.doing {
+            Doing::Read | Doing::Search => 0,
+            Doing::Edit | Doing::Write => 1,
+            Doing::Run => 2,
             _ => 3,
         };
         self.did[i] += 1;
-        if self.recent.len() >= STEPS {
+        // Steps of the same kind and thought in a row are one line.
+        let same = self
+            .recent
+            .last()
+            .is_some_and(|l| l.doing == Doing::Think && s.doing == Doing::Think);
+        if same {
+            self.recent.pop();
+        }
+        if self.recent.len() >= KEPT {
             self.recent.remove(0);
         }
-        self.recent.push((plain(text), Instant::now()));
+        self.recent.push(s);
     }
 
     fn summary(&self) -> String {
@@ -374,32 +392,148 @@ impl Live {
             .collect::<Vec<_>>()
             .join(", ")
     }
+
+    /// What it does now, in a word, as Codex heads a group of calls.
+    fn header(&self) -> &'static str {
+        match self.recent.last().map(|s| s.doing) {
+            None | Some(Doing::Think) => "Thinking",
+            Some(Doing::Read | Doing::Search | Doing::Look) => "Exploring",
+            Some(Doing::Edit | Doing::Write) => "Editing",
+            Some(Doing::Run) => "Running",
+            Some(Doing::Hand) => "Handing off",
+            Some(Doing::Todo | Doing::Use) => "Working",
+        }
+    }
+
+    /// Lines under the header: what is done, reads in a row on one line, and what it
+    /// does now with how long it has been at it. The last `n` of them.
+    fn lines(&self, n: usize) -> Vec<(String, Option<Duration>)> {
+        let Some((now, done)) = self.recent.split_last() else {
+            return vec![];
+        };
+        let mut out: Vec<(String, Option<Duration>)> = vec![];
+        let mut reads: Vec<&str> = vec![];
+        for s in done {
+            if s.doing == Doing::Read {
+                if !reads.contains(&s.what.as_str()) {
+                    reads.push(&s.what);
+                }
+                continue;
+            }
+            if !reads.is_empty() {
+                out.push((
+                    format!("Read {}", std::mem::take(&mut reads).join(", ")),
+                    None,
+                ));
+            }
+            out.push((s.done(), None));
+        }
+        if !reads.is_empty() {
+            out.push((format!("Read {}", reads.join(", ")), None));
+        }
+        out.push((now.now(), Some(now.at.elapsed())));
+        let skip = out.len().saturating_sub(n);
+        out.split_off(skip)
+    }
 }
 
-/// Steps of each agent at work kept on the screen.
+/// Lines of each agent at work kept on the screen, and steps kept to make them.
 const STEPS: usize = 3;
+const KEPT: usize = 12;
 
-/// A step as the user would say it: "reads lib/a.dart", "runs flutter analyze".
-fn plain(text: &str) -> String {
-    let (verb, what) = text.split_once(' ').unwrap_or((text, ""));
-    let what = what.trim();
-    let file = |w: &str| w.trim_start_matches("./").to_string();
-    match verb {
-        "Read" => format!("reads {}", file(what)),
-        "Write" => format!("writes {}", file(what)),
-        "Edit" | "MultiEdit" | "NotebookEdit" => format!("edits {}", file(what)),
-        "Grep" | "Glob" | "Search" => format!("searches {what}"),
-        "Bash" | "Run" => format!("runs {}", command_words(what)),
-        "WebFetch" | "WebSearch" => format!("looks up {what}"),
-        "Task" | "Agent" => format!("hands off: {what}"),
-        "TodoWrite" => "updates its to-do list".into(),
-        "" | "thinking" => "thinks".into(),
-        v if v.chars().next().is_some_and(char::is_uppercase) => {
-            format!("uses {v} {what}").trim_end().into()
+/// The kind of a step, as the CLIs name their tools.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Doing {
+    Read,
+    Edit,
+    Write,
+    Search,
+    Run,
+    Look,
+    Hand,
+    Todo,
+    Think,
+    Use,
+}
+
+struct Step {
+    doing: Doing,
+    what: String,
+    at: Instant,
+}
+
+impl Step {
+    fn of(text: &str) -> Step {
+        let (verb, what) = text.split_once(' ').unwrap_or((text, ""));
+        let what = what.trim();
+        let file = |w: &str| w.trim_start_matches("./").to_string();
+        let (doing, what) = match verb {
+            "Read" => (Doing::Read, file(what)),
+            "Write" => (Doing::Write, file(what)),
+            "Edit" | "MultiEdit" | "NotebookEdit" => (Doing::Edit, file(what)),
+            "Grep" | "Glob" | "Search" => (Doing::Search, what.into()),
+            "Bash" | "Run" => (Doing::Run, command_words(what)),
+            "WebFetch" | "WebSearch" => (Doing::Look, what.into()),
+            "Task" | "Agent" => (Doing::Hand, what.into()),
+            "TodoWrite" => (Doing::Todo, String::new()),
+            "" | "thinking" => (Doing::Think, String::new()),
+            v if v.chars().next().is_some_and(char::is_uppercase) => {
+                (Doing::Use, format!("{v} {what}").trim_end().into())
+            }
+            // Codex says what it thinks in words.
+            _ => (Doing::Think, text.trim().into()),
+        };
+        Step {
+            doing,
+            what,
+            at: Instant::now(),
         }
-        // Codex says what it thinks in words.
-        _ => format!("thinks: {text}"),
     }
+
+    /// "Read lib/a.dart", "Ran cargo test": a step that is over.
+    fn done(&self) -> String {
+        self.say(match self.doing {
+            Doing::Read => "Read",
+            Doing::Edit => "Edited",
+            Doing::Write => "Wrote",
+            Doing::Search => "Searched",
+            Doing::Run => "Ran",
+            Doing::Look => "Looked up",
+            Doing::Hand => "Handed off:",
+            Doing::Todo => "Updated the to-do list",
+            Doing::Think => "Thought",
+            Doing::Use => "Used",
+        })
+    }
+
+    /// "Reading lib/a.dart", "Running cargo test": the step under way.
+    fn now(&self) -> String {
+        self.say(match self.doing {
+            Doing::Read => "Reading",
+            Doing::Edit => "Editing",
+            Doing::Write => "Writing",
+            Doing::Search => "Searching",
+            Doing::Run => "Running",
+            Doing::Look => "Looking up",
+            Doing::Hand => "Handing off:",
+            Doing::Todo => "Updating the to-do list",
+            Doing::Think => "Thinking",
+            Doing::Use => "Using",
+        })
+    }
+
+    fn say(&self, verb: &str) -> String {
+        match (self.doing, self.what.as_str()) {
+            (_, "") => verb.into(),
+            (Doing::Think, w) => format!("{verb}: {w}"),
+            (_, w) => format!("{verb} {w}"),
+        }
+    }
+}
+
+/// A step in plain words, for the chat's log of every step (Ctrl+O).
+pub fn said(text: &str) -> String {
+    Step::of(text).done()
 }
 
 /// The programs a command runs, with their first argument: no `cd`, no shell wrapper.
@@ -636,7 +770,7 @@ impl Screen {
             .iter()
             .find(|e| e.open && e.to.as_deref() == Some(agent));
         let Some(mine) = mine else {
-            return "waiting: no task of its own left, it reviews and checks what is done".into();
+            return "no task of its own left: it reviews and checks what is done".into();
         };
         let first = self
             .board
@@ -644,8 +778,8 @@ impl Screen {
             .take_while(|e| e.id != mine.id)
             .find_map(|e| busy.iter().find(|(i, _)| **i == e.id));
         match first {
-            Some((i, a)) => format!("waiting: {} comes after {i}, which {a} is on", mine.id),
-            None => format!("waiting: {} is next", mine.id),
+            Some((i, a)) => format!("{} comes after {i}, which {a} is on", mine.id),
+            None => format!("{} is next", mine.id),
         }
     }
 
@@ -730,7 +864,8 @@ impl Screen {
                 out.push(ui::dim(&format!("  … {} more: /tasks", more + 1)));
             }
         }
-        // Under each agent its last steps, as far as the terminal allows.
+        // Each agent as Codex shows a group of calls: a header saying what it does, and
+        // under it, in a tree, its last steps, as far as the terminal allows.
         let steps = match rows {
             0..20 => 0,
             20..30 => 1,
@@ -738,62 +873,61 @@ impl Screen {
         };
         for (a, l) in &self.live {
             let pad = " ".repeat(names - a.width());
-            let mut info = vec![];
-            if let Some((what, _)) = self.working.get(a) {
-                info.push(what.clone());
-            }
-            info.push(took(l.since.elapsed()));
+            let lines = l.lines(steps.max(1));
+            let doing = match lines.last() {
+                Some((now, _)) if steps == 0 => now.clone(),
+                _ => l.header().into(),
+            };
+            let mut info = vec![took(l.since.elapsed())];
             let done = l.summary();
             if !done.is_empty() {
                 info.push(done);
             }
+            let mut head = format!(" {spin} {a}{pad}  {doing}");
+            if let Some((what, _)) = self.working.get(a) {
+                head.push_str(&format!(" · {what}"));
+            }
+            let head = cut(&head, w.saturating_sub(4));
+            let info = cut(
+                &format!(" ({})", info.join(" · ")),
+                w.saturating_sub(head.width()),
+            );
+            out.push(format!("{}{}", super::tint(a, &head), ui::dim(&info)));
             if steps == 0 {
-                let now = l.recent.last().map_or("thinks", |(t, _)| t.as_str());
-                info.push(now.into());
+                continue;
             }
-            let head = format!(" {spin} {a}{pad}  ");
-            let info = cut(&info.join(" · "), w.saturating_sub(head.width()));
-            out.push(format!(
-                "{}{}",
-                super::tint(a, &cut(&head, w)),
-                ui::dim(&info)
-            ));
-            let shown = l.recent.len().saturating_sub(steps);
-            let indent = " ".repeat(names + 4);
-            for (i, (t, at)) in l.recent.iter().enumerate().skip(shown) {
-                let current = i + 1 == l.recent.len();
-                let mark = if current { "›" } else { "✓" };
-                let wait = at.elapsed();
-                let age = if current && wait >= Duration::from_secs(10) {
-                    format!("  {}", took(wait))
-                } else {
-                    String::new()
+            let last = lines.len().saturating_sub(1);
+            for (i, (t, wait)) in lines.iter().enumerate() {
+                let tree = if i == 0 { "   └ " } else { "     " };
+                let age = match wait {
+                    Some(d) if *d >= Duration::from_secs(10) => format!("  {}", took(*d)),
+                    _ => String::new(),
                 };
-                let room = w.saturating_sub(indent.width() + 2 + age.width());
-                let line = format!("{indent}{mark} {}", cut(t, room));
-                out.push(if current {
-                    format!("{line}{}", ui::dim(&age))
+                let room = w.saturating_sub(tree.width() + age.width());
+                let t = cut(t, room);
+                out.push(if i == last {
+                    format!("{}{t}{}", ui::dim(tree), ui::dim(&age))
                 } else {
-                    ui::dim(&line)
+                    ui::dim(&format!("{tree}{t}"))
                 });
-            }
-            if steps > 0 && l.recent.is_empty() {
-                out.push(ui::dim(&format!("{indent}› thinks")));
             }
         }
         if self.busy {
             for a in &team {
                 let pad = " ".repeat(names - a.width());
-                let head = format!(" · {a}{pad}  ");
+                let head = format!(" ◦ {a}{pad}  Waiting");
                 out.push(format!(
                     "{}{}",
                     super::tint(a, &cut(&head, w)),
-                    ui::dim(&cut(&self.waits(a), w.saturating_sub(head.width())))
+                    ui::dim(&cut(
+                        &format!(" · {}", self.waits(a)),
+                        w.saturating_sub(head.width())
+                    ))
                 ));
             }
         }
         if self.busy && self.live.is_empty() {
-            out.push(ui::dim(&format!(" {spin} starting")));
+            out.push(ui::dim(&format!(" {spin} Starting")));
         }
         if !self.pinned.is_empty() {
             out.push(ui::yellow(&cut(&format!(" ? {}", self.pinned), w)));
@@ -849,16 +983,22 @@ impl Screen {
         }
         out.push(edge(&format!("╰{}╯", "─".repeat(w - 2))));
         let found = self.editor.hints();
-        if found.is_empty() {
+        if self.editor.help {
+            out.extend(shortcuts(w, (rows / 3).max(2)));
+        } else if found.is_empty() {
+            // As Claude Code's: the keys on the left, the state on the right.
             let keys = if self.busy {
-                "Ctrl+C stop · Ctrl+O details"
+                "  esc to interrupt · ctrl+o steps"
             } else {
-                "/help · Ctrl+D leave"
+                "  ? for shortcuts"
             };
+            let gap = w.saturating_sub(keys.width() + self.status.width());
             let line = if self.status.is_empty() {
-                format!("  {keys}")
+                keys.into()
+            } else if gap >= 2 {
+                format!("{keys}{}{}", " ".repeat(gap), self.status)
             } else {
-                format!("  {} · {keys}", self.status)
+                format!("  {} · {}", self.status, keys.trim_start())
             };
             out.push(ui::dim(&cut(&line, w)));
         }
@@ -931,6 +1071,44 @@ impl Screen {
             _ => None,
         }
     }
+}
+
+/// The keys of the box, shown on `?` as Claude Code does: two columns where they fit.
+fn shortcuts(w: usize, rows: usize) -> Vec<String> {
+    const KEYS: [(&str, &str); 12] = [
+        ("enter", "send"),
+        ("shift+enter", "new line"),
+        ("/", "commands"),
+        ("@", "a file"),
+        ("codex, …", "talk to one agent"),
+        ("tab", "complete"),
+        ("↑ ↓", "what you sent before"),
+        ("esc", "interrupt them"),
+        ("ctrl+o", "every step, or results only"),
+        ("ctrl+u", "clear what is written"),
+        ("ctrl+d", "leave"),
+        ("?", "hide this"),
+    ];
+    let key = KEYS.iter().map(|(k, _)| k.width()).max().unwrap_or(0);
+    let cell = |(k, m): &(&str, &str)| format!("  {}{}  {m}", k, " ".repeat(key - k.width()));
+    let half = KEYS.len().div_ceil(2);
+    let wide = KEYS.iter().map(|k| cell(k).width()).max().unwrap_or(0) + 2;
+    let lines: Vec<String> = if w >= wide * 2 && rows >= half {
+        (0..half)
+            .map(|i| {
+                let l = cell(&KEYS[i]);
+                let r = KEYS.get(i + half).map(cell).unwrap_or_default();
+                format!("{l}{}{r}", " ".repeat(wide - l.width()))
+            })
+            .collect()
+    } else {
+        KEYS.iter().map(cell).collect()
+    };
+    lines
+        .iter()
+        .take(rows)
+        .map(|l| ui::dim(&cut(l, w)))
+        .collect()
 }
 
 /// At most `width` columns of a line with color codes.
@@ -1087,22 +1265,74 @@ mod tests {
 
     #[test]
     fn steps_read_as_plain_words() {
-        use super::plain;
-        assert_eq!(plain("Read lib/theme.dart"), "reads lib/theme.dart");
+        let done = |t: &str| Step::of(t).done();
+        assert_eq!(done("Read ./lib/theme.dart"), "Read lib/theme.dart");
         assert_eq!(
-            plain("Bash cd workstation; cat lib/theme.dart; (flutter analyze 2>&1 | tail -15)"),
-            "runs cat lib/theme.dart, flutter analyze, tail"
+            done("Bash cd workstation; cat lib/theme.dart; (flutter analyze 2>&1 | tail -15)"),
+            "Ran cat lib/theme.dart, flutter analyze, tail"
         );
         assert_eq!(
-            plain("Run /bin/bash -lc 'cd /x && rg -n foo lib | head -5'"),
-            "runs rg foo, head"
+            done("Run /bin/bash -lc 'cd /x && rg -n foo lib | head -5'"),
+            "Ran rg foo, head"
         );
         assert_eq!(
-            plain("Bash cat a.log | rg -o \"(Row|Column)\" 2>/dev/null | sort"),
-            "runs cat a.log, rg (Row|Column), sort"
+            done("Bash cat a.log | rg -o \"(Row|Column)\" 2>/dev/null | sort"),
+            "Ran cat a.log, rg (Row|Column), sort"
         );
-        assert_eq!(plain("thinking"), "thinks");
-        assert_eq!(plain("TodoWrite"), "updates its to-do list");
+        assert_eq!(Step::of("Edit src/a.rs").now(), "Editing src/a.rs");
+        assert_eq!(Step::of("thinking").now(), "Thinking");
+        assert_eq!(done("TodoWrite"), "Updated the to-do list");
+        assert_eq!(done("checking the parser"), "Thought: checking the parser");
+    }
+
+    #[test]
+    fn steps_group_as_codex_shows_them() {
+        let mut l = Live {
+            since: Instant::now(),
+            recent: vec![],
+            did: [0; 4],
+        };
+        assert_eq!(l.header(), "Thinking");
+        for t in [
+            "Read a.rs",
+            "Read b.rs",
+            "Read a.rs",
+            "Bash cargo test",
+            "Edit c.rs",
+        ] {
+            l.act(t);
+        }
+        let lines: Vec<String> = l.lines(5).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(lines, ["Read a.rs, b.rs", "Ran cargo test", "Editing c.rs"]);
+        assert_eq!(l.lines(1).len(), 1);
+        assert_eq!(l.header(), "Editing");
+        assert_eq!(l.summary(), "3 reads, 1 edit, 1 command");
+        // Thoughts in a row are one line, the latest.
+        l.act("looks at the tests");
+        l.act("the parser drops the last token");
+        assert_eq!(l.recent.len(), 6);
+        assert_eq!(l.header(), "Thinking");
+    }
+
+    #[test]
+    fn question_mark_lists_the_keys() {
+        let mut e = Editor::default();
+        let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+        e.key(key(KeyCode::Char('?')));
+        assert!(e.help && e.text.is_empty());
+        e.key(key(KeyCode::Char('?')));
+        assert!(!e.help);
+        e.key(key(KeyCode::Char('?')));
+        e.key(key(KeyCode::Char('a')));
+        assert!(!e.help);
+        // Inside a text it is only a question mark.
+        e.key(key(KeyCode::Char('?')));
+        assert_eq!(e.text, "a?");
+        for (w, rows) in [(20, 2), (80, 8), (200, 20)] {
+            let l = shortcuts(w, rows);
+            assert!(l.len() <= rows && l.iter().all(|l| visible(l) <= w), "{w}");
+        }
+        assert_eq!(shortcuts(200, 20).len(), 6);
     }
 
     #[test]

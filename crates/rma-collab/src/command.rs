@@ -178,6 +178,24 @@ pub fn mode_name(m: CollabMode) -> &'static str {
     }
 }
 
+/// Whether `line` also speaks to an agent other than `first`: "@claude", "claude," or
+/// "claude:", or its name opening a clause ("…, claude cuide do código"). A name merely
+/// mentioned ("compare with what claude did") is not a call.
+fn calls_another(line: &str, first: &str, agents: &[String]) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    words.iter().enumerate().skip(1).any(|(i, w)| {
+        let bare = w
+            .trim_start_matches('@')
+            .trim_end_matches([',', ':', '!', '?', '.', ';']);
+        let other = agents
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(bare) && !a.eq_ignore_ascii_case(first));
+        let opens = words[i - 1].ends_with([',', ';', '.', ':', '!', '?'])
+            || ["e", "and", "y", "et"].contains(&words[i - 1].to_lowercase().as_str());
+        other && (w.starts_with('@') || w.ends_with([',', ':']) || opens)
+    })
+}
+
 /// `agents`: the conversation's, each usable as `/<name>`.
 pub fn parse(line: &str, agents: &[String]) -> Result<Command> {
     let line = line.trim();
@@ -191,7 +209,8 @@ pub fn parse(line: &str, agents: &[String]) -> Result<Command> {
             .trim_start_matches('@')
             .trim_end_matches([',', ':', '!', '?', '.', ';']);
         if let Some(a) = agents.iter().find(|a| a.eq_ignore_ascii_case(name)) {
-            if line.len() > first.len() {
+            // "codex, the UI; claude, the code": a part for each, so it is for everyone.
+            if line.len() > first.len() && !calls_another(line, a, agents) {
                 return Ok(Command::Direct {
                     agent: a.clone(),
                     text: line.into(),
@@ -370,6 +389,18 @@ mod tests {
             );
         }
         assert_eq!(p("codex").unwrap(), Command::Say("codex".into()));
+        // A part for each: everyone hears it.
+        for both in [
+            "codex cuide do ui ux, claude, cuide do codigo",
+            "codex: the UI; claude the code",
+            "codex the UI and claude the code",
+            "codex, ask @claude about it",
+        ] {
+            assert_eq!(p(both).unwrap(), Command::Say(both.into()), "{both}");
+        }
+        // The other only mentioned: still for the one called.
+        let one = "codex compare with what claude did";
+        assert!(matches!(p(one).unwrap(), Command::Direct { .. }), "{one}");
         assert_eq!(
             p("codexes are fine").unwrap(),
             Command::Say("codexes are fine".into())
