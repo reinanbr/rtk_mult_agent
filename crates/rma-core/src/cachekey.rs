@@ -1506,7 +1506,8 @@ mod tests {
             "protocol.file.allow=always",
             "submodule",
             "add",
-            child.path().to_str().unwrap(),
+            // Not `path()`: git can't clone from a canonical Windows path.
+            child.0.path().to_str().unwrap(),
             "sub",
         ]);
         let clean = r.key("git status", "").unwrap();
