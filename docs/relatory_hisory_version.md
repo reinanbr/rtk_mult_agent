@@ -6,6 +6,7 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 
 | Version | Date | Bugs fixed | Area |
 |---|---|---|---|
+| [0.2.25](#0225--2027-01-01) | 2027-01-01 | 2 | a turn lost after the agent's CLI failed late; Codex commands shown without their last quote |
 | [0.2.24](#0224--2027-01-01) | 2027-01-01 | 4 | the chat flickered and its clock froze; terminal left raw by a signal; Codex refusing the hook's rewrites |
 | [0.2.23](#0223--2026-12-31) | 2026-12-31 | 3 | a part one agent handed another never done; a message for both answered by one; builds failing in Codex's sandbox |
 | [0.2.22](#0222--2026-12-30) | 2026-12-30 | 3 | terminal closing (full in-memory /tmp), orphaned agents, nothing could be copied |
@@ -30,6 +31,19 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 | [0.2.2](#022--2026-12-15) | 2026-12-15 | 1 | CLI messages |
 | [0.2.1](#021--2026-12-14) | 2026-12-14 | 1 | release workflow |
 | [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
+
+---
+
+## 0.2.25 — 2027-01-01
+
+1. **A CLI that failed after answering cost the next turn** (`1a015fc`). Since 0.2.24 an answer
+   is shown before its CLI exits, and the next turn of the session waits for that exit. If the
+   CLI then failed, or hung until its time was up, that turn ended with "agent CLI failed after
+   answering" instead of running. Once the old process is known to be gone, the session is now
+   resumed with a notice. While it may still be running, the session stays blocked.
+2. **Codex's commands were shown altered** (`1a015fc`). Every quote at either end was removed,
+   so `echo 'x'` lost its last one, and any ` -lc ` was taken for a shell's, so `grep -lc` lost
+   its start. Only a shell's `-lc` and the pair of quotes around its command are removed.
 
 ---
 

@@ -5,6 +5,24 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.25] - 2027-01-01
+
+### Added
+- Failed Bash calls of Claude Code show their exit code, read from the `Exit code N` line that
+  starts their result.
+- `scripts/tui-bench.py --check` fails when the chat flickers, floods the terminal, freezes or
+  loses its panel in a resize. CI runs it on Linux; `scripts/test-tui-bench.py` checks the check.
+
+### Fixed
+- An agent CLI that fails after it answered no longer makes the next turn fail: the session is
+  resumed, with a notice. While the old process may still be running, the session stays blocked.
+- Commands of Codex are shown with their own quotes (`echo 'x'` lost the last one), and a `-lc`
+  that isn't a shell's (`grep -lc`) is left alone.
+
+### Changed
+- The README covers updating, Codex, the chat's keys and commands, speed against RTK,
+  troubleshooting and development.
+
 ## [0.2.24] - 2027-01-01
 
 ### Added

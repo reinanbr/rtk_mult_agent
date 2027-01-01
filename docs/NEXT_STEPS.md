@@ -1,4 +1,4 @@
-# Next steps (state at v0.2.24, 2027-01-01)
+# Next steps (state at v0.2.25, 2027-01-01)
 
 To pick the work up again, paste the prompt below into a new Claude Code session at the
 repo root.
@@ -32,13 +32,21 @@ Its 60-byte repeat message exceeded the 18-byte result on this tiny fixture.
 A search covering .git is intentionally ineligible. Measure larger output
 and actual tokens before changing policy.
 
+Later that day, same machine and RTK, medians of v0.2.23 and the build that became v0.2.25:
+the hook took 9.07 and 8.89 ms for a command left alone (RTK alone 6.68), 17.18
+and 16.53 for git status (RTK 14.04). No regression; 100 interleaved runs each.
+With 20,000 files, 60 interleaved runs each, a repeated git status took 15.85 and
+12.38 ms (RTK 27.88), a grep with 1,000 matches 27.19 and 26.94 (RTK 55.10). Its
+repeat message was 188 bytes against 6,248. First runs looked about twice as
+slow as RTK, from one sample only. What is open is in prompt3.md.
+
 Deferred UI work includes full-screen mouse support, a sidebar, themes,
 voice and file-changing /rewind and /undo.
 
 ## Prompt to continue
 
 ```text
-Continue rtk_mult_agent from docs/NEXT_STEPS.md (state at v0.2.24). Read README.md
+Continue rtk_mult_agent from docs/NEXT_STEPS.md (state at v0.2.25). Read README.md
 ("The configuration that ranked first against RTK", "Benchmark (v0.2.0)", "Lessons
 learned") and CHANGELOG.md first. Rules: measure every behavioural change with an
 interleaved A/B (scripts/bench.sh, ≥8 rounds, Welch t on cost; |t| ≥ 2 to call it a win);
