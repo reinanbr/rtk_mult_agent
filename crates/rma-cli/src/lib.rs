@@ -227,7 +227,7 @@ enum Cmd {
 #[derive(Clone, Copy, ValueEnum)]
 enum HookAgent {
     Claude,
-    /// Codex CLI, which speaks Claude Code's hook protocol (`rma init --codex`).
+    /// Codex CLI (`rma init --codex`).
     Codex,
 }
 
@@ -529,7 +529,11 @@ fn hook(codex: bool) -> Result<i32> {
         sink: &sink,
         rma_bin: std::env::current_exe()?,
     };
-    let out = rma_hook::handle(&input, &ctx);
+    let out = if codex {
+        rma_hook::handle_codex(&input, &ctx)
+    } else {
+        rma_hook::handle(&input, &ctx)
+    };
     std::io::stdout().write_all(&out.stdout)?;
     std::io::stderr().write_all(&out.stderr)?;
     Ok(out.code)

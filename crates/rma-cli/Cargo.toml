@@ -49,10 +49,15 @@ unicode-width.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
+signal-hook.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 tokio.workspace = true
+vt100.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["pty"] }
 
 [lints]
 workspace = true

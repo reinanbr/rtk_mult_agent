@@ -1,9 +1,9 @@
-//! Hook entry point (`rma hook claude`).
+//! Hook entry points for Claude Code and Codex.
 //!
-//! - `PreToolUse` Bash: run `rtk hook claude` on the same stdin. If RTK rewrote the command,
+//! - `PreToolUse` Bash: run the matching RTK hook on the same stdin. If RTK rewrote the command,
 //!   allowed it (or left the decision to the host) and the result is a simple cacheable
 //!   read-only command, wrap it as `rma exec … -- <rtk command>` (the cache lives in
-//!   `rma exec`, see docs/ARCHITECTURE.md §1). Otherwise forward RTK's output byte for byte.
+//!   `rma exec`, see docs/ARCHITECTURE.md §1). Codex accepts only explicitly allowed rewrites.
 //!   Commands that may write register as writers for their repo.
 //! - `PostToolUse` / `PostToolUseFailure` Bash: ledger + end of the write window.
 //! - `Edit` / `Write` / `NotebookEdit`: open and close a write window (no epoch bump: the
@@ -56,10 +56,25 @@ pub struct Ctx<'a> {
     pub rma_bin: PathBuf,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Host {
+    Claude,
+    Codex,
+}
+
 pub fn handle(stdin: &[u8], ctx: &Ctx) -> HookOutput {
+    handle_for(Host::Claude, stdin, ctx)
+}
+
+/// The CLI selects the protocol. Payload agent_type identifies subagents, not the host.
+pub fn handle_codex(stdin: &[u8], ctx: &Ctx) -> HookOutput {
+    handle_for(Host::Codex, stdin, ctx)
+}
+
+fn handle_for(host: Host, stdin: &[u8], ctx: &Ctx) -> HookOutput {
     let Ok(p) = HookPayload::parse(stdin) else {
         // Unparseable payload: let RTK decide, exactly as if we weren't installed.
-        return passthrough(stdin, ctx.cfg).0;
+        return passthrough(host, stdin, ctx.cfg).0;
     };
     if ctx.cfg.checkpoint.enabled
         && matches!(
@@ -70,21 +85,21 @@ pub fn handle(stdin: &[u8], ctx: &Ctx) -> HookOutput {
         // Best effort, silent: a failed copy must never affect the agent.
         let _ = checkpoint::on_event(&p, &ctx.cfg.checkpoint.dir, now_ms());
     }
-    let out = route(stdin, &p, ctx);
+    let out = route(host, stdin, &p, ctx);
     match p.event() {
         "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure" => with_inbox(out, &p, ctx),
         _ => out,
     }
 }
 
-fn route(stdin: &[u8], p: &HookPayload, ctx: &Ctx) -> HookOutput {
+fn route(host: Host, stdin: &[u8], p: &HookPayload, ctx: &Ctx) -> HookOutput {
     match (p.event(), p.tool()) {
         ("PreToolUse", "Bash") => {
             let b = budget(p, ctx, false);
             if let Some(deny) = hard_deny(&b, ctx) {
                 return deny;
             }
-            pre_bash(stdin, p, ctx)
+            pre_bash(host, stdin, p, ctx)
         }
         ("PostToolUse" | "PostToolUseFailure", "Bash") => {
             post_bash(p, ctx);
@@ -327,12 +342,51 @@ fn compacted(p: &HookPayload, ctx: &Ctx) {
     }
 }
 
-fn passthrough(stdin: &[u8], cfg: &Config) -> (HookOutput, bool) {
+/// Validate before accounting for the rewrite or opening a writer window.
+/// Codex rejects an undecided rewrite. Leave the original command to its normal
+/// approval flow. An explicit ask cannot be honored by Codex PreToolUse, so block
+/// that call instead of silently skipping the requested review.
+fn codex_output(stdout: Vec<u8>) -> Vec<u8> {
+    let Ok(mut v) = serde_json::from_slice::<Value>(&stdout) else {
+        return stdout;
+    };
+    let Some(h) = v
+        .get_mut("hookSpecificOutput")
+        .and_then(Value::as_object_mut)
+    else {
+        return stdout;
+    };
+    let valid = h
+        .get("updatedInput")
+        .and_then(|u| u.get("command"))
+        .is_some_and(Value::is_string);
+    match h.get("permissionDecision").and_then(Value::as_str) {
+        Some("allow") if valid => return stdout,
+        Some("deny") => {}
+        Some("ask") => {
+            h.insert("permissionDecision".into(), "deny".into());
+            h.entry("permissionDecisionReason")
+                .or_insert_with(|| "Approval required: Codex PreToolUse cannot prompt.".into());
+        }
+        _ => {
+            h.remove("permissionDecision");
+            h.remove("permissionDecisionReason");
+        }
+    }
+    h.remove("updatedInput");
+    serde_json::to_vec(&v).unwrap_or_default()
+}
+
+fn passthrough(host: Host, stdin: &[u8], cfg: &Config) -> (HookOutput, bool) {
     let timeout = Duration::from_millis(cfg.rtk.hook_timeout_ms);
-    match rtk::run_hook(&cfg.rtk.binary, stdin, timeout) {
+    match rtk::run_for(host, &cfg.rtk.binary, stdin, timeout) {
         Ok(rtk::RtkRun::Done(c)) => (
             HookOutput {
-                stdout: c.stdout,
+                stdout: if host == Host::Codex {
+                    codex_output(c.stdout)
+                } else {
+                    c.stdout
+                },
                 stderr: c.stderr,
                 code: c.code,
             },
@@ -622,8 +676,8 @@ fn own_wrap(p: &HookPayload, ctx: &Ctx) -> Result<Vec<u8>, &'static str> {
     serde_json::to_vec(&serde_json::json!({ "hookSpecificOutput": hso })).map_err(|_| "no-rewrite")
 }
 
-fn pre_bash(stdin: &[u8], p: &HookPayload, ctx: &Ctx) -> HookOutput {
-    let (mut out, _ran) = passthrough(stdin, ctx.cfg);
+fn pre_bash(host: Host, stdin: &[u8], p: &HookPayload, ctx: &Ctx) -> HookOutput {
+    let (mut out, _ran) = passthrough(host, stdin, ctx.cfg);
     let original = p.command().unwrap_or_default().to_string();
     let decision = if out.code == 0 {
         rtk::parse_decision(&out.stdout)
@@ -642,14 +696,19 @@ fn pre_bash(stdin: &[u8], p: &HookPayload, ctx: &Ctx) -> HookOutput {
     let (wrapped, mut note) = match try_wrap(p, &out, ctx) {
         Ok(w) => (Some(w), None),
         // RTK left the command alone: decide ourselves, from the user's allow rules.
-        Err("no-rewrite") if out.code == 0 => match own_wrap(p, ctx) {
-            Ok(w) => (Some(w), Some("own-allow".to_string())),
-            Err(why) => (None, Some(why.to_string())),
-        },
+        Err("no-rewrite")
+            if host == Host::Claude && out.code == 0 && decision.permission_decision.is_none() =>
+        {
+            match own_wrap(p, ctx) {
+                Ok(w) => (Some(w), Some("own-allow".to_string())),
+                Err(why) => (None, Some(why.to_string())),
+            }
+        }
         Err(why) => (None, Some(why.to_string())),
     };
     // rtk-ai/rtk#4627: in auto mode, a rewrite nobody allowed costs a classifier request.
-    if wrapped.is_none()
+    if host == Host::Claude
+        && wrapped.is_none()
         && rewritten
         && decision.permission_decision.is_none()
         && p.permission_mode.as_deref() == Some("auto")

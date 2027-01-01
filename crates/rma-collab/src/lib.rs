@@ -5,6 +5,7 @@
 //! - [`store`]: a session on disk (append-only logs, safe with several writers).
 //! - [`context`]: shared, versioned context; agents' opinions never become facts.
 //! - [`prompt`]: what an agent is sent (only what it hasn't seen).
+//! - [`activity`]: what an agent is doing while it works.
 //! - [`adapter`]: how an agent is run (Claude Code, Codex CLI, any command, by hand).
 //! - [`engine`]: who speaks when: modes, rounds, limits, cancellation, recovery.
 //! - [`command`]: the `/all`, `/debate`, … command line.
@@ -12,6 +13,7 @@
 //!
 //! Design and usage: docs/COLLABORATION.md.
 
+pub mod activity;
 pub mod adapter;
 pub mod ask;
 pub mod bridge;

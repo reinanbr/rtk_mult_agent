@@ -966,3 +966,47 @@ fn inbox_merges_into_existing_context_and_skips_subagents() {
     };
     assert_eq!(crate::inbox_for(raw, &p, &ctx, 7).stdout, b"plain");
 }
+
+#[test]
+fn codex_rejects_malformed_rewrites_without_losing_a_denial() {
+    for input in [
+        Value::Null,
+        serde_json::json!({}),
+        serde_json::json!({"command": 1}),
+    ] {
+        for d in ["allow", "deny"] {
+            let output = serde_json::json!({"hookSpecificOutput":{
+                "hookEventName":"PreToolUse","updatedInput":input,
+                "permissionDecision":d,"permissionDecisionReason":"policy"
+            }});
+            let bytes = codex_output(output.to_string().into_bytes());
+            let result: Value = serde_json::from_slice(&bytes).unwrap();
+            let h = &result["hookSpecificOutput"];
+            assert!(h.get("updatedInput").is_none());
+            if d == "deny" {
+                assert_eq!(h["permissionDecision"], "deny");
+                assert_eq!(h["permissionDecisionReason"], "policy");
+            } else {
+                assert!(h.get("permissionDecision").is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn codex_without_a_rewrite_never_uses_claude_permissions() {
+    let dir = repo();
+    let rec = Recorder::default();
+    let cfg = cfg_with(fake_rtk(dir.path(), "", 0));
+    let mut p: Value = serde_json::from_str(&pre(dir.path(), "git status")).unwrap();
+    p["permission_mode"] = "bypassPermissions".into();
+    let out = handle_codex(
+        p.to_string().as_bytes(),
+        &Ctx {
+            cfg: &cfg,
+            sink: &rec,
+            rma_bin: "rma".into(),
+        },
+    );
+    assert_eq!(out, HookOutput::default());
+}

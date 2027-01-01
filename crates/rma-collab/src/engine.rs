@@ -51,11 +51,12 @@ pub enum Event {
     },
     Started {
         agent: String,
+        aloud: bool,
     },
     /// What an agent is doing: a file read, a command.
     Activity {
         agent: String,
-        text: String,
+        what: crate::activity::Activity,
     },
     /// An agent needs the user's permission: `Engine::permit`, or `Ask::answer`.
     Ask(Box<Ask>),
@@ -85,12 +86,23 @@ pub enum Event {
         agent: String,
         error: String,
     },
+    /// What the user wrote that no agent reads yet, after a change (`Engine::queue`).
+    Queue(Vec<Queued>),
     /// A prompt to paste by hand.
     PromptReady {
         agent: String,
         path: PathBuf,
     },
     Notice(String),
+}
+
+/// Written while the agents work and still the user's to change: it joins the conversation
+/// when the next turn begins.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Queued {
+    /// `None`: everyone.
+    pub to: Option<String>,
+    pub text: String,
 }
 
 type Sink = Box<dyn Fn(Event) + Send + Sync>;
@@ -103,6 +115,7 @@ pub struct Engine {
     cfg: CollaborationConfig,
     adapters: BTreeMap<String, Arc<dyn Adapter>>,
     sink: Sink,
+    queue: std::sync::Mutex<Vec<Queued>>,
     _lock: EngineLock,
 }
 
@@ -156,6 +169,7 @@ impl Engine {
             }
         }
         Ok(Self {
+            queue: std::sync::Mutex::new(store.queue()),
             store,
             control: Arc::default(),
             via: Default::default(),
@@ -168,6 +182,24 @@ impl Engine {
 
     pub fn config(&self) -> &CollaborationConfig {
         &self.cfg
+    }
+
+    fn activity(
+        &self,
+        agent: &str,
+        names: Option<&crate::privacy::Pseudonyms>,
+        event: Option<crate::activity::Activity>,
+    ) {
+        let Some(mut what) = event else { return };
+        if let (Some(names), crate::activity::Activity::Text { tail }) = (names, &mut what) {
+            *tail = crate::activity::tail(
+                &rma_core::redact::redact(&crate::privacy::printable(&names.reveal(tail))).0,
+            );
+        }
+        self.emit(Event::Activity {
+            agent: agent.into(),
+            what,
+        });
     }
 
     fn emit(&self, e: Event) {
@@ -246,6 +278,86 @@ impl Engine {
 
     pub fn post_to_all(&self, text: &str) -> Result<Message> {
         self.post_user(&self.agents()?, Kind::UserMessage, None, text)
+    }
+
+    /// Keep a message until the next turn begins: until then `unqueue` takes it back.
+    pub fn queue(&self, to: Option<&str>, text: &str) -> Result<()> {
+        if text.trim().is_empty() {
+            bail!("empty message");
+        }
+        if let Some(a) = to {
+            self.check_agent(a)?;
+        }
+        self.change_queue(|q| {
+            q.push(Queued {
+                to: to.map(String::from),
+                text: text.into(),
+            });
+            Ok(())
+        })
+    }
+
+    /// The last message kept, taken back.
+    pub fn unqueue(&self) -> Result<Option<Queued>> {
+        let mut last = None;
+        self.change_queue(|q| {
+            last = q.pop();
+            Ok(())
+        })?;
+        Ok(last)
+    }
+
+    /// All of them, taken back.
+    pub fn take_queue(&self) -> Result<Vec<Queued>> {
+        let mut all = vec![];
+        self.change_queue(|q| {
+            all = std::mem::take(q);
+            Ok(())
+        })?;
+        Ok(all)
+    }
+
+    /// What is kept joins the conversation: an agent is about to read it.
+    fn deliver(&self) -> Result<()> {
+        if self.queued().is_empty() {
+            return Ok(());
+        }
+        self.change_queue(|q| {
+            while let Some(m) = q.first() {
+                match &m.to {
+                    None => self.post_to_all(&m.text)?,
+                    Some(a) => {
+                        self.post_user(std::slice::from_ref(a), Kind::UserMessage, None, &m.text)?
+                    }
+                };
+                q.remove(0);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn queued(&self) -> Vec<Queued> {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn change_queue(&self, f: impl FnOnce(&mut Vec<Queued>) -> Result<()>) -> Result<()> {
+        let mut q = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let r = f(&mut q);
+        // On disk as well: a terminal that closes doesn't take it away.
+        if let Err(x) = self.store.save_queue(&q) {
+            // Still kept here and read by the agents: refusing it would lose it for sure.
+            self.emit(Event::Notice(format!(
+                "what waits is not on disk, keep this terminal open: {x:#}"
+            )));
+        }
+        self.emit(Event::Queue(q.clone()));
+        r
     }
 
     /// Add to the shared context in the user's name.
@@ -796,6 +908,7 @@ impl Engine {
 
     /// The newest message and context version right now.
     fn horizon(&self) -> Result<(u32, usize)> {
+        self.deliver()?;
         Ok((
             self.store.messages()?.last().map_or(0, Message::seq),
             self.store.context()?.version,
@@ -1108,6 +1221,7 @@ impl Engine {
     /// The user wrote to the agents during this run, and one that is answering hasn't
     /// been shown it.
     fn user_waiting(&self, run: &Run) -> Result<bool> {
+        self.deliver()?;
         let topic = crate::message::parse_id(&run.topic).unwrap_or(0);
         let ms = self.store.messages()?;
         for r in self.replies_of_round(run)? {
@@ -1283,6 +1397,7 @@ impl Engine {
         let cwd = self.cwd(s.agent, access)?;
         self.emit(Event::Started {
             agent: s.agent.into(),
+            aloud: s.run == 0 || s.kind == Kind::Draft || matches!(s.agent, USER | FUSION),
         });
         self.store
             .update_agent(s.agent, |st| st.working = Some(crate::message::now()))?;
@@ -1314,7 +1429,13 @@ impl Engine {
                 started: Default::default(),
             };
             let kept = std::cell::Cell::new(false);
-            let live = |text: String| {
+            let names = self
+                .cfg
+                .privacy
+                .anonymize
+                .then(|| self.store.pseudonyms())
+                .transpose()?;
+            let live = |event: Option<crate::activity::Activity>| {
                 // Its session is on disk before it does anything: a terminal that closes
                 // now loses nothing the agent remembers.
                 if !kept.get() {
@@ -1326,12 +1447,7 @@ impl Engine {
                         });
                     }
                 }
-                if !text.is_empty() {
-                    self.emit(Event::Activity {
-                        agent: s.agent.into(),
-                        text,
-                    })
-                }
+                self.activity(s.agent, names.as_ref(), event);
             };
             let over = AtomicBool::new(false);
             let result = std::thread::scope(|scope| {

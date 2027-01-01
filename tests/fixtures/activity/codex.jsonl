@@ -1,0 +1,8 @@
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I’ll run it once.","phase":"commentary"}}
+{"type":"item.started","item":{"id":"item_1","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"/bin/bash -lc 'printf hello'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"/bin/bash -lc 'printf hello'","aggregated_output":"hello","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_1","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"OK","phase":"final_answer"}}
+{"type":"item.started","item":{"id":"item_5","type":"file_change","changes":[{"path":"sample.txt","kind":"add"}],"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_5","type":"file_change","changes":[{"path":"sample.txt","kind":"add"}],"status":"completed"}}

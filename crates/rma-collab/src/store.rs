@@ -435,6 +435,25 @@ impl Store {
         fs::read_to_string(self.dir.join("typed.txt")).unwrap_or_default()
     }
 
+    /// Messages no agent has read yet and the user may still change.
+    pub(crate) fn save_queue(&self, q: &[crate::engine::Queued]) -> Result<()> {
+        let p = self.dir.join("queue.json");
+        if !q.is_empty() {
+            return write_private(&p, &serde_json::to_vec(q)?);
+        }
+        match fs::remove_file(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn queue(&self) -> Vec<crate::engine::Queued> {
+        fs::read(self.dir.join("queue.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
     /// Empty the temporary directory: builds and downloads of earlier turns.
     pub fn clear_tmp(&self) {
         let _ = fs::remove_dir_all(self.tmp_dir());

@@ -3,6 +3,38 @@
 To pick the work up again, paste the prompt below into a new Claude Code session at the
 repo root.
 
+## Chat and cache measurements (2027-01-01)
+
+Keep one CLI per turn for now. In an empty directory, two successive
+"Say only ok" turns in one process took 1,351 and 868 ms with Claude Code
+(Haiku, stream-json input, tools off), and 3,891 and 2,759 ms with Codex
+(app-server over stdio, ephemeral thread, low effort, read-only, approval
+policy never). The first time includes launch. One pair per CLI cannot
+separate startup from model variance. See VERIFIED_ASSUMPTIONS §8 for the
+one-process-per-turn sample.
+
+An opt-in app-server adapter is worth testing for incremental text and tool
+output, plan updates and steering. Before switching, map each conversation
+to its own thread, persist and resume the thread ID, pass the current cwd,
+sandbox and network limits explicitly, and route each approval request to
+the existing permission UI. Test denial, cancellation, reconnect after a
+crash and concurrent sessions. Keep private turns isolated. Compare repeated
+paired turns with identical prompts before changing defaults. Leave the
+25 ms process and 100 ms permission checks alone until measured separately.
+
+On Linux with RTK 1.3.0, 100 release runs per case, median git status hit
+went from 7.10 ms to 5.41 with one layout query, 4.50 with parallel ref
+and status reads, then 3.55 at an ordinary checkout root. Recheck after
+execution. Caching layout in the daemon would require detecting replacement
+of gitfiles, linked checkouts and config between requests. Avoid that state.
+Recursive grep over src hit the cache but took 5.80 ms against 4.22 directly.
+Its 60-byte repeat message exceeded the 18-byte result on this tiny fixture.
+A search covering .git is intentionally ineligible. Measure larger output
+and actual tokens before changing policy.
+
+Deferred UI work includes full-screen mouse support, a sidebar, themes,
+voice and file-changing /rewind and /undo.
+
 ## Prompt to continue
 
 ```text

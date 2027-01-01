@@ -1,10 +1,14 @@
 //! The bottom of the terminal during a chat: what each agent is doing, and a box to write
 //! in that stays there while they work. Everything else scrolls above it.
 
+use super::live::{took, Line, Live, Mark};
+use super::out;
+use super::render::{visible, Renderer};
 use crate::ui;
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crossterm::{cursor, event, execute, queue, terminal};
+use crossterm::{event, execute, terminal};
+use rma_collab::activity::{Activity, PlanState};
 use rma_collab::command;
 use rma_collab::context::Entry;
 use std::collections::BTreeMap;
@@ -25,6 +29,14 @@ pub enum Act {
     Interrupt,
     /// Ctrl+O: the steps of the work, or only the results.
     Details,
+    /// Ctrl+T: every task and plan, or a line of them.
+    Tasks,
+    /// Ctrl+L: the whole panel again.
+    Redraw,
+    /// Ctrl+G: write in the user's own editor.
+    Editor,
+    /// ↑ in an empty box while messages wait: the last of them, to change it.
+    Unqueue,
     Quit,
 }
 
@@ -46,6 +58,19 @@ pub struct Editor {
     files: Option<Vec<String>>,
     /// The keys are listed: `?` in an empty box.
     help: bool,
+    /// Ctrl+R: looking for something sent before.
+    search: Option<Search>,
+    /// Messages wait for the agents: ↑ takes the last one back.
+    queued: bool,
+}
+
+/// A search in what was sent before.
+struct Search {
+    query: String,
+    /// Which of the matches, the newest being 0.
+    nth: usize,
+    /// What was being written, for Esc.
+    draft: String,
 }
 
 /// Something to complete what is being written with.
@@ -129,6 +154,62 @@ impl Editor {
         self.cur = self.text.len();
     }
 
+    /// What was sent before and has `query` in it, the newest first, each once.
+    fn matches(&self, query: &str) -> Vec<&String> {
+        let q = query.to_lowercase();
+        let mut out: Vec<&String> = vec![];
+        for h in self.history.iter().rev() {
+            if h.to_lowercase().contains(&q) && !out.contains(&h) {
+                out.push(h);
+            }
+        }
+        out
+    }
+
+    /// A key while searching. False: the search is over and the key still counts.
+    fn searching(&mut self, k: KeyEvent, ctrl: bool, alt: bool) -> bool {
+        let Some(mut s) = self.search.take() else {
+            return false;
+        };
+        match k.code {
+            KeyCode::Esc => {
+                self.replace(s.draft);
+                return true;
+            }
+            KeyCode::Char('c' | 'g') if ctrl => {
+                self.replace(s.draft);
+                return true;
+            }
+            KeyCode::Enter | KeyCode::Tab => return true,
+            KeyCode::Char('r') if ctrl => s.nth += 1,
+            KeyCode::Backspace => {
+                s.query.pop();
+                s.nth = 0;
+            }
+            KeyCode::Char(c) if ctrl == alt => {
+                s.query.push(c);
+                s.nth = 0;
+            }
+            // Arrows and the rest: what was found is edited from here on.
+            _ => return false,
+        }
+        let found = self.matches(&s.query);
+        s.nth = s.nth.min(found.len().saturating_sub(1));
+        let shown = match found.get(s.nth) {
+            Some(t) if !s.query.is_empty() => (*t).clone(),
+            _ => s.draft.clone(),
+        };
+        self.replace(shown);
+        self.search = Some(s);
+        true
+    }
+
+    pub fn replace(&mut self, text: String) {
+        self.text = text;
+        self.cur = self.text.len();
+        self.back = 0;
+    }
+
     /// The word being written at the cursor.
     fn word(&self) -> (usize, &str) {
         let from = self.text[..self.cur]
@@ -207,6 +288,7 @@ impl Editor {
     }
 
     pub fn paste(&mut self, s: &str) {
+        self.search = None;
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
         let s: String = s
             .replace('\t', "    ")
@@ -221,6 +303,9 @@ impl Editor {
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         let end = self.text.len();
+        if self.searching(k, ctrl, alt) {
+            return Act::Edited;
+        }
         // Any key hides the list of keys; `?` in an empty box shows it.
         let help = std::mem::take(&mut self.help);
         if k.code == KeyCode::Char('?') && self.text.is_empty() && !ctrl && !alt {
@@ -294,9 +379,20 @@ impl Editor {
             KeyCode::Right => self.cur = self.right(),
             KeyCode::Home => self.cur = 0,
             KeyCode::End => self.cur = end,
+            KeyCode::Up if self.queued && self.text.is_empty() => return Act::Unqueue,
             KeyCode::Up => self.recall(self.back + 1),
             KeyCode::Down if self.back > 0 => self.recall(self.back - 1),
             KeyCode::Char('o') if ctrl => return Act::Details,
+            KeyCode::Char('t') if ctrl => return Act::Tasks,
+            KeyCode::Char('l') if ctrl => return Act::Redraw,
+            KeyCode::Char('g') if ctrl => return Act::Editor,
+            KeyCode::Char('r') if ctrl => {
+                self.search = Some(Search {
+                    query: String::new(),
+                    nth: 0,
+                    draft: self.text.clone(),
+                });
+            }
             // AltGr arrives as Ctrl+Alt on Windows and writes characters.
             KeyCode::Char(c) if ctrl == alt => self.insert(c.encode_utf8(&mut [0; 4])),
             _ => {}
@@ -339,286 +435,6 @@ impl Editor {
     }
 }
 
-/// An agent at work.
-struct Live {
-    since: Instant,
-    /// The last steps, the newest last.
-    recent: Vec<Step>,
-    /// Reads, edits, commands, others.
-    did: [usize; 4],
-}
-
-pub fn took(d: Duration) -> String {
-    match d.as_secs() {
-        s @ 0..60 => format!("{s}s"),
-        s @ 60..3600 => format!("{}m{:02}s", s / 60, s % 60),
-        s => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
-    }
-}
-
-fn plural(n: usize, one: &str) -> Option<String> {
-    (n > 0).then(|| format!("{n} {one}{}", if n == 1 { "" } else { "s" }))
-}
-
-impl Live {
-    fn act(&mut self, text: &str) {
-        let s = Step::of(text);
-        let i = match s.doing {
-            Doing::Read | Doing::Search => 0,
-            Doing::Edit | Doing::Write => 1,
-            Doing::Run => 2,
-            _ => 3,
-        };
-        self.did[i] += 1;
-        // Steps of the same kind and thought in a row are one line.
-        let same = self
-            .recent
-            .last()
-            .is_some_and(|l| l.doing == Doing::Think && s.doing == Doing::Think);
-        if same {
-            self.recent.pop();
-        }
-        if self.recent.len() >= KEPT {
-            self.recent.remove(0);
-        }
-        self.recent.push(s);
-    }
-
-    fn summary(&self) -> String {
-        let [r, e, c, _] = self.did;
-        [plural(r, "read"), plural(e, "edit"), plural(c, "command")]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-
-    /// What it does now, in a word, as Codex heads a group of calls.
-    fn header(&self) -> &'static str {
-        match self.recent.last().map(|s| s.doing) {
-            None | Some(Doing::Think) => "Thinking",
-            Some(Doing::Read | Doing::Search | Doing::Look) => "Exploring",
-            Some(Doing::Edit | Doing::Write) => "Editing",
-            Some(Doing::Run) => "Running",
-            Some(Doing::Hand) => "Handing off",
-            Some(Doing::Todo | Doing::Use) => "Working",
-        }
-    }
-
-    /// Lines under the header: what is done, reads in a row on one line, and what it
-    /// does now with how long it has been at it. The last `n` of them.
-    fn lines(&self, n: usize) -> Vec<(String, Option<Duration>)> {
-        let Some((now, done)) = self.recent.split_last() else {
-            return vec![];
-        };
-        let mut out: Vec<(String, Option<Duration>)> = vec![];
-        let mut reads: Vec<&str> = vec![];
-        for s in done {
-            if s.doing == Doing::Read {
-                if !reads.contains(&s.what.as_str()) {
-                    reads.push(&s.what);
-                }
-                continue;
-            }
-            if !reads.is_empty() {
-                out.push((
-                    format!("Read {}", std::mem::take(&mut reads).join(", ")),
-                    None,
-                ));
-            }
-            out.push((s.done(), None));
-        }
-        if !reads.is_empty() {
-            out.push((format!("Read {}", reads.join(", ")), None));
-        }
-        out.push((now.now(), Some(now.at.elapsed())));
-        let skip = out.len().saturating_sub(n);
-        out.split_off(skip)
-    }
-}
-
-/// Lines of each agent at work kept on the screen, and steps kept to make them.
-const STEPS: usize = 3;
-const KEPT: usize = 12;
-
-/// The kind of a step, as the CLIs name their tools.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Doing {
-    Read,
-    Edit,
-    Write,
-    Search,
-    Run,
-    Look,
-    Hand,
-    Todo,
-    Think,
-    Use,
-}
-
-struct Step {
-    doing: Doing,
-    what: String,
-    at: Instant,
-}
-
-impl Step {
-    fn of(text: &str) -> Step {
-        let (verb, what) = text.split_once(' ').unwrap_or((text, ""));
-        let what = what.trim();
-        let file = |w: &str| w.trim_start_matches("./").to_string();
-        let (doing, what) = match verb {
-            "Read" => (Doing::Read, file(what)),
-            "Write" => (Doing::Write, file(what)),
-            "Edit" | "MultiEdit" | "NotebookEdit" => (Doing::Edit, file(what)),
-            "Grep" | "Glob" | "Search" => (Doing::Search, what.into()),
-            "Bash" | "Run" => (Doing::Run, command_words(what)),
-            "WebFetch" | "WebSearch" => (Doing::Look, what.into()),
-            "Task" | "Agent" => (Doing::Hand, what.into()),
-            "TodoWrite" => (Doing::Todo, String::new()),
-            "" | "thinking" => (Doing::Think, String::new()),
-            v if v.chars().next().is_some_and(char::is_uppercase) => {
-                (Doing::Use, format!("{v} {what}").trim_end().into())
-            }
-            // Codex says what it thinks in words.
-            _ => (Doing::Think, text.trim().into()),
-        };
-        Step {
-            doing,
-            what,
-            at: Instant::now(),
-        }
-    }
-
-    /// "Read lib/a.dart", "Ran cargo test": a step that is over.
-    fn done(&self) -> String {
-        self.say(match self.doing {
-            Doing::Read => "Read",
-            Doing::Edit => "Edited",
-            Doing::Write => "Wrote",
-            Doing::Search => "Searched",
-            Doing::Run => "Ran",
-            Doing::Look => "Looked up",
-            Doing::Hand => "Handed off:",
-            Doing::Todo => "Updated the to-do list",
-            Doing::Think => "Thought",
-            Doing::Use => "Used",
-        })
-    }
-
-    /// "Reading lib/a.dart", "Running cargo test": the step under way.
-    fn now(&self) -> String {
-        self.say(match self.doing {
-            Doing::Read => "Reading",
-            Doing::Edit => "Editing",
-            Doing::Write => "Writing",
-            Doing::Search => "Searching",
-            Doing::Run => "Running",
-            Doing::Look => "Looking up",
-            Doing::Hand => "Handing off:",
-            Doing::Todo => "Updating the to-do list",
-            Doing::Think => "Thinking",
-            Doing::Use => "Using",
-        })
-    }
-
-    fn say(&self, verb: &str) -> String {
-        match (self.doing, self.what.as_str()) {
-            (_, "") => verb.into(),
-            (Doing::Think, w) => format!("{verb}: {w}"),
-            (_, w) => format!("{verb} {w}"),
-        }
-    }
-}
-
-/// A step in plain words, for the chat's log of every step (Ctrl+O).
-pub fn said(text: &str) -> String {
-    Step::of(text).done()
-}
-
-/// The programs a command runs, with their first argument: no `cd`, no shell wrapper.
-fn command_words(cmd: &str) -> String {
-    let mut cmd = cmd.trim();
-    for wrap in [
-        "/bin/bash -lc ",
-        "bash -lc ",
-        "/bin/sh -c ",
-        "sh -c ",
-        "zsh -lc ",
-    ] {
-        if let Some(rest) = cmd.strip_prefix(wrap) {
-            cmd = rest.trim_matches(['"', '\'']);
-        }
-    }
-    // Words of each program in the line; quoted text stays one word.
-    let mut segs: Vec<Vec<String>> = vec![vec![]];
-    let (mut word, mut quote, mut to_file) = (String::new(), None, false);
-    let flush = |word: &mut String, segs: &mut Vec<Vec<String>>, to_file: &mut bool| {
-        if !word.is_empty() {
-            if !std::mem::take(to_file) {
-                if let Some(s) = segs.last_mut() {
-                    s.push(std::mem::take(word));
-                }
-            }
-            word.clear();
-        }
-    };
-    for c in cmd.chars() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => word.push(c),
-            None => match c {
-                '\'' | '"' => quote = Some(c),
-                '|' | ';' | '&' | '\n' | '(' | ')' => {
-                    flush(&mut word, &mut segs, &mut to_file);
-                    if segs.last().is_some_and(|s| !s.is_empty()) {
-                        segs.push(vec![]);
-                    }
-                }
-                // What follows a redirection is a file; `2>` names a stream.
-                '>' | '<' => {
-                    if word.chars().all(|c| c.is_ascii_digit()) {
-                        word.clear();
-                    }
-                    flush(&mut word, &mut segs, &mut to_file);
-                    to_file = true;
-                }
-                c if c.is_whitespace() => flush(&mut word, &mut segs, &mut to_file),
-                c => word.push(c),
-            },
-        }
-    }
-    flush(&mut word, &mut segs, &mut to_file);
-    let parts: Vec<String> = segs
-        .iter()
-        .filter_map(|words| {
-            let (prog, args) = words.split_first()?;
-            if matches!(prog.as_str(), "cd" | "echo" | "true" | "set" | "export") {
-                return None;
-            }
-            let prog = prog.rsplit('/').next().unwrap_or(prog);
-            let arg = args
-                .iter()
-                .find(|a| !a.starts_with('-') && !a.is_empty() && a.len() <= 30);
-            Some(match arg {
-                Some(a) => format!("{prog} {a}"),
-                None => prog.to_string(),
-            })
-        })
-        .collect();
-    let mut shown: Vec<String> = vec![];
-    for p in parts {
-        if !shown.contains(&p) {
-            shown.push(p);
-        }
-    }
-    match shown.len() {
-        0 => cmd.split_whitespace().next().unwrap_or("a command").into(),
-        1..=3 => shown.join(", "),
-        n => format!("{} and {} more", shown[..3].join(", "), n - 3),
-    }
-}
-
 /// At most `width` columns of `s`.
 fn cut(s: &str, width: usize) -> String {
     if s.width() <= width {
@@ -639,10 +455,36 @@ fn cut(s: &str, width: usize) -> String {
     out + "…"
 }
 
+/// Raw input, but "\n" still starts a new line for other programs, and pastes in one piece.
+fn raw() -> Result<()> {
+    terminal::enable_raw_mode()?;
+    #[cfg(unix)]
+    {
+        use rustix::termios::{tcgetattr, tcsetattr, OptionalActions, OutputModes};
+        let tty = std::io::stdin();
+        let mut t = tcgetattr(&tty)?;
+        t.output_modes |= OutputModes::OPOST | OutputModes::ONLCR;
+        tcsetattr(&tty, OptionalActions::Now, &t)?;
+    }
+    execute!(std::io::stdout(), event::EnableBracketedPaste)?;
+    Ok(())
+}
+
+/// What the user may set about the panel (`[collaboration.screen]`).
+#[derive(Default)]
+pub struct Look {
+    pub reduced_motion: bool,
+}
+
+/// Frames for what agents do are at least this far apart (a key is drawn at once).
+const FRAME: Duration = Duration::from_millis(40);
+
 pub struct Screen {
     pub editor: Editor,
     live: BTreeMap<String, Live>,
-    /// Mode, round and tokens; read from disk, so not on every redraw.
+    /// Size of each agent's session, and of its window where its CLI tells.
+    pub context: BTreeMap<String, (u64, Option<u64>)>,
+    /// Mode, round and tokens; read from disk, so only when they change.
     pub status: String,
     pub busy: bool,
     /// Every step is printed.
@@ -656,25 +498,86 @@ pub struct Screen {
     asked: Instant,
     /// The team's tasks, a line each, kept up to date in place.
     pub tasks: Vec<String>,
+    /// All of them are shown, and the agents' plans (Ctrl+T).
+    pub open_tasks: bool,
     /// The team's tasks as they were last sent.
     pub board: Vec<Entry>,
     /// The team turn each agent is in: what it does, and the tasks it is about.
     working: BTreeMap<String, (String, Vec<String>)>,
+    /// Messages typed while they work, not read by any agent yet.
+    queue: Vec<String>,
     /// Name on the box.
     title: String,
-    opened: Instant,
-    /// Width of each row on the screen now, and the row the cursor is in.
-    drawn: Vec<usize>,
-    row: usize,
+    look: Look,
+    /// Seconds the spinner and the clocks have moved on.
+    ticks: usize,
+    out: Renderer,
+    drawn: Instant,
+    /// Something changed since the last frame.
+    dirty: bool,
+}
+
+/// How much of each part the panel has room for, cut in this order.
+#[derive(Clone, Copy)]
+struct Room {
+    tail: usize,
+    steps: usize,
+    tasks: usize,
+    words: usize,
+}
+
+impl Room {
+    /// A line less of the first part that has one. False: nothing left to cut.
+    fn cut(&mut self) -> bool {
+        for n in [
+            &mut self.tail,
+            &mut self.steps,
+            &mut self.tasks,
+            &mut self.words,
+        ] {
+            if *n > 0 {
+                *n -= 1;
+                return true;
+            }
+        }
+        false
+    }
 }
 
 impl Screen {
+    fn new(title: &str, editor: Editor, look: Look) -> Screen {
+        Screen {
+            editor,
+            live: BTreeMap::new(),
+            context: BTreeMap::new(),
+            status: String::new(),
+            busy: false,
+            details: false,
+            pinned: String::new(),
+            answers: vec![],
+            answer: 0,
+            asked: Instant::now(),
+            tasks: vec![],
+            open_tasks: false,
+            board: vec![],
+            working: BTreeMap::new(),
+            queue: vec![],
+            title: title.into(),
+            look,
+            ticks: 0,
+            out: Renderer::default(),
+            drawn: Instant::now(),
+            dirty: true,
+        }
+    }
+
     /// `None` where only plain lines work (pipes, dumb terminals).
     pub fn open(
         title: &str,
         agents: Vec<String>,
         project: Option<PathBuf>,
         history: Vec<String>,
+        look: Look,
     ) -> Result<Option<Screen>> {
         let dumb = std::env::var_os("TERM").is_some_and(|t| t == "dumb");
         if !std::io::stdin().is_terminal()
@@ -684,66 +587,68 @@ impl Screen {
         {
             return Ok(None);
         }
-        terminal::enable_raw_mode()?;
-        let s = Screen {
-            editor: Editor {
-                agents,
-                project,
-                history,
-                ..Editor::default()
-            },
-            live: BTreeMap::new(),
-            status: String::new(),
-            busy: false,
-            details: false,
-            pinned: String::new(),
-            answers: vec![],
-            answer: 0,
-            asked: Instant::now(),
-            tasks: vec![],
-            board: vec![],
-            working: BTreeMap::new(),
-            title: title.into(),
-            opened: Instant::now(),
-            drawn: vec![],
-            row: 0,
+        let editor = Editor {
+            agents,
+            project,
+            history,
+            ..Editor::default()
         };
-        // Raw input, but "\n" still starts a new line: the rest of the program just prints.
         #[cfg(unix)]
-        {
-            use rustix::termios::{tcgetattr, tcsetattr, OptionalActions, OutputModes};
-            let out = std::io::stdin();
-            let mut t = tcgetattr(&out)?;
-            t.output_modes |= OutputModes::OPOST | OutputModes::ONLCR;
-            tcsetattr(&out, OptionalActions::Now, &t)?;
-        }
-        execute!(std::io::stdout(), event::EnableBracketedPaste)?;
+        restore_when_stopped();
+        raw()?;
+        let s = Screen::new(title, editor, look);
+        out::hold();
         Ok(Some(s))
+    }
+
+    /// Give the terminal to another program for as long as `f` runs.
+    pub fn lend<T>(&mut self, f: impl FnOnce() -> T) -> Result<T> {
+        self.write(vec![], (0, 0))?;
+        restore(&mut std::io::stdout());
+        let r = f();
+        raw()?;
+        // Whatever it left: the panel starts on a line of its own.
+        self.out = Renderer::default();
+        self.dirty = true;
+        Ok(r)
     }
 
     /// What is in the box, not sent yet.
     pub fn typed(&self) -> &str {
-        &self.editor.text
+        match &self.editor.search {
+            Some(s) => &s.draft,
+            None => &self.editor.text,
+        }
     }
 
     /// Put back what was in the box when the terminal closed.
     pub fn retype(&mut self, text: &str) {
-        self.editor.text = text.into();
-        self.editor.cur = self.editor.text.len();
+        self.editor.replace(text.into());
+    }
+
+    pub fn queued(&mut self, messages: Vec<String>) {
+        self.editor.queued = !messages.is_empty();
+        self.queue = messages;
     }
 
     pub fn started(&mut self, agent: &str) {
-        let l = Live {
-            since: Instant::now(),
-            recent: vec![],
-            did: [0; 4],
-        };
-        self.live.insert(agent.into(), l);
+        self.live.insert(agent.into(), Live::new());
     }
 
-    pub fn activity(&mut self, agent: &str, text: &str) {
+    /// A step that is over is returned in words. `aloud`: what the agent writes is for
+    /// the user to see.
+    pub fn activity(&mut self, agent: &str, a: &Activity, aloud: bool) -> Option<(Mark, String)> {
+        if let Activity::Context { used, window } = a {
+            let was = self.context.get(agent).and_then(|(_, w)| *w);
+            self.context.insert(agent.into(), (*used, window.or(was)));
+        }
+        self.live.get_mut(agent)?.act(a, aloud)
+    }
+
+    /// The agent's message went to the conversation.
+    pub fn said(&mut self, agent: &str) {
         if let Some(l) = self.live.get_mut(agent) {
-            l.act(text);
+            l.said();
         }
     }
 
@@ -810,38 +715,124 @@ impl Screen {
         self.answers.clear();
     }
 
-    /// Take the panel away, to print above it.
-    pub fn hide(&mut self) -> Result<()> {
-        if self.drawn.is_empty() {
-            return Ok(());
-        }
-        let mut o = std::io::stdout().lock();
-        // The terminal may have become narrower and wrapped what was there.
-        let cols = terminal::size().map_or(80, |(c, _)| c.max(1) as usize);
-        let up: usize = self.drawn[..self.row]
-            .iter()
-            .map(|w| w.div_ceil(cols).max(1))
-            .sum();
-        queue!(o, terminal::BeginSynchronizedUpdate)?;
-        if up > 0 {
-            queue!(o, cursor::MoveUp(up.min(u16::MAX as usize) as u16))?;
-        }
-        queue!(
-            o,
-            cursor::MoveToColumn(0),
-            terminal::Clear(terminal::ClearType::FromCursorDown)
-        )?;
-        o.flush()?;
-        self.drawn.clear();
-        Ok(())
+    /// The tasks in a line: how many are through and which are being worked on.
+    fn tasks_line(&self) -> String {
+        let done = self.board.iter().filter(|e| !e.open).count();
+        let on = self.working_ids();
+        let now: Vec<String> = (self.board.iter())
+            .filter(|e| on.contains(&e.id))
+            .map(|e| {
+                let t = e.text.replace("[parallel] ", "").replace('\n', " ");
+                format!("{} {t}", e.id)
+            })
+            .collect();
+        let now = if now.is_empty() {
+            String::new()
+        } else {
+            format!(" · doing {}", now.join(", "))
+        };
+        format!(" ◦ tasks {done}/{}{now} · ctrl+t", self.board.len())
     }
 
-    /// Rows of the panel, and the cursor's row and column.
-    fn panel(&self, cols: usize, rows: usize) -> (Vec<String>, usize, usize) {
-        let w = cols.saturating_sub(1).max(16);
-        let mut out = vec![];
+    /// An agent at work: a header saying what it does and, under it, in a tree, its last
+    /// steps, the end of a slow command's output and of what it writes.
+    fn agent(&self, a: &str, l: &Live, pad: &str, spin: &str, w: usize, room: Room) -> Vec<String> {
+        let lines = l.lines(room.steps, room.tail, room.words, w.saturating_sub(7));
+        let doing = match l.lines(1, 0, 0, w).pop() {
+            // No room for the tree: the step itself says it.
+            Some(now) if room.steps == 0 && now.mark == Mark::Going => now.text,
+            _ => l.header(),
+        };
+        let mut info = vec![self.clock(l.since.elapsed())];
+        let done = l.summary();
+        if !done.is_empty() {
+            info.push(done);
+        }
+        match self.context.get(a) {
+            Some((used, Some(all))) if *all > 0 => {
+                info.push(format!("context {}%", (used * 100 / all).min(100)));
+            }
+            Some((used, _)) => info.push(format!("context {}", ui::human(*used))),
+            None => {}
+        }
+        if let Some(d) = l.silent() {
+            info.push(format!("no news for {}", self.clock(d)));
+        }
+        let mut head = format!(" {spin} {a}{pad}  {doing}");
+        if let Some((what, _)) = self.working.get(a) {
+            head.push_str(&format!(" · {what}"));
+        }
+        let head = cut(&head, w.saturating_sub(4));
+        let info = cut(
+            &format!(" · {}", info.join(" · ")),
+            w.saturating_sub(head.width()),
+        );
+        let mut out = vec![format!("{}{}", super::tint(a, &head), ui::dim(&info))];
+        let mut under: Vec<(Option<Mark>, String, String, Vec<String>)> = vec![];
+        if let Some(p) = l.plan_line().filter(|_| room.steps > 0) {
+            under.push((None, p, String::new(), vec![]));
+        }
+        for Line {
+            mark,
+            text,
+            age,
+            tail,
+        } in lines
+        {
+            let age = age
+                .filter(|d| d.as_secs() >= 3)
+                .map_or(String::new(), |d| format!("  {}", self.clock(d)));
+            under.push((Some(mark), text, age, tail));
+        }
+        let last = under.len().saturating_sub(1);
+        for (i, (mark, text, age, tail)) in under.into_iter().enumerate() {
+            let tree = if i == last { "   └ " } else { "   ├ " };
+            let sign = match mark {
+                Some(Mark::Ok) => "✓ ",
+                Some(Mark::Failed) => "✗ ",
+                Some(Mark::Going) => "▸ ",
+                None => "◦ ",
+            };
+            let text = cut(&text, w.saturating_sub(tree.width() + 2 + age.width()));
+            out.push(match mark {
+                Some(Mark::Going) => {
+                    format!(
+                        "{}{text}{}",
+                        ui::dim(&format!("{tree}{sign}")),
+                        ui::dim(&age)
+                    )
+                }
+                Some(Mark::Failed) => {
+                    format!("{}{}{text}", ui::dim(tree), ui::red(sign))
+                }
+                _ => ui::dim(&format!("{tree}{sign}{text}")),
+            });
+            let bar = if i == last { "       " } else { "   │   " };
+            let fit = w.saturating_sub(bar.width());
+            out.extend(
+                tail.iter()
+                    .map(|t| ui::dim(&format!("{bar}{}", cut(t, fit)))),
+            );
+        }
+        out
+    }
+
+    fn clock(&self, d: Duration) -> String {
+        if self.look.reduced_motion {
+            // Between two frames 10 s apart any other value would be wrong anyway.
+            return took(Duration::from_secs(d.as_secs() / 10 * 10));
+        }
+        took(d)
+    }
+
+    /// What is above the question and the box.
+    fn work(&self, w: usize, room: Room) -> Vec<String> {
         let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-        let spin = spin[(self.opened.elapsed().as_millis() / 250) as usize % spin.len()];
+        let spin = if self.look.reduced_motion {
+            "●"
+        } else {
+            spin[self.ticks % spin.len()]
+        };
         // The team's agents that are not at work, and why.
         let mut team: Vec<&str> = self.board.iter().filter_map(|e| e.to.as_deref()).collect();
         team.sort_unstable();
@@ -854,88 +845,77 @@ impl Screen {
             .chain(team.iter().map(|a| a.width()))
             .max()
             .unwrap_or(0);
-        // Room for the agents, a question and the box comes first.
-        let space = rows.saturating_sub(16).min(8);
-        if space >= 2 && !self.tasks.is_empty() {
-            let more = self.tasks.len().saturating_sub(space);
-            let shown = space - usize::from(more > 0);
-            out.extend(self.tasks.iter().take(shown).map(|l| clip(l, w)));
-            if more > 0 {
-                out.push(ui::dim(&format!("  … {} more: /tasks", more + 1)));
-            }
-        }
-        // Each agent as Codex shows a group of calls: a header saying what it does, and
-        // under it, in a tree, its last steps, as far as the terminal allows.
-        let steps = match rows {
-            0..20 => 0,
-            20..30 => 1,
-            _ => STEPS,
-        };
+        let mut out = vec![];
         for (a, l) in &self.live {
             let pad = " ".repeat(names - a.width());
-            let lines = l.lines(steps.max(1));
-            let doing = match lines.last() {
-                Some((now, _)) if steps == 0 => now.clone(),
-                _ => l.header().into(),
-            };
-            let mut info = vec![took(l.since.elapsed())];
-            let done = l.summary();
-            if !done.is_empty() {
-                info.push(done);
-            }
-            let mut head = format!(" {spin} {a}{pad}  {doing}");
-            if let Some((what, _)) = self.working.get(a) {
-                head.push_str(&format!(" · {what}"));
-            }
-            let head = cut(&head, w.saturating_sub(4));
-            let info = cut(
-                &format!(" ({})", info.join(" · ")),
-                w.saturating_sub(head.width()),
-            );
-            out.push(format!("{}{}", super::tint(a, &head), ui::dim(&info)));
-            if steps == 0 {
-                continue;
-            }
-            let last = lines.len().saturating_sub(1);
-            for (i, (t, wait)) in lines.iter().enumerate() {
-                let tree = if i == 0 { "   └ " } else { "     " };
-                let age = match wait {
-                    Some(d) if *d >= Duration::from_secs(10) => format!("  {}", took(*d)),
-                    _ => String::new(),
-                };
-                let room = w.saturating_sub(tree.width() + age.width());
-                let t = cut(t, room);
-                out.push(if i == last {
-                    format!("{}{t}{}", ui::dim(tree), ui::dim(&age))
-                } else {
-                    ui::dim(&format!("{tree}{t}"))
-                });
-            }
+            out.extend(self.agent(a, l, &pad, spin, w, room));
         }
         if self.busy {
             for a in &team {
                 let pad = " ".repeat(names - a.width());
-                let head = format!(" ◦ {a}{pad}  Waiting");
+                let head = cut(&format!(" ◦ {a}{pad}  Waiting"), w);
+                let why = format!(" · {}", self.waits(a));
                 out.push(format!(
                     "{}{}",
-                    super::tint(a, &cut(&head, w)),
-                    ui::dim(&cut(
-                        &format!(" · {}", self.waits(a)),
-                        w.saturating_sub(head.width())
-                    ))
+                    super::tint(a, &head),
+                    ui::dim(&cut(&why, w.saturating_sub(head.width())))
                 ));
             }
+            if self.live.is_empty() {
+                out.push(ui::dim(&format!(" {spin} Starting")));
+            }
         }
-        if self.busy && self.live.is_empty() {
-            out.push(ui::dim(&format!(" {spin} Starting")));
+        let mut all: Vec<String> = self.tasks.clone();
+        if self.open_tasks {
+            for (a, l) in self.live.iter().filter(|(_, l)| !l.plan.is_empty()) {
+                all.push(super::tint(a, &format!("Plan of {a}")));
+                all.extend(l.plan.iter().map(|i| {
+                    let mark = match i.state {
+                        PlanState::Done => "✓",
+                        PlanState::Active => "▸",
+                        PlanState::Pending => "☐",
+                    };
+                    format!("  {mark} {}", i.text.replace('\n', " "))
+                }));
+            }
+        }
+        if self.open_tasks && room.tasks > 1 && !all.is_empty() {
+            let more = all.len().saturating_sub(room.tasks);
+            let shown = room.tasks - usize::from(more > 0);
+            out.extend(all.iter().take(shown).map(|l| clip(l, w)));
+            if more > 0 {
+                out.push(ui::dim(&cut(&format!("  … {} more: /tasks", more + 1), w)));
+            }
+        } else if !self.board.is_empty() && room.tasks > 0 {
+            out.push(ui::dim(&cut(&self.tasks_line(), w)));
+        }
+        out
+    }
+
+    /// Rows of the panel, and the cursor's row and column.
+    fn panel(&self, cols: usize, rows: usize) -> (Vec<String>, usize, usize) {
+        let w = cols.saturating_sub(1).max(16);
+        let mut low = vec![];
+        for (i, m) in self.queue.iter().enumerate().take(3) {
+            let more = self.queue.len().saturating_sub(3);
+            let hint = match i {
+                2 if more > 0 => format!("  and {more} more"),
+                _ if i + 1 == self.queue.len() => "  ↑ changes it".into(),
+                _ => String::new(),
+            };
+            let m = cut(
+                &format!(" ⏎ waits: {}", m.replace('\n', " ")),
+                w.saturating_sub(hint.width()),
+            );
+            low.push(format!("{m}{}", ui::dim(&cut(&hint, w - m.width()))));
         }
         if !self.pinned.is_empty() {
-            out.push(ui::yellow(&cut(&format!(" ? {}", self.pinned), w)));
+            low.push(ui::yellow(&cut(&format!(" ? {}", self.pinned), w)));
             for (i, (key, means)) in self.answers.iter().enumerate() {
                 let on = i == self.answer && self.editor.text.is_empty();
                 let mark = if on { "❯" } else { " " };
                 let l = cut(&format!("   {mark} {key:<4} {means}"), w);
-                out.push(if on { ui::bold_cyan(&l) } else { ui::dim(&l) });
+                low.push(if on { ui::bold_cyan(&l) } else { ui::dim(&l) });
             }
         }
         let edge = |s: &str| {
@@ -947,13 +927,13 @@ impl Screen {
         };
         let title = cut(&format!(" {} ", self.title), w - 6);
         let rest = "─".repeat(w - 3 - title.width());
-        out.push(format!(
+        low.push(format!(
             "{}{}{}",
             edge("╭─"),
             ui::bold(&title),
             edge(&format!("{rest}╮"))
         ));
-        let first = out.len();
+        let first = low.len();
         let inner = w - 6;
         let (text, row, col) = self.editor.layout(inner);
         // A long text scrolls inside the box.
@@ -979,12 +959,26 @@ impl Screen {
                 (l.clone(), l.width())
             };
             let pad = " ".repeat(inner.saturating_sub(wide));
-            out.push(format!("{} {mark} {shown}{pad} {}", edge("│"), edge("│")));
+            low.push(format!("{} {mark} {shown}{pad} {}", edge("│"), edge("│")));
         }
-        out.push(edge(&format!("╰{}╯", "─".repeat(w - 2))));
+        low.push(edge(&format!("╰{}╯", "─".repeat(w - 2))));
         let found = self.editor.hints();
         if self.editor.help {
-            out.extend(shortcuts(w, (rows / 3).max(2)));
+            low.extend(shortcuts(w, (rows / 3).max(2)));
+        } else if let Some(s) = &self.editor.search {
+            let n = self.editor.matches(&s.query).len();
+            let what = match n {
+                _ if s.query.is_empty() => "type a part of it".into(),
+                0 => "nothing like it".into(),
+                n => format!("{} of {n}", s.nth + 1),
+            };
+            low.push(cut(
+                &format!(
+                    "  search: {}▏ {what} · ctrl+r older · enter takes it · esc",
+                    s.query
+                ),
+                w,
+            ));
         } else if found.is_empty() {
             // As Claude Code's: the keys on the left, the state on the right.
             let keys = if self.busy {
@@ -1000,45 +994,92 @@ impl Screen {
             } else {
                 format!("  {} · {}", self.status, keys.trim_start())
             };
-            out.push(ui::dim(&cut(&line, w)));
+            low.push(ui::dim(&cut(&line, w)));
         }
         let pick = self.editor.pick.min(found.len().saturating_sub(1));
         let top = (pick + 1).saturating_sub(MENU);
         let names = found.iter().map(|h| h.insert.width()).max().unwrap_or(0);
-        for (i, h) in found.iter().enumerate().skip(top).take(MENU) {
-            let l = cut(&format!("  {:<names$} {}", h.insert, h.about), w);
-            out.push(if i == pick {
-                ui::bold_cyan(&l)
-            } else {
-                ui::dim(&l)
-            });
+        if self.editor.search.is_none() {
+            for (i, h) in found.iter().enumerate().skip(top).take(MENU) {
+                let l = cut(&format!("  {:<names$} {}", h.insert, h.about), w);
+                low.push(if i == pick {
+                    ui::bold_cyan(&l)
+                } else {
+                    ui::dim(&l)
+                });
+            }
         }
-        let mut at = first + row - from;
-        // Taller than the terminal, it could not be erased again.
-        let over = (out.len() + 1).saturating_sub(rows).min(first - 1);
+        // The box and a question come first; the work has what is left, and of a tall
+        // terminal no more than two thirds, so that the conversation stays in sight.
+        let free = rows.saturating_sub(1 + low.len());
+        let most = free.min((rows * 2 / 3).saturating_sub(low.len()).max(4));
+        let mut room = Room {
+            tail: if self.details { 6 } else { 2 },
+            steps: if self.details { 8 } else { 3 },
+            tasks: if self.open_tasks { rows } else { 1 },
+            words: 3,
+        };
+        let mut out = self.work(w, room);
+        while out.len() > most && room.cut() {
+            out = self.work(w, room);
+        }
+        out.truncate(free);
+        let mut at = out.len() + first + row - from;
+        out.append(&mut low);
+        // Taller than the terminal, it could not be drawn over again.
+        let over = (out.len() + 1).saturating_sub(rows).min(at - 1);
         out.drain(..over);
         at -= over;
         (out, at, col + 4)
     }
 
-    pub fn draw(&mut self) -> Result<()> {
-        self.hide()?;
+    /// Time until the panel has to be drawn without anything new; `None`: never.
+    pub fn wait(&self) -> Option<Duration> {
+        if self.dirty {
+            return Some(FRAME.saturating_sub(self.drawn.elapsed()));
+        }
+        let every = Duration::from_secs(if self.look.reduced_motion { 10 } else { 1 });
+        (self.busy || !self.live.is_empty()).then(|| every.saturating_sub(self.drawn.elapsed()))
+    }
+
+    /// Nothing came for as long as `wait` said.
+    pub fn tick(&mut self) -> Result<()> {
+        if !self.dirty {
+            self.ticks += 1;
+        }
+        self.draw()
+    }
+
+    /// Something changed: shown at once, or with what else comes within a frame's time.
+    pub fn changed(&mut self, now: bool) -> Result<()> {
+        self.dirty = true;
+        if now || self.drawn.elapsed() >= FRAME {
+            return self.draw();
+        }
+        Ok(())
+    }
+
+    /// The whole panel again, whatever is on the screen.
+    pub fn redraw(&mut self) {
+        self.out.distrust();
+    }
+
+    fn draw(&mut self) -> Result<()> {
         let (cols, rows) = terminal::size().unwrap_or((80, 24));
         let (lines, row, col) = self.panel(cols as usize, rows as usize);
-        let mut o = std::io::stdout().lock();
-        write!(o, "{}", lines.join("\n"))?;
-        let up = lines.len() - 1 - row;
-        if up > 0 {
-            queue!(o, cursor::MoveUp(up as u16))?;
+        self.write(lines, (row, col))
+    }
+
+    fn write(&mut self, lines: Vec<String>, at: (usize, usize)) -> Result<()> {
+        let (cols, rows) = terminal::size().unwrap_or((80, 24));
+        let bytes = (self.out).frame(&out::take(), lines, at, (cols as usize, rows as usize));
+        (self.drawn, self.dirty) = (Instant::now(), false);
+        if bytes.is_empty() {
+            return Ok(());
         }
-        queue!(
-            o,
-            cursor::MoveToColumn(col as u16),
-            terminal::EndSynchronizedUpdate
-        )?;
+        let mut o = std::io::stdout().lock();
+        o.write_all(&bytes)?;
         o.flush()?;
-        self.drawn = lines.iter().map(|l| visible(l)).collect();
-        self.row = row;
         Ok(())
     }
 
@@ -1068,6 +1109,11 @@ impl Screen {
                 self.editor.paste(&s);
                 None
             }
+            // Some terminals end up at the same size with other contents.
+            Event::Resize(..) => {
+                self.out.distrust();
+                None
+            }
             _ => None,
         }
     }
@@ -1075,17 +1121,21 @@ impl Screen {
 
 /// The keys of the box, shown on `?` as Claude Code does: two columns where they fit.
 fn shortcuts(w: usize, rows: usize) -> Vec<String> {
-    const KEYS: [(&str, &str); 12] = [
+    const KEYS: [(&str, &str); 16] = [
         ("enter", "send"),
         ("shift+enter", "new line"),
         ("/", "commands"),
         ("@", "a file"),
         ("codex, …", "talk to one agent"),
         ("tab", "complete"),
-        ("↑ ↓", "what you sent before"),
+        ("↑ ↓", "what you sent before, or what waits"),
+        ("ctrl+r", "search what you sent"),
         ("esc", "interrupt them"),
         ("ctrl+o", "every step, or results only"),
+        ("ctrl+t", "all tasks and plans"),
+        ("ctrl+g", "write in your editor"),
         ("ctrl+u", "clear what is written"),
+        ("ctrl+l", "draw the screen again"),
         ("ctrl+d", "leave"),
         ("?", "hide this"),
     ];
@@ -1134,36 +1184,54 @@ fn clip(l: &str, width: usize) -> String {
     out + "\x1b[0m"
 }
 
-/// Columns of a line without its color codes.
-fn visible(l: &str) -> usize {
-    let mut n = 0;
-    let mut code = false;
-    for c in l.chars() {
-        match c {
-            '\x1b' => code = true,
-            'm' if code => code = false,
-            _ if code => {}
-            c => n += c.width().unwrap_or(0),
-        }
-    }
-    n
-}
-
 impl Drop for Screen {
     fn drop(&mut self) {
-        let _ = self.hide();
-        let _ = execute!(
-            std::io::stdout(),
-            terminal::EndSynchronizedUpdate,
-            event::DisableBracketedPaste
-        );
-        let _ = terminal::disable_raw_mode();
+        // What was said and not shown yet goes out with the panel's removal.
+        let said = out::release();
+        let size = terminal::size().unwrap_or((80, 24));
+        let size = (size.0 as usize, size.1 as usize);
+        let bytes = self.out.frame(&said, vec![], (0, 0), size);
+        let mut o = std::io::stdout().lock();
+        let _ = o.write_all(&bytes);
+        restore(&mut o);
     }
+}
+
+const RESTORE: &str = "\x1b[?2026l\x1b[?25h\x1b[?2004l";
+
+/// The terminal as it was: whatever a frame cut short left on, and line input.
+fn restore(o: &mut impl Write) {
+    let _ = o.write_all(RESTORE.as_bytes());
+    let _ = o.flush();
+    let _ = terminal::disable_raw_mode();
+}
+
+/// Stopped from outside, rma leaves a terminal that can be used.
+#[cfg(unix)]
+fn restore_when_stopped() {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Ok(mut signals) =
+            signal_hook::iterator::Signals::new([SIGHUP, SIGINT, SIGQUIT, SIGTERM])
+        else {
+            return;
+        };
+        std::thread::spawn(move || {
+            if let Some(s) = signals.forever().next() {
+                // Not through the lock: whoever holds it may be stuck writing.
+                let _ = rustix::io::write(std::io::stdout(), format!("{RESTORE}\r\n").as_bytes());
+                let _ = terminal::disable_raw_mode();
+                let _ = signal_hook::low_level::emulate_default_handler(s);
+            }
+        });
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rma_collab::activity::Tool;
 
     fn press(e: &mut Editor, code: KeyCode, m: KeyModifiers) -> Act {
         e.key(KeyEvent::new(code, m))
@@ -1264,57 +1332,6 @@ mod tests {
     }
 
     #[test]
-    fn steps_read_as_plain_words() {
-        let done = |t: &str| Step::of(t).done();
-        assert_eq!(done("Read ./lib/theme.dart"), "Read lib/theme.dart");
-        assert_eq!(
-            done("Bash cd workstation; cat lib/theme.dart; (flutter analyze 2>&1 | tail -15)"),
-            "Ran cat lib/theme.dart, flutter analyze, tail"
-        );
-        assert_eq!(
-            done("Run /bin/bash -lc 'cd /x && rg -n foo lib | head -5'"),
-            "Ran rg foo, head"
-        );
-        assert_eq!(
-            done("Bash cat a.log | rg -o \"(Row|Column)\" 2>/dev/null | sort"),
-            "Ran cat a.log, rg (Row|Column), sort"
-        );
-        assert_eq!(Step::of("Edit src/a.rs").now(), "Editing src/a.rs");
-        assert_eq!(Step::of("thinking").now(), "Thinking");
-        assert_eq!(done("TodoWrite"), "Updated the to-do list");
-        assert_eq!(done("checking the parser"), "Thought: checking the parser");
-    }
-
-    #[test]
-    fn steps_group_as_codex_shows_them() {
-        let mut l = Live {
-            since: Instant::now(),
-            recent: vec![],
-            did: [0; 4],
-        };
-        assert_eq!(l.header(), "Thinking");
-        for t in [
-            "Read a.rs",
-            "Read b.rs",
-            "Read a.rs",
-            "Bash cargo test",
-            "Edit c.rs",
-        ] {
-            l.act(t);
-        }
-        let lines: Vec<String> = l.lines(5).into_iter().map(|(t, _)| t).collect();
-        assert_eq!(lines, ["Read a.rs, b.rs", "Ran cargo test", "Editing c.rs"]);
-        assert_eq!(l.lines(1).len(), 1);
-        assert_eq!(l.header(), "Editing");
-        assert_eq!(l.summary(), "3 reads, 1 edit, 1 command");
-        // Thoughts in a row are one line, the latest.
-        l.act("looks at the tests");
-        l.act("the parser drops the last token");
-        assert_eq!(l.recent.len(), 6);
-        assert_eq!(l.header(), "Thinking");
-    }
-
-    #[test]
     fn question_mark_lists_the_keys() {
         let mut e = Editor::default();
         let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
@@ -1332,7 +1349,7 @@ mod tests {
             let l = shortcuts(w, rows);
             assert!(l.len() <= rows && l.iter().all(|l| visible(l) <= w), "{w}");
         }
-        assert_eq!(shortcuts(200, 20).len(), 6);
+        assert_eq!(shortcuts(200, 20).len(), 8);
     }
 
     #[test]
@@ -1347,39 +1364,93 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_fits_any_terminal() {
-        let mut s = Screen {
-            editor: typed(&"x".repeat(500)),
-            live: BTreeMap::new(),
-            status: "s".repeat(300),
-            busy: true,
-            details: false,
-            pinned: "q".repeat(300),
-            answers: vec![("y", "z".repeat(300)), ("n", "no".into())],
-            answer: 0,
-            asked: Instant::now(),
-            tasks: vec![format!("\x1b[2m{}\x1b[0m", "t".repeat(300)); 30],
-            board: vec![],
-            working: BTreeMap::new(),
-            title: "t".repeat(90),
-            opened: Instant::now(),
-            drawn: vec![],
-            row: 0,
+    fn what_was_sent_is_found_again() {
+        let mut e = typed("");
+        for t in ["fix the parser", "run the tests", "fix the lexer"] {
+            e.history.push(t.into());
+        }
+        e.paste("half");
+        press(&mut e, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        for c in "fix".chars() {
+            press(&mut e, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        assert_eq!(e.text, "fix the lexer");
+        press(&mut e, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert_eq!(e.text, "fix the parser");
+        // Enter takes it into the box; it isn't sent yet.
+        let k = press(&mut e, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!((k, e.text.as_str()), (Act::Edited, "fix the parser"));
+        assert!(e.search.is_none());
+        press(&mut e, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        press(&mut e, KeyCode::Char('t'), KeyModifiers::NONE);
+        press(&mut e, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(e.text, "fix the parser");
+    }
+
+    #[test]
+    fn arrow_up_takes_back_what_waits() {
+        let mut e = typed("sent");
+        press(&mut e, KeyCode::Enter, KeyModifiers::NONE);
+        e.queued = true;
+        assert_eq!(press(&mut e, KeyCode::Up, KeyModifiers::NONE), Act::Unqueue);
+        e.queued = false;
+        press(&mut e, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(e.text, "sent");
+    }
+
+    fn started(s: &mut Screen, id: &str, tool: Tool, target: &str) {
+        let a = Activity::ToolStarted {
+            id: id.into(),
+            parent: None,
+            tool,
+            target: target.into(),
         };
+        s.activity("claude", &a, true);
+    }
+
+    #[test]
+    fn the_panel_fits_any_terminal() {
+        let mut s = Screen::new(&"t".repeat(90), typed(&"x".repeat(500)), Look::default());
+        s.status = "s".repeat(300);
+        s.busy = true;
+        s.pin(
+            "q".repeat(300),
+            vec![("y", "z".repeat(300)), ("n", "no".into())],
+        );
+        s.tasks = vec![format!("\x1b[2m{}\x1b[0m", "t".repeat(300)); 30];
+        s.open_tasks = true;
+        s.queued(vec!["w".repeat(300); 5]);
         s.started("claude");
-        s.activity("claude", &format!("Bash {}", "y".repeat(300)));
-        for (cols, rows) in [(20, 6), (80, 24), (200, 50)] {
+        started(&mut s, "1", Tool::Run, &"y".repeat(300));
+        let text = Activity::Text {
+            tail: "日本 ".repeat(200),
+        };
+        s.activity("claude", &text, true);
+        s.activity(
+            "claude",
+            &Activity::Context {
+                used: 38,
+                window: Some(100),
+            },
+            true,
+        );
+        for (cols, rows) in [(20, 6), (20, 12), (80, 24), (200, 50)] {
             let (lines, row, col) = s.panel(cols, rows);
             assert!(lines.iter().all(|l| visible(l) < cols), "{cols}");
             assert!(row < lines.len() && col < cols);
             assert!(lines.len() < rows.max(8), "{} of {rows}", lines.len());
+            assert!(lines[row].contains('x'), "the box is there");
+            if rows >= 20 {
+                assert!(lines.iter().any(|l| l.contains("? qqq")), "{rows}");
+            }
         }
         s.step("claude", "works on c1", &["c1".into()]);
-        s.activity("claude", "Read lib/theme.dart");
+        started(&mut s, "2", Tool::Read, "lib/theme.dart");
         for (cols, rows) in [(20, 6), (80, 24), (200, 50)] {
             let (lines, _, _) = s.panel(cols, rows);
             assert!(lines.iter().all(|l| visible(l) < cols), "{cols}");
         }
+        assert!(s.panel(200, 60).0[0].contains("context 38%"));
         assert_eq!(s.working_ids(), ["c1"]);
         assert_eq!(s.finished("claude"), "1 read, 1 command");
         assert!(s.working_ids().is_empty());
@@ -1387,6 +1458,7 @@ mod tests {
         // that was on its way doesn't choose.
         let key = |c| Event::Key(KeyEvent::new(c, KeyModifiers::NONE));
         s.editor = Editor::default();
+        s.asked = Instant::now();
         assert_eq!(s.on(key(KeyCode::Enter)), None);
         s.asked = Instant::now()
             .checked_sub(Duration::from_secs(1))
@@ -1396,6 +1468,28 @@ mod tests {
         s.on(key(KeyCode::Char('x')));
         assert_eq!(s.on(key(KeyCode::Enter)), Some(Act::Send("x".into())));
         // Nothing drawn by these tests.
+        std::mem::forget(s);
+    }
+
+    #[test]
+    fn a_small_terminal_loses_output_then_steps_then_tasks() {
+        let mut s = Screen::new("rma chat", Editor::default(), Look::default());
+        s.busy = true;
+        s.started("claude");
+        for i in 0..4 {
+            started(&mut s, &i.to_string(), Tool::Run, &format!("cmd{i}"));
+        }
+        s.tasks = vec!["task".into(); 3];
+        s.open_tasks = true;
+        let has = |rows: usize, what: &str| s.panel(80, rows).0.iter().any(|l| l.contains(what));
+        assert!(has(40, "▸ Running cmd1") && has(40, "task"));
+        assert!(!has(12, "▸ Running cmd1") && has(12, "task"));
+        // At the least, who works and on what.
+        assert!(has(6, "claude  Running cmd3") && !has(6, "task"));
+        // Nothing moves on its own when nobody works.
+        s.idle();
+        s.dirty = false;
+        assert!(s.wait().is_none());
         std::mem::forget(s);
     }
 }

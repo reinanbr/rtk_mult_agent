@@ -166,12 +166,55 @@ A greeting or thanks takes one round. `/history` shows everything behind it, `/t
 ### The screen
 
 The box at the bottom takes Alt+Enter for a new line, pastes of several lines, Up and Down for
-earlier messages, Tab for commands (`/`) and project files (`@`). Above it is what each agent
-does now and for how long. Ctrl+O prints every step as it happens (in `rma one` also what the
-agents write to each other). Ctrl+C clears the text, then stops the agents, then leaves.
+earlier messages, Tab for commands (`/`) and project files (`@`). `?` in an empty box lists the
+keys. Above it is what each agent does now:
+
+```text
+ ⠹ claude  Running · 1m12s · 4 reads, 2 edits +24 −9 · context 38%
+   ├ ✓ Read src/chat.rs, src/ui.rs
+   ├ ✓ Edited src/chat.rs  +24 −9
+   └ ▸ Running cargo test  18s
+ ⠹ codex   Writing · 41s
+   └ ▸ The problem is in hide(), which erases before…
+ ◦ tasks 2/5 · doing t3 render.rs · ctrl+t
+```
+
+- A step is going on (`▸`), done (`✓`) or failed (`✗`, with the exit code and the last line of
+  the error). A subagent's work is one line under the call that started it.
+- The answer is shown as it is written, at most three rows, and goes to the conversation whole
+  when it is complete. It is for your eyes only: other agents get the message, never the preview.
+  In `rma one` only what you would be shown anyway is previewed.
+- What a CLI doesn't tell is not shown. Claude Code tells the size of its context window with its
+  first answer, so the share appears from the second turn. Codex sends no text as it writes, no
+  lines added or removed and no context size.
+- After 20 s without an event the panel says for how long. A wait for a limit counts down.
+- What you write while they work waits over the box until an agent is about to read it: Up takes
+  it back. What nobody read starts the next turn; after a stop it returns to the box. It survives
+  a closed terminal.
+
+| Key | |
+|---|---|
+| Ctrl+O | every step as it ends; in `rma one` also what the agents write to each other |
+| Ctrl+T | all tasks and plans, or one line |
+| Ctrl+R | search what you sent: again for older, Enter takes it into the box |
+| Ctrl+G | write in `$VISUAL` or `$EDITOR` |
+| Ctrl+L | draw the panel again |
+| Esc, Ctrl+C | clear the text (Ctrl+C), then stop the agents, then leave |
+
+`/status` sums up agents, models, access, context and tokens. `/focus` leaves only your request,
+a line of what was done and the answer. `/transcript` opens everything in `$PAGER`. `/copy [id]`
+copies an answer with the system's tool (`wl-copy`, `xclip`, `xsel`, `pbcopy`, `clip`) or, over
+ssh or without one, by asking the terminal (OSC 52; not every terminal accepts it).
 `/diff` lists what is not committed in the project, whoever changed it; `/diff FILE` shows it.
-A run ends with its time, the files changed and the tokens used; the terminal bell rings if it
-took more than half a minute. Pipes and `TERM=dumb` get plain lines instead.
+
+A run ends with its time, the files changed and the tokens used. Settings, in
+`[collaboration.screen]`: `notify` (`off`, `bell`, `desktop`) for permission questions and work of
+more than half a minute, `reduced_motion`, and `status_line` (here only: `/statusline`).
+Pipes and `TERM=dumb` get plain lines instead.
+
+The panel is drawn in place in the normal screen, so scrolling, searching and copying are the
+terminal's own. Only rows that changed are written, in one write, never erased first; while agents
+work, once a second, the rows with a clock.
 
 ### Permission questions
 

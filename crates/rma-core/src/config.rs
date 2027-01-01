@@ -97,6 +97,7 @@ pub struct CollaborationConfig {
     pub max_session_tokens: u64,
     pub context: CollabContextConfig,
     pub privacy: CollabPrivacyConfig,
+    pub screen: CollabScreenConfig,
     /// `claude` and `codex` exist without being listed; a section overrides or adds one.
     pub agents: std::collections::BTreeMap<String, CollabAgentConfig>,
 }
@@ -116,6 +117,7 @@ impl Default for CollaborationConfig {
             max_session_tokens: 0,
             context: CollabContextConfig::default(),
             privacy: CollabPrivacyConfig::default(),
+            screen: CollabScreenConfig::default(),
             agents: Default::default(),
         }
     }
@@ -156,6 +158,29 @@ pub struct CollabPrivacyConfig {
     pub anonymize: bool,
     /// Names and other words to hide as well.
     pub terms: Vec<String>,
+}
+
+/// What the chat's box looks like and how it calls the user.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CollabScreenConfig {
+    /// When an agent asks for permission, and when work of more than 30 s is done.
+    pub notify: Notify,
+    /// No spinner, and a clock that moves every 10 s.
+    pub reduced_motion: bool,
+    /// Items on the right of the line under the box, in order; empty = the usual ones.
+    pub status_line: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Notify {
+    Off,
+    /// The terminal's bell.
+    #[default]
+    Bell,
+    /// The bell and a desktop notification, without anything of the conversation in it.
+    Desktop,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

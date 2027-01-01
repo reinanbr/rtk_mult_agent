@@ -1,24 +1,43 @@
 //! `rma chat`: the terminal side of [`rma_collab`] (docs/COLLABORATION.md).
 
+// What is said here goes through `out`: with the box open, a line printed straight to the
+// terminal would land in the middle of the panel.
+macro_rules! println {
+    () => { out::line(format_args!("")) };
+    ($($a:tt)*) => { out::line(format_args!($($a)*)) };
+}
+macro_rules! print {
+    ($($a:tt)*) => { out::part(format_args!($($a)*)) };
+}
+macro_rules! eprintln {
+    ($($a:tt)*) => { out::err(format_args!($($a)*)) };
+}
+
+mod extra;
+mod live;
 pub mod mcp;
+mod out;
+mod render;
 mod screen;
 
-use crate::chat::screen::{Act, Screen};
+use crate::chat::live::{say, took, Mark};
+use crate::chat::screen::{Act, Look, Screen};
 use crate::{markdown, ui};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
+use rma_collab::activity::Activity;
 use rma_collab::ask::Ask;
 use rma_collab::bridge::Bridge;
 use rma_collab::command::{self, mode_name, Command, Filter};
 use rma_collab::context::{
     notes_start, parse_reply, Context as Shared, Entry, Note, TaskState, Topic,
 };
-use rma_collab::engine::{self, Engine, Event};
+use rma_collab::engine::{self, Engine, Event, Queued};
 use rma_collab::message::{Kind, Message, FUSION, USER};
 use rma_collab::privacy::printable;
 use rma_collab::prompt::Task;
 use rma_collab::store::{self, RunStatus, Store};
-use rma_core::config::{AdapterKind, AgentAccess, CollabMode, CollaborationConfig};
+use rma_core::config::{AdapterKind, AgentAccess, CollabMode, CollaborationConfig, Notify};
 use rma_core::{paths, Config};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{BufRead, IsTerminal, Read, Write};
@@ -220,7 +239,12 @@ pub fn one(mut opts: StartOpts, resume: Option<Option<String>>, text: &str) -> R
         Some(id) => reopen(id.as_deref(), cfg, &opts)?,
         None => start(cfg, &opts)?,
     };
-    one_shot(s, cfg, text, false, &opts.allow, None)
+    let r = one_shot(s, cfg, text, false, &opts.allow, None);
+    let closed = rma_collab::adapter::finish();
+    // What went wrong first is what to tell.
+    let code = r?;
+    closed?;
+    Ok(code)
 }
 
 fn root() -> PathBuf {
@@ -237,6 +261,16 @@ pub fn run(
     opts: StartOpts,
     resume: Option<Option<String>>,
 ) -> Result<i32> {
+    let r = act(action, opts, resume);
+    // An agent's CLI may still be closing the session it answered in.
+    let closed = rma_collab::adapter::finish();
+    // What went wrong first is what to tell.
+    let code = r?;
+    closed?;
+    Ok(code)
+}
+
+fn act(action: Option<ChatAction>, opts: StartOpts, resume: Option<Option<String>>) -> Result<i32> {
     // Unlike the hooks: a broken config must not silently change what is sent where.
     let cfg = Config::load()?.collaboration;
     let r = root();
@@ -826,7 +860,16 @@ fn interactive(
         .filter(|m| m.sender == USER)
         .map(|m| m.content.clone())
         .collect();
-    let mut screen = Screen::open(title, meta.agents, meta.project.clone(), said)?;
+    let look = Look {
+        reduced_motion: e.config().screen.reduced_motion,
+    };
+    let notify = e.config().screen.notify;
+    let mut screen = Screen::open(title, meta.agents, meta.project.clone(), said, look)?;
+    let mut foot = Foot {
+        items: e.config().screen.status_line.clone(),
+        stale: true,
+    };
+    let mut focus = Focus::default();
     let boxed = screen.is_some();
     e.control.asking.store(boxed, Ordering::SeqCst);
     let mut asks: VecDeque<Ask> = VecDeque::new();
@@ -837,9 +880,11 @@ fn interactive(
     let mut walled: Option<String> = None;
     let mut quiet = Quiet::default();
     let input = tx.clone();
+    let keys = Arc::new(extra::Keys::default());
+    let reader = keys.clone();
     std::thread::spawn(move || {
         if boxed {
-            while let Ok(ev) = crossterm::event::read() {
+            while let Ok(ev) = reader.next() {
                 if input.send(In::Term(ev)).is_err() {
                     return;
                 }
@@ -893,45 +938,65 @@ fn interactive(
         s.retype(&typed);
     }
     let mut saved = typed;
-    prompt(&e, &mut screen, false)?;
+    // And what was sent and read by no agent yet.
+    if let Some(s) = &mut screen {
+        s.queued(shown_queue(&e.queued()));
+    }
+    prompt(&e, &mut screen, false, &mut foot, true)?;
     if let Some(c) = go_on {
         busy = true;
         work = Work::begin(&e)?;
         launch(&e, c, &tx);
-        prompt(&e, &mut screen, busy)?;
+        foot.stale = true;
+        prompt(&e, &mut screen, busy, &mut foot, true)?;
     }
+    // Taken from the channel to see whether more keys come, and not handled yet.
+    let mut ahead: Option<In> = None;
     loop {
-        // Drawn again only when something happens: a panel redrawn on a timer takes the
-        // user's selection away, and nothing on the screen could be copied.
-        let got = rx.recv().map_err(RecvTimeoutError::from);
+        // Drawn when something happens and, while they work, once a second: only the clock
+        // and the spinner are written then, so that text selected above stays selected.
+        let got = match (ahead.take(), screen.as_ref().and_then(Screen::wait)) {
+            (Some(x), _) => Ok(x),
+            (None, Some(d)) => rx.recv_timeout(d),
+            (None, None) => rx.recv().map_err(RecvTimeoutError::from),
+        };
         let got = match got {
             Ok(x) => x,
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(s) = &mut screen {
-                    s.draw()?;
+                    s.tick()?;
                 }
                 continue;
             }
             Err(x) => return Err(x.into()),
         };
-        if let Some(s) = &mut screen {
-            s.hide()?;
-        }
+        let key = matches!(got, In::Term(_));
+        foot.stale |= !key && !matches!(got, In::Event(Event::Activity { .. }));
         match got {
             In::Event(Event::Message(m)) => {
                 let details = screen.as_ref().is_some_and(|s| s.details);
-                if !quiet.hides(&e, &Event::Message(m.clone())) || details {
+                let hidden = quiet.hides(&e, &Event::Message(m.clone()));
+                if let Some(s) = &mut screen {
+                    s.said(&m.sender);
+                }
+                if focus.on && !details {
+                    if !hidden {
+                        focus.keep(*m);
+                    }
+                } else if !hidden || details {
                     print_live(&m);
                 }
             }
             In::Event(Event::Ask(a)) => {
                 if asks.is_empty() {
                     print_ask(&a, &mut screen);
+                    extra::call(notify, "an agent asks for permission");
                 }
                 asks.push_back(*a);
             }
             In::Event(Event::Walled { agent, command }) => {
                 print_walled(&agent, &command, &mut screen, asks.is_empty());
+                extra::call(notify, "an agent asks for permission");
                 walled = Some(agent);
             }
             In::Beside(agent, r) => {
@@ -940,12 +1005,25 @@ fn interactive(
                     println!("{} {agent}: {x:#}", ui::fail_mark());
                 }
                 if !boxed {
-                    prompt(&e, &mut screen, busy)?;
+                    prompt(&e, &mut screen, busy, &mut foot, false)?;
+                }
+            }
+            In::Event(Event::Queue(q)) => {
+                if let Some(s) = &mut screen {
+                    s.queued(shown_queue(&q));
+                }
+            }
+            In::Event(Event::Activity { agent, what }) => {
+                let hidden = !quiet.aloud(&agent);
+                let l = on_activity(&mut screen, &agent, &what, hidden);
+                if let Some(l) = l {
+                    println!("{l}");
                 }
             }
             In::Event(ev) => {
-                if let Event::Started { agent } = &ev {
+                if let Event::Started { agent, aloud } = &ev {
                     working.insert(agent.clone());
+                    quiet.begins(&e, agent, *aloud);
                 }
                 if let Event::Finished { agent, .. } | Event::Failed { agent, .. } = &ev {
                     working.remove(agent);
@@ -959,8 +1037,13 @@ fn interactive(
                     }
                 }
                 let details = screen.as_ref().is_some_and(|s| s.details);
-                let hidden = quiet.hides(&e, &ev) && !details;
-                if let Some(l) = on_screen(&mut screen, &ev).filter(|_| !hidden) {
+                let routine = matches!(
+                    ev,
+                    Event::Round { .. } | Event::Step { .. } | Event::Finished { .. }
+                );
+                let hidden = (quiet.hides(&e, &ev) || focus.on && routine) && !details;
+                let l = on_screen(&mut screen, &ev, &mut focus);
+                if let Some(l) = l.filter(|_| !hidden) {
                     println!("{l}");
                 }
             }
@@ -998,8 +1081,14 @@ fn interactive(
                             if t.starts_with('/') && t.lines().count() == 1 {
                                 println!("{}", ui::dim(&printable(&t)));
                             }
-                            for l in printable(&t).lines().filter(|_| !t.starts_with('/')) {
-                                println!("{} {l}", ui::green("┃"));
+                            // What waits for the agents is shown over the box until they read it.
+                            let waits = busy
+                                && matches!(
+                                    command::parse(&t, &e.store.meta()?.agents),
+                                    Ok(Command::Say(_) | Command::Direct { .. })
+                                );
+                            if !t.starts_with('/') && !waits {
+                                print_typed(&t);
                             }
                             waiting.push_back(t);
                         }
@@ -1023,11 +1112,41 @@ fn interactive(
                         );
                     }
                 }
+                Some(Act::Tasks) => {
+                    if let Some(s) = &mut screen {
+                        s.open_tasks = !s.open_tasks;
+                    }
+                }
+                Some(Act::Redraw) => {
+                    if let Some(s) = &mut screen {
+                        s.redraw();
+                    }
+                }
+                Some(Act::Unqueue) => {
+                    if let (Some(s), Some(q)) = (&mut screen, e.unqueue()?) {
+                        s.retype(&as_typed(&q));
+                        // Not in both places until the event comes.
+                        s.queued(shown_queue(&e.queued()));
+                    }
+                }
+                Some(Act::Editor) => {
+                    if let Some(s) = &mut screen {
+                        let text = s.typed().to_string();
+                        let dir = e.store.tmp_dir();
+                        let _quiet = keys.pause();
+                        match s.lend(|| extra::edit(&dir, &text))? {
+                            Ok(t) => s.retype(&t),
+                            Err(x) => println!("{} {x:#}", ui::fail_mark()),
+                        }
+                    }
+                }
                 Some(Act::Interrupt | Act::Quit) => waiting.push_back("/quit".into()),
                 Some(Act::Edited) | None => {}
             },
             In::Idle(r) => {
-                (busy, stopping) = (false, false);
+                let stopped =
+                    std::mem::take(&mut stopping) || e.control.cancel.load(Ordering::SeqCst);
+                busy = false;
                 asks.clear();
                 if let Some(s) = &mut screen {
                     if !s.tasks.is_empty() {
@@ -1043,15 +1162,43 @@ fn interactive(
                 if let Err(x) = r {
                     println!("{} {x:#}", ui::fail_mark());
                 }
+                if focus.on {
+                    focus.show();
+                }
                 if boxed && !failed && redirect.is_none() {
-                    work.end(&e)?;
+                    work.end(&e, notify)?;
+                }
+                // Written too late for any turn of this work: it begins the next one. After
+                // a stop it goes back to the box, to be changed or dropped.
+                let late = if redirect.is_none() && waiting.is_empty() {
+                    e.take_queue()?
+                } else {
+                    vec![]
+                };
+                if let Some(s) = &mut screen {
+                    s.queued(vec![]);
+                }
+                if stopped || failed {
+                    if let Some(s) = screen.as_mut().filter(|_| !late.is_empty()) {
+                        let mut all: Vec<String> = late.iter().map(as_typed).collect();
+                        all.extend(Some(s.typed().to_string()).filter(|t| !t.is_empty()));
+                        s.retype(&all.join("\n"));
+                    }
+                } else {
+                    // Those for everyone are one message; one for an agent is its own.
+                    let (all, own): (Vec<_>, Vec<_>) = late.iter().partition(|q| q.to.is_none());
+                    let all: Vec<&str> = all.iter().map(|q| q.text.as_str()).collect();
+                    if !all.is_empty() {
+                        waiting.push_back(all.join("\n\n"));
+                    }
+                    waiting.extend(own.into_iter().map(as_typed));
                 }
                 if let Some(command) = redirect.take() {
                     busy = true;
                     work = Work::begin(&e)?;
                     launch(&e, command, &tx);
                 } else if !boxed {
-                    prompt(&e, &mut screen, busy)?;
+                    prompt(&e, &mut screen, busy, &mut foot, false)?;
                 }
             }
             In::Eof => eof = true,
@@ -1094,6 +1241,8 @@ fn interactive(
                 }
             };
             let r = match c {
+                // With the box it waits in sight, to be changed until somebody reads it.
+                Command::Say(t) if busy && boxed => e.queue(None, &t),
                 Command::Say(t) if busy => e.post_to_all(&t).map(|m| {
                     println!(
                         "{}",
@@ -1105,7 +1254,10 @@ fn interactive(
                 }),
                 // Called by name while the others work: it answers now if it is free.
                 Command::Direct { agent, text } if busy => {
-                    if working.contains(&agent) || beside.contains(&agent) {
+                    let taken = working.contains(&agent) || beside.contains(&agent);
+                    if taken && boxed {
+                        e.queue(Some(&agent), &text)
+                    } else if taken {
                         e.post_user(std::slice::from_ref(&agent), Kind::UserMessage, None, &text)
                             .map(|m| {
                                 println!(
@@ -1153,6 +1305,38 @@ fn interactive(
                     launch(&e, c, &tx);
                     Ok(())
                 }
+                Command::Focus => {
+                    focus.on = !focus.on;
+                    println!(
+                        "{}",
+                        ui::dim(if focus.on {
+                            "only your request, a line of what was done and the answer from now on"
+                        } else {
+                            "everything they say is shown from now on"
+                        })
+                    );
+                    if focus.on && !busy {
+                        focus.last(&e)?;
+                    }
+                    Ok(())
+                }
+                Command::StatusLine(items) => foot.choose(items),
+                Command::Status => {
+                    extra::status(&e, screen.as_ref().map(|s| &s.context)).map(|t| println!("{t}"))
+                }
+                Command::Transcript => {
+                    let text = extra::transcript(&e)?;
+                    match &mut screen {
+                        Some(s) => {
+                            let _quiet = keys.pause();
+                            s.lend(|| extra::page(&text))?
+                        }
+                        None => {
+                            println!("{text}");
+                            Ok(())
+                        }
+                    }
+                }
                 Command::Pause | Command::Stop if !busy => {
                     println!("nothing is running");
                     Ok(())
@@ -1163,11 +1347,16 @@ fn interactive(
                 println!("{} {x:#}", ui::fail_mark());
             }
             if !busy && !boxed {
-                prompt(&e, &mut screen, busy)?;
+                prompt(&e, &mut screen, busy, &mut foot, false)?;
             }
         }
         if boxed {
-            prompt(&e, &mut screen, busy)?;
+            // Keys held down or pasted are drawn once.
+            if key {
+                ahead = rx.try_recv().ok();
+            }
+            let now = key && !matches!(ahead, Some(In::Term(_)));
+            prompt(&e, &mut screen, busy, &mut foot, now)?;
         }
         if eof && !busy && waiting.is_empty() {
             farewell(&e);
@@ -1258,7 +1447,7 @@ fn yes_no(t: &str) -> Option<bool> {
 /// Codex's sandbox has no network: adb, `flutter test` and local servers fail in it.
 fn print_walled(agent: &str, command: &str, screen: &mut Option<Screen>, pin: bool) {
     println!(
-        "\n{} {agent}'s sandbox kept this from the network and local ports:\x07\n  {}\n  {}",
+        "\n{} {agent}'s sandbox kept this from the network and local ports:\n  {}\n  {}",
         ui::yellow("?"),
         printable(command),
         ui::dim("adb, flutter test, local servers and downloads fail there")
@@ -1306,7 +1495,7 @@ fn unpin(screen: &mut Option<Screen>) {
 fn print_ask(a: &Ask, screen: &mut Option<Screen>) {
     let what = if a.tool == "Bash" { "run" } else { "use" };
     println!(
-        "\n{} {} asks to {what}:\x07",
+        "\n{} {} asks to {what}:",
         ui::yellow("?"),
         ui::bold(&a.agent),
     );
@@ -1446,13 +1635,13 @@ impl Work {
     }
 
     /// How long it took and what it left behind.
-    fn end(&mut self, e: &Engine) -> Result<()> {
+    fn end(&mut self, e: &Engine, notify: Notify) -> Result<()> {
         let was = std::mem::take(self);
         let (Some(since), meta) = (was.since, e.store.meta()?) else {
             return Ok(());
         };
-        let took = since.elapsed();
-        if meta.run.is_some_and(|r| r.status != RunStatus::Done) || took < Duration::from_secs(5) {
+        let spent = since.elapsed();
+        if meta.run.is_some_and(|r| r.status != RunStatus::Done) || spent < Duration::from_secs(5) {
             return Ok(());
         }
         let now = meta
@@ -1463,7 +1652,7 @@ impl Work {
             .filter(|(f, t)| was.files.get(*f) != Some(*t))
             .count()
             + was.files.keys().filter(|f| !now.contains_key(*f)).count();
-        let mut line = format!("done in {}", screen::took(took));
+        let mut line = format!("done in {}", took(spent));
         if n > 0 {
             line.push_str(&format!(
                 " · {n} file{} changed (/diff)",
@@ -1472,13 +1661,11 @@ impl Work {
         }
         let used = e.store.total_usage()?.total().saturating_sub(was.tokens);
         line.push_str(&format!(" · {} tokens", ui::human(used)));
+        println!("\n{} {}", ui::ok_mark(), ui::dim(&line));
         // For someone who went to do something else.
-        let bell = if took > Duration::from_secs(30) {
-            "\x07"
-        } else {
-            ""
-        };
-        println!("\n{} {}{bell}", ui::ok_mark(), ui::dim(&line));
+        if spent > Duration::from_secs(30) {
+            extra::call(notify, "the agents are done");
+        }
         Ok(())
     }
 }
@@ -1551,9 +1738,25 @@ fn diff(e: &Engine, file: Option<&str>) -> Result<()> {
 struct Quiet {
     /// The board shown last: tasks through, tasks, and which plan.
     board: Option<(usize, usize, String)>,
+    /// Agents at work whose words the user may see as they are written.
+    aloud: BTreeSet<String>,
 }
 
 impl Quiet {
+    /// `aloud`: `rma one` shows what this turn says, so it may be read as it is written.
+    fn begins(&mut self, e: &Engine, agent: &str, aloud: bool) {
+        let one = (e.store.meta()).is_ok_and(|m| m.run.is_some_and(|r| r.one && !r.room));
+        if aloud || !one {
+            self.aloud.insert(agent.into());
+        } else {
+            self.aloud.remove(agent);
+        }
+    }
+
+    fn aloud(&self, agent: &str) -> bool {
+        self.aloud.contains(agent)
+    }
+
     fn hides(&mut self, e: &Engine, ev: &Event) -> bool {
         // A room is everyone's voice: nothing is kept out of sight.
         let one = e
@@ -1600,19 +1803,122 @@ fn refresh_tasks(s: &mut Screen) {
     };
 }
 
+/// A step, or the words of an agent: in the panel, and every step in the log with Ctrl+O.
+fn on_activity(
+    screen: &mut Option<Screen>,
+    agent: &str,
+    what: &Activity,
+    hidden: bool,
+) -> Option<String> {
+    let Some(s) = screen else {
+        return event_line(&Event::Activity {
+            agent: agent.into(),
+            what: what.clone(),
+        });
+    };
+    let (mark, text) = s.activity(agent, what, !hidden || s.details)?;
+    if !s.details {
+        return None;
+    }
+    let mark = match mark {
+        Mark::Failed => ui::red("✗"),
+        _ => tint(agent, "✓"),
+    };
+    let room = ui::width().saturating_sub(6);
+    let mut cut: String = text.chars().take(room).collect();
+    if cut.len() < text.len() {
+        cut.push('…');
+    }
+    Some(format!("  {mark} {}", ui::dim(&cut)))
+}
+
+/// What the user wrote, in the conversation.
+fn print_typed(t: &str) {
+    for l in printable(t).lines() {
+        println!("{} {l}", ui::green("┃"));
+    }
+}
+
+/// A message that waits, as the user would type it.
+fn as_typed(q: &Queued) -> String {
+    match &q.to {
+        // "codex, look at this" already names it.
+        Some(a)
+            if !q
+                .text
+                .to_lowercase()
+                .trim_start_matches('@')
+                .starts_with(&a.to_lowercase()) =>
+        {
+            format!("/{a} {}", q.text)
+        }
+        _ => q.text.clone(),
+    }
+}
+
+fn shown_queue(q: &[Queued]) -> Vec<String> {
+    q.iter().map(|q| printable(&as_typed(q))).collect()
+}
+
+/// `/focus`: of a request, what was done in a line and the answer.
+#[derive(Default)]
+struct Focus {
+    on: bool,
+    did: Vec<String>,
+    /// The last message of each.
+    said: Vec<Message>,
+}
+
+impl Focus {
+    fn keep(&mut self, m: Message) {
+        self.said.retain(|x| x.sender != m.sender);
+        self.said.push(m);
+    }
+
+    fn did(&mut self, agent: &str, did: &str) {
+        if self.on && !did.is_empty() {
+            self.did.push(format!("{agent}: {did}"));
+        }
+    }
+
+    fn show(&mut self) {
+        let did = std::mem::take(&mut self.did);
+        if !did.is_empty() {
+            println!("\n{}", ui::dim(&did.join(" · ")));
+        }
+        let said = std::mem::take(&mut self.said);
+        let one = said.iter().any(|m| m.sender == FUSION);
+        for m in said.iter().filter(|m| !one || m.sender == FUSION) {
+            print_message(m);
+        }
+    }
+
+    /// The last request and its answer, when the view is turned on.
+    fn last(&self, e: &Engine) -> Result<()> {
+        let ms = e.store.messages()?;
+        let asked = |m: &Message| m.sender == USER && m.kind == Kind::UserMessage;
+        let Some(i) = ms.iter().rposition(asked) else {
+            return Ok(());
+        };
+        print_typed(&ms[i].content);
+        let mut f = Focus::default();
+        for m in ms[i + 1..].iter().filter(|m| m.sender != USER) {
+            if !matches!(m.kind, Kind::Draft | Kind::ContextUpdate | Kind::Error) {
+                f.keep(m.clone());
+            }
+        }
+        f.show();
+        Ok(())
+    }
+}
+
 /// With the box: a finished turn in one line, the steps of a running one in the panel.
-fn on_screen(screen: &mut Option<Screen>, ev: &Event) -> Option<String> {
+fn on_screen(screen: &mut Option<Screen>, ev: &Event, focus: &mut Focus) -> Option<String> {
     let Some(s) = screen else {
         return event_line(ev);
     };
     match ev {
-        Event::Started { agent } => s.started(agent),
-        Event::Activity { agent, text } => {
-            s.activity(agent, &printable(text).replace('\n', " "));
-            if s.details {
-                return event_line(ev);
-            }
-        }
+        Event::Started { agent, .. } => s.started(agent),
         // In the panel while they work; once more when they are done.
         Event::Board(t) => {
             s.board = t.clone();
@@ -1628,6 +1934,7 @@ fn on_screen(screen: &mut Option<Screen>, ev: &Event) -> Option<String> {
         Event::Finished { agent, usage, secs } => {
             let did = s.finished(agent);
             refresh_tasks(s);
+            focus.did(agent, &did);
             let did = if did.is_empty() {
                 did
             } else {
@@ -1636,7 +1943,7 @@ fn on_screen(screen: &mut Option<Screen>, ev: &Event) -> Option<String> {
             // A rule, as Codex closes a turn: "─ Worked for 1m02s ─".
             let text = format!(
                 "─ {agent} worked for {}{did} · {} tokens in, {} out ",
-                screen::took(Duration::from_secs(*secs)),
+                took(Duration::from_secs(*secs)),
                 ui::human(usage.input),
                 ui::human(usage.output)
             );
@@ -1653,24 +1960,125 @@ fn on_screen(screen: &mut Option<Screen>, ev: &Event) -> Option<String> {
     None
 }
 
-/// Show where to write: the box, or `> ` in a terminal without it.
-fn prompt(e: &Engine, screen: &mut Option<Screen>, busy: bool) -> Result<()> {
+/// Show where to write: the box, or `> ` in a terminal without it. `now`: what changed is
+/// drawn at once, not with what else comes in the next moment.
+fn prompt(
+    e: &Engine,
+    screen: &mut Option<Screen>,
+    busy: bool,
+    foot: &mut Foot,
+    now: bool,
+) -> Result<()> {
     if let Some(s) = screen {
+        if foot.stale || s.busy != busy {
+            s.status = foot.line(e, busy, &s.context)?;
+            foot.stale = false;
+        }
         s.busy = busy;
-        s.status = footer(e, busy)?;
-        return s.draw();
+        return s.changed(now);
     }
     if std::io::stdin().is_terminal() {
         println!("{}", ui::dim(&status(e)?));
         print!("> ");
-        std::io::stdout().flush()?;
     }
     Ok(())
 }
 
-/// The state in a few words, the most telling first: a narrow terminal cuts the end.
-fn footer(e: &Engine, busy: bool) -> Result<String> {
-    let m = e.store.meta()?;
+/// The line under the box: what it says and whether that changed since it was last read
+/// from disk.
+struct Foot {
+    items: Vec<String>,
+    stale: bool,
+}
+
+/// What the line under the box can say, and what it says unless told otherwise.
+const ITEMS: [&str; 6] = [
+    "state",
+    "mode",
+    "tokens",
+    "models",
+    "context",
+    "conversation",
+];
+const USUAL: [&str; 3] = ["state", "mode", "tokens"];
+
+impl Foot {
+    /// `/statusline`.
+    fn choose(&mut self, items: Vec<String>) -> Result<()> {
+        if let Some(x) = items.iter().find(|i| !ITEMS.contains(&i.as_str())) {
+            bail!("no item {x:?}: {}", ITEMS.join(", "));
+        }
+        if items.is_empty() {
+            let now = if self.items.is_empty() {
+                USUAL.join(" ")
+            } else {
+                self.items.join(" ")
+            };
+            println!(
+                "under the box: {now}\n  /statusline <items> changes it here ({});",
+                ITEMS.join(", ")
+            );
+            println!(
+                "  for good: status_line = [\"state\", …] under [collaboration.screen] in {}",
+                paths::config_file().display()
+            );
+            return Ok(());
+        }
+        (self.items, self.stale) = (items, true);
+        Ok(())
+    }
+
+    /// The state in a few words, the most telling first: a narrow terminal cuts the end.
+    fn line(
+        &self,
+        e: &Engine,
+        busy: bool,
+        context: &std::collections::BTreeMap<String, (u64, Option<u64>)>,
+    ) -> Result<String> {
+        let usual = USUAL.map(String::from);
+        let items = if self.items.is_empty() {
+            &usual[..]
+        } else {
+            &self.items[..]
+        };
+        let m = e.store.meta()?;
+        let mut parts: Vec<String> = vec![];
+        for i in items {
+            match i.as_str() {
+                "state" => parts.extend(state(e, &m, busy)?),
+                "mode"
+                    if !matches!(
+                        m.mode,
+                        CollabMode::Fusion | CollabMode::Collaborative | CollabMode::Room
+                    ) =>
+                {
+                    parts.push(format!("{} mode", mode_name(m.mode)))
+                }
+                "tokens" => {
+                    let used = e.store.total_usage()?.total();
+                    if used > 0 {
+                        parts.push(format!("{} tokens", ui::human(used)));
+                    }
+                }
+                "models" => {
+                    for (a, c, _) in e.models()? {
+                        parts.push(format!("{a} {}", printable(&c.label())));
+                    }
+                }
+                "context" => parts.extend(
+                    context
+                        .iter()
+                        .map(|(a, c)| format!("{a} {}", extra::context(c))),
+                ),
+                "conversation" => parts.push(m.id.clone()),
+                _ => {}
+            }
+        }
+        Ok(parts.join(" · "))
+    }
+}
+
+fn state(e: &Engine, m: &store::Meta, busy: bool) -> Result<Vec<String>> {
     let mut parts = vec![];
     if let Some(r) = m
         .run
@@ -1710,17 +2118,7 @@ fn footer(e: &Engine, busy: bool) -> Result<String> {
             parts.push("/resume goes on".into());
         }
     }
-    if !matches!(
-        m.mode,
-        CollabMode::Fusion | CollabMode::Collaborative | CollabMode::Room
-    ) {
-        parts.push(format!("{} mode", mode_name(m.mode)));
-    }
-    let used = e.store.total_usage()?.total();
-    if used > 0 {
-        parts.push(format!("{} tokens", ui::human(used)));
-    }
-    Ok(parts.join(" · "))
+    Ok(parts)
 }
 
 fn status(e: &Engine) -> Result<String> {
@@ -1866,6 +2264,10 @@ fn local(e: &Engine, c: Command) -> Result<()> {
             };
             write_new(Path::new(&f), &text)?;
         }
+        Command::Status => println!("{}", extra::status(e, None)?),
+        Command::Copy(id) => println!("{}", extra::copy(e, id.as_deref())?),
+        Command::Transcript => println!("{}", extra::transcript(e)?),
+        Command::Focus | Command::StatusLine(_) => bail!("only in `rma chat` and `rma one`"),
         Command::Help => println!("{}", command::HELP),
         c => bail!("{c:?}"),
     }
@@ -1889,6 +2291,13 @@ fn entries(c: &Shared, t: Topic) {
 }
 
 fn write_new(p: &Path, text: &str) -> Result<()> {
+    write_private(p, text)?;
+    eprintln!("wrote {}", p.display());
+    Ok(())
+}
+
+/// A file that is not there yet, for the user alone.
+fn write_private(p: &Path, text: &str) -> Result<()> {
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
@@ -1899,7 +2308,6 @@ fn write_new(p: &Path, text: &str) -> Result<()> {
     o.open(p)
         .and_then(|mut f| f.write_all(text.as_bytes()))
         .with_context(|| p.display().to_string())?;
-    eprintln!("wrote {}", p.display());
     Ok(())
 }
 
@@ -2198,16 +2606,28 @@ fn event_line(e: &Event) -> Option<String> {
             what,
             ..
         } => heading(&format!("Turn {turn}/{max} · {agent} {what}")),
-        Event::Activity { agent, text } => {
-            let text: String = screen::said(&printable(text).replace('\n', " "))
-                .chars()
-                .take(ui::width().saturating_sub(4))
-                .collect();
+        Event::Activity { agent, what } => {
+            let text = match what {
+                Activity::ToolStarted {
+                    parent: None,
+                    tool,
+                    target,
+                    ..
+                } => say(tool, target, true),
+                Activity::Thinking { summary: Some(t) } => {
+                    format!("Thought: {}", printable(t).replace('\n', " "))
+                }
+                _ => return None,
+            };
+            let room = ui::width().saturating_sub(4);
+            let text: String = text.chars().take(room).collect();
             format!("{} {}", tint(agent, "  •"), ui::dim(&text))
         }
+        // Shown over the box only.
+        Event::Queue(_) => return None,
         Event::Board(tasks) if tasks.is_empty() => return None,
         Event::Board(tasks) => format!("\n{}", board(tasks, &[])),
-        Event::Started { agent } => ui::dim(&format!("{agent} is thinking…")),
+        Event::Started { agent, .. } => ui::dim(&format!("{agent} is thinking…")),
         Event::Finished { agent, usage, secs } => ui::dim(&format!(
             "{agent} answered in {secs} s ({} tokens in, {} out)",
             ui::human(usage.input),

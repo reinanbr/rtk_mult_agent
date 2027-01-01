@@ -5,6 +5,13 @@ references like (§4) point there.
 
 ## 1. Data flow
 
+The diagram shows Claude Code. For Bash, `rma hook codex` calls `rtk hook codex`.
+[Codex](https://learn.chatgpt.com/docs/hooks) requires an explicit `allow` with
+a replacement command. Without one, rma drops the rewrite before recording the
+command or considering the cache. A denial stays in effect. An explicit `ask`
+blocks the call because Codex cannot prompt from PreToolUse. Claude's allow
+rules and auto-mode handling apply only to [Claude Code](https://code.claude.com/docs/en/hooks).
+
 ```
                     ┌──────────────── Claude Code (orchestrator + N subagents, one session_id) ────────────────┐
                     │ SessionStart / SubagentStart      PreToolUse            PostToolUse        SubagentStop    │

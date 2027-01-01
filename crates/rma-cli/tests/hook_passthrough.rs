@@ -65,8 +65,12 @@ impl Harness {
 
     /// Run `rma hook claude` with `payload` on stdin.
     fn hook(&self, payload: &str) -> std::process::Output {
+        self.hook_for("claude", payload)
+    }
+
+    fn hook_for(&self, host: &str, payload: &str) -> std::process::Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rma"))
-            .args(["hook", "claude"])
+            .args(["hook", host])
             .env("RMA_HOME", self.home())
             .env("RMA_CONFIG", self.home().join("config.toml"))
             // Keep a real rtk's own tracking away from the user's history.db.
@@ -159,6 +163,69 @@ fn post(cmd: &str, agent: Option<&str>, tool_use: &str, stdout: &str) -> String 
         v["agent_id"] = a.into();
     }
     v.to_string()
+}
+
+#[test]
+fn codex_uses_its_own_adapter_and_accounts_only_for_valid_rewrites() {
+    let tmp = tempfile::tempdir().unwrap();
+    let binary = fake_rtk(tmp.path(), "");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+cat >/dev/null
+[ "$1 $2" = "hook codex" ] || exit 9
+cat "$(dirname "$0")/response"
+"#,
+    )
+    .unwrap();
+    let h = Harness::new(&binary);
+    for (id, decision) in [
+        ("open", None),
+        ("allowed", Some("allow")),
+        ("denied", Some("deny")),
+        ("prompt", Some("ask")),
+    ] {
+        let mut hook = serde_json::json!({"hookEventName":"PreToolUse","updatedInput":{"command":"rtk git status"},"additionalContext":"keep"});
+        if let Some(d) = decision {
+            hook["permissionDecision"] = d.into();
+        }
+        std::fs::write(
+            tmp.path().join("response"),
+            serde_json::json!({"hookSpecificOutput":hook}).to_string(),
+        )
+        .unwrap();
+        let mut input: serde_json::Value =
+            serde_json::from_str(&pre("git status", Some("sub"), id)).unwrap();
+        input["permission_mode"] = "bypassPermissions".into();
+        let out = h.hook_for("codex", &input.to_string());
+        assert!(out.status.success());
+        let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let result = &value["hookSpecificOutput"];
+        assert_eq!(result["additionalContext"], "keep");
+        let allowed = decision == Some("allow");
+        assert_eq!(result.get("updatedInput").is_some(), allowed);
+        if allowed {
+            assert_eq!(result["permissionDecision"], "allow");
+            assert!(result["updatedInput"]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with("rtk git status"));
+        } else if decision.is_some() {
+            assert_eq!(result["permissionDecision"], "deny");
+        } else {
+            assert!(result.get("permissionDecision").is_none());
+        }
+        let row = h.store().ledger_row("sess-1", id).unwrap().unwrap();
+        assert_eq!(row.rtk_rewritten, allowed);
+        assert_eq!(
+            row.final_cmd.as_deref(),
+            Some(if allowed {
+                "rtk git status"
+            } else {
+                "git status"
+            })
+        );
+    }
 }
 
 #[test]

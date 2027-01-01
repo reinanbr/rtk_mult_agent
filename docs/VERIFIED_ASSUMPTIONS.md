@@ -328,3 +328,34 @@ Probed on 2026-12-29 with Claude Code 2.1.358 and codex-cli 0.180.0 (ChatGPT log
 - **Editing.** `claude -p --permission-mode acceptEdits` and Codex with
   `sandbox_mode="workspace-write"` both edited a file in their working directory and were
   refused a new file outside it. Claude's result lists refused calls in `permission_denials`.
+
+### Live activity probes (2027-01-01)
+
+Claude Code 2.1.358 with `--include-partial-messages` emitted
+`stream_event.event.delta` with `type: text_delta` before the assistant message.
+A network failure produced `system/api_retry` with a delay in milliseconds.
+Codex CLI 0.180.0 (`exec --ephemeral --json`, one printf) wrapped
+`command_execution` in a separate `tool_call` named `exec`. Count the inner
+command once. Its completed item carried output and exit code. Commentary and
+final text arrived as completed items. No text delta or item.updated appeared
+in this probe. See tests/fixtures/activity for trimmed examples and synthetic
+split-secret, nested tool and failure cases.
+
+A second probe with Haiku and `printf ok` linked an assistant tool_use to a
+user tool_result by tool_use_id (string content, is_error false). The result
+reported modelUsage by model, including contextWindow. With gpt-5.6-luna,
+adding sample.txt produced file_change at start and completion with the same
+id, an absolute path, kind and status, without line counts. Even when asked
+to plan, it emitted no plan item. Neither Codex run emitted item.updated or
+text deltas. Reasoning, MCP and web search shapes remain unverified here.
+
+Claude Code's result of an `Edit` carries `tool_use_result.structuredPatch` (hunks with `+`/`-`
+lines) beside the message; lines added and removed come from it.
+
+Where a one-word turn spends its time (`scripts/turn-times.py`, median of 3, ms from the start of
+the process, 2027-01-01):
+
+| | first line | first text | answer | process gone |
+|---|---|---|---|---|
+| Claude Code 2.1.358, Haiku | 104 | 1,163 | 1,256 | 1,980 |
+| codex-cli 0.180.0, effort low | 91 | 3,735 | 3,735 | 4,622 |

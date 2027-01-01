@@ -1,6 +1,6 @@
 //! The hook in Codex CLI (0.180 and later). Codex reads Claude Code's hook protocol from
-//! `~/.codex/hooks.json`: the same `PreToolUse` payload (`tool_name: "Bash"`,
-//! `tool_input.command`) and the same `hookSpecificOutput.updatedInput` answer. It runs a
+//! `~/.codex/hooks.json`: a similar `PreToolUse` payload (`tool_name: "Bash"`,
+//! `tool_input.command`) but requires explicit allow for rewrites. It runs a
 //! hook only once it is trusted, which its app-server records in its config.toml
 //! (`hooks.state`); rma asks the app-server, as Codex's own TUI does, instead of computing
 //! Codex's hashes itself.

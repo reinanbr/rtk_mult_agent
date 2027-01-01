@@ -70,6 +70,16 @@ pub enum Command {
         file: String,
     },
     Export(Option<String>),
+    /// Agents, models, access, context, tokens and sessions, at a glance.
+    Status,
+    /// An answer (the last one, or by id) to the clipboard.
+    Copy(Option<String>),
+    /// Only the request, a line of what was done and the answer.
+    Focus,
+    /// The whole conversation in a pager.
+    Transcript,
+    /// Items of the line under the box; empty: say which there are.
+    StatusLine(Vec<String>),
     Help,
     Quit,
     /// Not typed: turns of these agents the closed terminal cut off go on.
@@ -313,6 +323,11 @@ pub fn parse(line: &str, agents: &[String]) -> Result<Command> {
             Command::Import { agent, file }
         }
         "export" => Command::Export(opt()),
+        "status" => Command::Status,
+        "copy" => Command::Copy(opt()),
+        "focus" => Command::Focus,
+        "transcript" => Command::Transcript,
+        "statusline" => Command::StatusLine(arg.split_whitespace().map(String::from).collect()),
         "help" | "?" => Command::Help,
         "quit" | "exit" => Command::Quit,
         name if agents.iter().any(|a| a == name) => Command::Direct {
@@ -352,6 +367,12 @@ Control
   /pause  /resume  /stop     hold after this turn, go on, stop the agents now
   /checkpoint [name]         save the conversation as it is
 Look (no tokens)
+  /status                    agents, models, access, context, tokens and sessions
+  /focus                     only your request, a line of what was done and the answer;
+                             again: everything
+  /transcript                the whole conversation in your pager
+  /copy [id]                 the last answer, or that message, to the clipboard
+  /statusline [items]        what the line under the box says
   /agents  /context  /pending  /disagreements  /consensus
   /history [from= to= round= run= type= last=]    /show <id>
 Shared context
@@ -364,7 +385,10 @@ Other
   /summary (uses tokens)  /export [file.md|file.json]  /help  /quit
 Keys
   Tab completes commands and @file names · Alt+Enter: new line · Up: earlier messages
-  Ctrl+O shows or hides the work in detail · Ctrl+C stops the agents · Ctrl+D leaves";
+  What you write while they work waits over the box: Up takes it back to change it
+  Ctrl+R searches what you sent · Ctrl+G opens your editor · Ctrl+T all tasks and plans
+  Ctrl+O shows or hides the work in detail · Ctrl+L draws the screen again
+  Ctrl+C stops the agents · Ctrl+D leaves";
 
 #[cfg(test)]
 mod tests {
@@ -372,6 +396,23 @@ mod tests {
 
     fn p(s: &str) -> Result<Command> {
         parse(s, &["claude".into(), "codex".into()])
+    }
+
+    #[test]
+    fn commands_of_the_screen() {
+        assert_eq!(p("/status").unwrap(), Command::Status);
+        assert_eq!(
+            p("/copy m0004").unwrap(),
+            Command::Copy(Some("m0004".into()))
+        );
+        assert_eq!(
+            p("/statusline state tokens").unwrap(),
+            Command::StatusLine(vec!["state".into(), "tokens".into()])
+        );
+        for c in ["/status", "/copy", "/focus", "/transcript", "/statusline"] {
+            assert!(HELP.contains(&format!("  {c} ")), "{c}");
+            assert!(!p(c).unwrap().runs_agents());
+        }
     }
 
     #[test]

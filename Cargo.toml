@@ -41,6 +41,8 @@ base64 = "0.22"
 blake3 = "1"
 clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.29"
+# Already there through crossterm; for a terminal left as it was when rma is stopped.
+signal-hook = "0.3"
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
@@ -54,6 +56,8 @@ toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-width = "0.2"
+# Tests only: a terminal to draw the chat on.
+vt100 = "0.18"
 wait-timeout = "0.2"
 
 [workspace.lints.rust]

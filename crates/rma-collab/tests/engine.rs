@@ -1,6 +1,7 @@
 //! Conversations with simulated agents: no CLI is run and no token spent.
 
-use rma_collab::adapter::{Adapter, AdapterError, Reply, Turn};
+use rma_collab::activity::Activity;
+use rma_collab::adapter::{Adapter, AdapterError, Live, Reply, Turn};
 use rma_collab::context::Topic;
 use rma_collab::engine::{export_prompt, import, Engine, Event};
 use rma_collab::message::{Draft, Kind, Message, Usage};
@@ -23,6 +24,7 @@ struct Mock {
     manual: bool,
     cumulative: bool,
     works: bool,
+    preview: Option<String>,
 }
 
 impl Mock {
@@ -37,6 +39,7 @@ impl Mock {
             manual: false,
             cumulative: false,
             works: false,
+            preview: None,
         })
     }
     /// `<name>-says-<turn>`
@@ -63,6 +66,12 @@ impl Adapter for Mock {
     }
     fn works_in_project(&self) -> bool {
         self.works
+    }
+    fn run_live(&self, t: &Turn, cancel: &AtomicBool, live: Live) -> Result<Reply, AdapterError> {
+        if let Some(tail) = &self.preview {
+            live(Some(Activity::Text { tail: tail.clone() }));
+        }
+        self.run(t, cancel)
     }
     fn run(&self, t: &Turn, cancel: &AtomicBool) -> Result<Reply, AdapterError> {
         let n = {
@@ -523,7 +532,10 @@ fn anonymized_outside_real_inside() {
     let mut c = cfg();
     c.privacy.anonymize = true;
     c.privacy.terms = vec!["Maria Lima".into()];
-    let e = engine(d.path(), c, &[&a]);
+    let mut a = Arc::into_inner(a).unwrap();
+    a.preview = Some("Preview [NAME_1]".into());
+    let store = Store::create(d.path(), "", c.mode, vec!["claude".into()], None).unwrap();
+    let (e, events) = engine_on(store, c, &[&Arc::new(a)]);
     e.direct(
         "claude",
         None,
@@ -534,6 +546,12 @@ fn anonymized_outside_real_inside() {
     let ms = e.store.messages().unwrap();
     assert!(ms[0].content.contains("Maria Lima") && !ms[0].content.contains("hunter2"));
     assert_eq!(ms[1].content, "Fale com Maria Lima");
+    assert_eq!(ms.len(), 2);
+    let events = events.lock().unwrap();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Event::Started { aloud: true, .. })));
+    assert!(events.iter().any(|e| matches!(e, Event::Activity { what: Activity::Text { tail }, .. } if tail == "Preview Maria Lima")));
 }
 
 #[test]
@@ -1605,4 +1623,32 @@ fn a_part_handed_to_another_agent_is_taken_up_at_once() {
     e.direct("codex", None, false, "x").unwrap();
     e.hand_off(0).unwrap();
     assert_eq!(other.turns(), 0);
+}
+
+#[test]
+fn what_waits_is_read_once_kept_on_disk_and_can_be_taken_back() {
+    let d = tempfile::tempdir().unwrap();
+    let a = Mock::echo("claude");
+    let mut c = cfg();
+    c.mode = CollabMode::Independent;
+    let e = engine(d.path(), c.clone(), &[&a]);
+    e.queue(None, "one").unwrap();
+    e.queue(Some("claude"), "two").unwrap();
+    e.queue(None, "three").unwrap();
+    assert!(e.queue(Some("nobody"), "x").is_err());
+    assert_eq!(e.unqueue().unwrap().unwrap().text, "three");
+    // The terminal closes: another engine finds them.
+    let id = e.store.id().to_string();
+    drop(e);
+    let s = Store::open(d.path(), &id).unwrap();
+    let (e, _) = engine_on(s, c, &[&a]);
+    assert_eq!(e.queued().len(), 2);
+    assert!(e.store.messages().unwrap().is_empty());
+    e.discuss(CollabMode::Independent, "go", false).unwrap();
+    assert!(e.queued().is_empty());
+    let ms = e.store.messages().unwrap();
+    for t in ["one", "two"] {
+        assert_eq!(ms.iter().filter(|m| m.content == t).count(), 1, "{t}");
+    }
+    assert!(e.take_queue().unwrap().is_empty());
 }

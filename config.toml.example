@@ -204,6 +204,11 @@ snapshot_chars = 24000
 anonymize = false
 terms = [] # additional words to hide in outgoing prompts
 
+[collaboration.screen]
+notify = "bell" # off | bell | desktop: a permission question, or the end of work over 30 s
+reduced_motion = false # true: no spinner, a clock that moves every 10 s
+status_line = [] # state, mode, tokens, models, context, conversation; [] = state, mode, tokens
+
 [collaboration.agents.claude]
 adapter = "claude_code"
 # full: what the CLI does on its own in the project (read, edit, run commands), with your

@@ -833,12 +833,98 @@ fn common_env_and_tools(input: &KeyInput, s: &mut String) -> Result<(), KeyError
     Ok(())
 }
 
+// Git can redirect the checkout even without GIT_WORK_TREE. Defer to it
+// for includes, per-worktree config and any possible worktree setting.
+fn ordinary_config(dir: &Path) -> bool {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return false;
+    };
+    let xdg =
+        std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from);
+    [
+        dir.join("config"),
+        dir.join("config.worktree"),
+        home.join(".gitconfig"),
+        xdg.join("git/config"),
+        PathBuf::from("/etc/gitconfig"),
+        PathBuf::from("/usr/local/etc/gitconfig"),
+    ]
+    .iter()
+    .all(|p| match std::fs::read_to_string(p) {
+        Ok(text) => {
+            let lower = text.to_ascii_lowercase();
+            !lower.contains("worktree") && !lower.contains("include")
+        }
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    })
+}
+
+/// Whether an environment variable could change which repository git uses. Any `GIT_*`
+/// might, but those that only choose programs or prompts: Claude Code sets `GIT_EDITOR`
+/// for every command it runs.
+fn may_move_git(name: &str) -> bool {
+    name.starts_with("GIT_")
+        && !matches!(
+            name,
+            "GIT_PAGER"
+                | "GIT_EDITOR"
+                | "GIT_SEQUENCE_EDITOR"
+                | "GIT_ASKPASS"
+                | "GIT_TERMINAL_PROMPT"
+        )
+}
+
+/// Resolve both config locations in the same Git invocation, including linked worktrees.
+fn git_layout(cwd: &Path) -> Result<(PathBuf, PathBuf, PathBuf), KeyError> {
+    // Only the ordinary checkout root is unambiguous. Let Git resolve
+    // overrides, gitfiles, linked worktrees and paths below the root.
+    let dir = cwd.join(".git");
+    if cfg!(target_os = "linux")
+        && ordinary_config(&dir)
+        && dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && dir.join("HEAD").is_file()
+        && dir.join("objects").is_dir()
+        && dir.join("refs").is_dir()
+        && matches!(dir.join("commondir").try_exists(), Ok(false))
+        && !std::env::vars_os().any(|(k, _)| may_move_git(&k.to_string_lossy()))
+    {
+        return Ok((cwd.to_owned(), dir.clone(), dir));
+    }
+    let out = git(
+        cwd,
+        &[
+            "rev-parse",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
+        ],
+    )?;
+    let paths = std::str::from_utf8(&out).map_err(|_| KeyError::NotARepo)?;
+    let mut lines = paths.lines();
+    let mut next = || {
+        lines
+            .next()
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .ok_or(KeyError::NotARepo)
+    };
+    let (root, dir, common) = (next()?, next()?, cwd.join(next()?));
+    if lines.next().is_some() || !root.is_absolute() || !dir.is_absolute() {
+        return Err(KeyError::NotARepo);
+    }
+    Ok((root, dir, common))
+}
+
 fn compute_path(input: &KeyInput) -> Result<CacheKey, KeyError> {
     let cwd = input
         .cwd
         .canonicalize()
         .map_err(|e| KeyError::Io(e.to_string()))?;
-    let root = repo_root(&cwd)?;
+    let (root, git_dir, common) = if input.class == InputClass::GitState {
+        git_layout(&cwd)?
+    } else {
+        (repo_root(&cwd)?, PathBuf::new(), PathBuf::new())
+    };
     let root = root.canonicalize().unwrap_or(root);
     let mut s = String::with_capacity(4096);
 
@@ -850,16 +936,37 @@ fn compute_path(input: &KeyInput) -> Result<CacheKey, KeyError> {
     let _ = writeln!(s, "R {}", root.display());
     common_env_and_tools(input, &mut s)?;
 
-    let status = git(
-        &root,
-        &[
-            "status",
-            "--porcelain=v2",
-            "-z",
-            "--branch",
-            "--untracked-files=all",
-        ],
-    )?;
+    let status = || {
+        git(
+            &root,
+            &[
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--branch",
+                "--untracked-files=all",
+            ],
+        )
+    };
+    let (status, refs) = if input.class == InputClass::GitState {
+        std::thread::scope(|scope| {
+            let refs = std::thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    git(
+                        &root,
+                        &["for-each-ref", "--format=%(objectname) %(refname)"],
+                    )
+                })
+                .map_err(|e| KeyError::Io(e.to_string()))?;
+            let status = status();
+            let refs = refs
+                .join()
+                .map_err(|_| KeyError::Git("ref scan failed".into()))?;
+            Ok::<_, KeyError>((status?, refs?))
+        })?
+    } else {
+        (status()?, Vec::new())
+    };
     let (dirty, _) = parse_porcelain_v2(&status);
     if dirty.len() > input.max_dirty_paths {
         return Err(KeyError::TooManyDirtyPaths(dirty.len()));
@@ -877,18 +984,21 @@ fn compute_path(input: &KeyInput) -> Result<CacheKey, KeyError> {
         }
         InputClass::Build => build_inputs(&root, &mut s),
         InputClass::GitState => {
-            let refs = git(
-                &root,
-                &["for-each-ref", "--format=%(objectname) %(refname)"],
-            )?;
             let _ = writeln!(s, "F {}", blake3::hash(&refs).to_hex());
-            let git_dir = git(&root, &["rev-parse", "--absolute-git-dir"])?;
-            let git_dir = PathBuf::from(String::from_utf8_lossy(&git_dir).trim());
+            if common != git_dir {
+                let _ = writeln!(
+                    s,
+                    "common {} {}",
+                    common.display(),
+                    stat_sig(&common.join("config"))
+                );
+            }
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .unwrap_or_default();
             for cfg in [
                 git_dir.join("config"),
+                git_dir.join("config.worktree"),
                 home.join(".gitconfig"),
                 home.join(".config/git/config"),
                 home.join(".config/git/ignore"),
@@ -1133,6 +1243,22 @@ mod tests {
     }
 
     #[test]
+    fn only_harmless_git_variables_keep_the_short_way() {
+        for k in ["GIT_EDITOR", "GIT_PAGER", "GIT_TERMINAL_PROMPT", "PATH"] {
+            assert!(!may_move_git(k), "{k}");
+        }
+        for k in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_CONFIG_COUNT",
+            "GIT_NEW",
+        ] {
+            assert!(may_move_git(k), "{k}");
+        }
+    }
+
+    #[test]
     fn stable_when_nothing_changes() {
         let r = Repo::new();
         assert_eq!(
@@ -1345,6 +1471,47 @@ mod tests {
         r.git(&["worktree", "add", "-q", "--detach", wt.to_str().unwrap()]);
         r.git(&["checkout", "-q", "--detach"]);
         (r, wt.canonicalize().unwrap(), parent)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_checkout_tracks_both_configs() {
+        let (r, wt, _keep) = worktrees();
+        let key = || key_at(&wt, "git status", KeyMode::Path).unwrap();
+        let original = key();
+        r.git(&["config", "status.showUntrackedFiles", "no"]);
+        let updated = key();
+        assert_ne!(original, updated);
+        let (_, dir, _) = git_layout(&wt).unwrap();
+        std::fs::write(dir.join("config.worktree"), "[status]\nshort = true\n").unwrap();
+        assert_ne!(updated, key());
+    }
+
+    #[test]
+    fn redirected_checkout_uses_the_real_root() {
+        let r = Repo::new();
+        let other = tempfile::tempdir().unwrap();
+        r.git(&["config", "core.worktree", other.path().to_str().unwrap()]);
+        assert_eq!(
+            git_layout(&r.path()).unwrap().0.canonicalize().unwrap(),
+            other.path().canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_dirty_submodule_changes_status() {
+        let (r, child) = (Repo::new(), Repo::new());
+        r.git(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            child.path().to_str().unwrap(),
+            "sub",
+        ]);
+        let clean = r.key("git status", "").unwrap();
+        r.write("sub/a.txt", "changed");
+        assert_ne!(clean, r.key("git status", "").unwrap());
     }
 
     #[cfg(unix)]

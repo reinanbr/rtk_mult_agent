@@ -1,4 +1,4 @@
-//! Calling `rtk hook claude` as a subprocess. This is the only way we integrate with RTK:
+//! Calling the matching `rtk hook` adapter as a subprocess. This is the only way we integrate with RTK:
 //! no linking, no vendoring (RTK's default binary contains BUSL-1.1 code; see
 //! docs/VERIFIED_ASSUMPTIONS.md §5).
 
@@ -28,9 +28,22 @@ pub enum RtkRun {
 
 /// Run `<binary> hook claude` with `stdin` as input.
 pub fn run_hook(binary: &str, stdin: &[u8], timeout: Duration) -> Result<RtkRun> {
+    run_for(super::Host::Claude, binary, stdin, timeout)
+}
+
+pub(super) fn run_for(
+    host: super::Host,
+    binary: &str,
+    stdin: &[u8],
+    timeout: Duration,
+) -> Result<RtkRun> {
+    let adapter = match host {
+        super::Host::Claude => "claude",
+        super::Host::Codex => "codex",
+    };
     let spawn = || {
         Command::new(binary)
-            .args(["hook", "claude"])
+            .args(["hook", adapter])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

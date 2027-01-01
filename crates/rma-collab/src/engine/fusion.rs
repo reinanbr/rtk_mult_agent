@@ -6,6 +6,7 @@
 //! What happened so far is read from the messages, so an interrupted run goes on.
 
 use super::{Contribution, Engine, Event, Speak};
+use crate::activity::Activity;
 use crate::adapter::{AdapterError, Turn};
 use crate::context::{notes_start, parse_reply, Note, Topic};
 use crate::message::{Draft, Kind, Message, FUSION, SYSTEM, USER};
@@ -529,6 +530,7 @@ impl Engine {
         };
         self.emit(Event::Started {
             agent: agent.into(),
+            aloud: !run.room,
         });
         let start = Instant::now();
         let turn = Turn {
@@ -545,11 +547,31 @@ impl Engine {
             tmp: Some(self.store.tmp_dir()),
             started: Default::default(),
         };
-        let live = |text| {
-            self.emit(Event::Activity {
-                agent: agent.into(),
-                text,
-            })
+        let names = self
+            .cfg
+            .privacy
+            .anonymize
+            .then(|| self.store.pseudonyms())
+            .transpose()?;
+        // Instead of the answer it may list what the answers conflict on: that goes back to
+        // the authors, not to the user.
+        let conflict = std::cell::Cell::new(false);
+        let live = |event| {
+            let event = match event {
+                Some(Activity::Text { .. }) if conflict.get() => return,
+                Some(Activity::Text { tail })
+                    if round != FINAL
+                        && (tail.lines())
+                            .any(|l| l.trim_start().to_lowercase().starts_with("diverge")) =>
+                {
+                    conflict.set(true);
+                    Some(Activity::Text {
+                        tail: String::new(),
+                    })
+                }
+                e => e,
+            };
+            self.activity(agent, names.as_ref(), event);
         };
         let r = match self.adapters[agent].run_live(&turn, &self.control.cancel, &live) {
             Ok(r) if !self.cancelled() => r,

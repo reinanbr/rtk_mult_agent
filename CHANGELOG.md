@@ -5,6 +5,40 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- The chat shows much more of the work, live: whether each step went well (exit code and last line
+  of the error if not), lines added and removed, subagents, plans, provider retries with a
+  countdown, context size, silence of more than 20 s, and the answer as it is written. Previews
+  have secrets and notes removed even when they arrive in pieces, and never reach another agent.
+- Messages written while the agents work wait in sight and can be changed (Up) until one is about
+  to read them. Unread ones start the next turn; after a stop they return to the box.
+- Ctrl+T (all tasks and plans), Ctrl+R (search what you sent), Ctrl+G (your editor), Ctrl+L
+  (draw again); `/status`, `/copy [id]`, `/focus`, `/transcript`, `/statusline`.
+- `[collaboration.screen]`: `notify` (`off`, `bell`, `desktop`), `reduced_motion`, `status_line`.
+- `scripts/tui-bench.py` (what the chat writes to the terminal), `scripts/turn-times.py` (where
+  an agent's turn spends its time), `scripts/perf-bench.sh` (cache and hook against RTK).
+
+### Fixed
+- The chat no longer flickers. Each key and event erased the panel and drew it again in a second
+  write; now only rows that changed are written over, in one write. Per key on average: 967 to 37 bytes,
+  200 steps in 2 s: 206 erased screens to none.
+- The clock and spinner move while an agent is silent, by writing only those rows.
+- Codex no longer shows "PreToolUse hook returned updatedInput without permissionDecision:allow":
+  `rma hook codex` now asks RTK's own Codex adapter and keeps only rewrites RTK allowed. A denial
+  stands; a question blocks the call, because Codex can't ask at that point.
+- Stopped by a signal, rma gives the terminal back in a usable state.
+
+### Changed
+- A git status hit at an ordinary Linux checkout root takes two Git processes
+  instead of four. Linked worktrees also track the shared and local config.
+- An answer is shown when it is complete, not when its CLI has exited: 0.7 s sooner with Claude
+  Code 2.1.358 and 0.9 s with codex-cli 0.180.0. The next turn of the same session waits for the
+  exit; with work in the background the last answer still counts.
+- The team's tasks are one line in the panel; Ctrl+T shows all.
+- The shared cache starts fewer git processes for each key, some at the same time: a repeated
+  `git status` is now served sooner than RTK runs it again. What makes a key is unchanged, plus
+  the configuration of linked worktrees.
+
 ## [0.2.23] - 2026-12-31
 
 ### Added

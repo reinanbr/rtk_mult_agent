@@ -426,6 +426,7 @@ impl Engine {
     }
 
     fn next(&self, run: &Run, out: &BTreeSet<String>) -> Result<Next> {
+        self.deliver()?;
         let able = self.able(&run.agents, out);
         let workers = self.workers(&run.agents, out)?;
         if workers.is_empty() {

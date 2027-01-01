@@ -4,6 +4,8 @@
 //! Formats checked with Claude Code 2.1.358 and codex-cli 0.180.0
 //! (docs/VERIFIED_ASSUMPTIONS.md §8).
 
+mod events;
+use crate::activity::Activity;
 use crate::message::Usage;
 use crate::models::{self, Choice};
 use rma_core::config::{AdapterKind, AgentAccess, CollabAgentConfig};
@@ -49,8 +51,8 @@ impl Turn {
         if let Ok(mut g) = self.started.lock() {
             *g = Some(id.to_string());
         }
-        // Empty: nothing to show, but the engine sees the session now.
-        live(String::new());
+        // None: nothing to show, but the engine sees the session now.
+        live(None);
     }
 }
 
@@ -88,8 +90,8 @@ pub fn walled_off(output: &str) -> bool {
                 .any(|w| o.contains(w)))
 }
 
-/// Told what an agent is doing while it works ("Edit src/main.rs").
-pub type Live<'a> = &'a dyn Fn(String);
+/// None announces a session id, without a visible step.
+pub type Live<'a> = &'a dyn Fn(Option<Activity>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdapterError {
@@ -187,7 +189,13 @@ impl ClaudeCode {
         let c = &self.0;
         let access = access(c, t);
         let mut cmd = Command::new(or(&c.binary, "claude"));
-        cmd.args(["-p", "--output-format", "stream-json", "--verbose"]);
+        cmd.args([
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+        ]);
         if access == AgentAccess::Full {
             // As the user runs it. Edits inside the project pass; anything else needs one
             // of the user's allow rules.
@@ -264,10 +272,12 @@ impl Adapter for ClaudeCode {
         self.run_live(t, cancel, &|_| {})
     }
     fn run_live(&self, t: &Turn, cancel: &AtomicBool, live: Live) -> Result<Reply, AdapterError> {
+        let mut preview = events::Preview::default();
         let (mut context, mut calls, mut model) = (None, 0, None);
+        let mut more = false;
         let out = run_process(self.command(t), &t.prompt, t, cancel, &mut |l| {
             let Ok(v) = serde_json::from_str::<Value>(l) else {
-                return true;
+                return Seen::Keep;
             };
             if v["type"] == "system" && v["subtype"] == "init" {
                 model = v["model"].as_str().map(String::from);
@@ -275,28 +285,56 @@ impl Adapter for ClaudeCode {
                     t.begun(id, live);
                 }
             }
+            preview.claude(&v, t, live);
+            more |= goes_on(&v);
             // Subagents have a context of their own.
             if v["type"] == "assistant" && v["parent_tool_use_id"].is_null() {
                 let u = &v["message"]["usage"];
                 let n = |k: &str| u[k].as_u64().unwrap_or(0);
-                context = Some(
-                    n("input_tokens")
-                        + n("cache_creation_input_tokens")
-                        + n("cache_read_input_tokens"),
-                )
-                .filter(|n| *n > 0)
-                .or(context);
-                for c in v["message"]["content"].as_array().into_iter().flatten() {
-                    if c["type"] == "tool_use" {
-                        calls += 1;
-                        let name = c["name"].as_str().unwrap_or("tool");
-                        live(activity(name, tool_target(&c["input"]), t));
+                let used = n("input_tokens")
+                    .saturating_add(n("cache_creation_input_tokens"))
+                    .saturating_add(n("cache_read_input_tokens"));
+                if used > 0 && context != Some(used) {
+                    context = Some(used);
+                    live(Some(Activity::Context { used, window: None }));
+                }
+                calls += v["message"]["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| c["type"] == "tool_use")
+                    .count() as u64;
+            }
+            if v["type"] == "result" {
+                if let (Some(used), Some(model)) = (context, &model) {
+                    if let Some(window) = v["modelUsage"][model]["contextWindow"]
+                        .as_u64()
+                        .filter(|n| *n > 0)
+                    {
+                        live(Some(Activity::Context {
+                            used,
+                            window: Some(window),
+                        }));
                     }
                 }
             }
             // Tool results can be large and the final line has all we need.
-            v.is_array() || v["type"] == "result"
+            if v["type"] == "result" {
+                let answered =
+                    v["is_error"] != true && v["result"].as_str().is_some_and(|r| !r.is_empty());
+                return if answered && !more {
+                    Seen::Last
+                } else {
+                    Seen::Keep
+                };
+            }
+            if v.is_array() {
+                Seen::Keep
+            } else {
+                Seen::Skip
+            }
         })?;
+        preview.finish(live);
         let mut r = parse_claude(&out)?;
         (r.context, r.calls) = (context, calls);
         // It says the model, not the effort: that is what was asked for.
@@ -372,18 +410,6 @@ fn tool_target(input: &Value) -> &str {
     .iter()
     .find_map(|k| input[*k].as_str())
     .unwrap_or_default()
-}
-
-/// One line for the user, without secrets, paths relative to the project.
-fn activity(verb: &str, what: &str, t: &Turn) -> String {
-    let cwd = format!("{}{}", t.cwd.display(), std::path::MAIN_SEPARATOR);
-    let what = rma_core::redact::redact(&what.replace(&cwd, "")).0;
-    let words = what.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut s: String = words.chars().take(160).collect();
-    if s.len() < words.len() {
-        s.push('…');
-    }
-    format!("{verb} {s}").trim().to_string()
 }
 
 // ---------------------------------------------------------------- Codex CLI
@@ -485,29 +511,27 @@ impl Adapter for CodexCli {
             format!("{}\n\n{}", t.system, t.prompt)
         };
         let mut calls = 0;
+        let mut open = std::collections::HashSet::new();
         let mut walled = None;
+        // It said something, and has no goal that could make it take another turn.
+        let (mut said, mut more) = (false, false);
         let absent = sandbox_mounts(&t.cwd, t.tmp.as_deref());
         let out = run_process(self.command(t), &input, t, cancel, &mut |l| {
             let Ok(v) = serde_json::from_str::<Value>(l) else {
-                return true;
+                return Seen::Keep;
             };
+            calls += events::codex(&v, t, live, &mut open);
             let i = &v["item"];
+            more |= i["tool"].as_str().is_some_and(|t| t.contains("goal"));
             match (
                 v["type"].as_str().unwrap_or_default(),
                 i["type"].as_str().unwrap_or_default(),
             ) {
-                ("item.started", "command_execution") => {
-                    calls += 1;
-                    let c = i["command"].as_str().unwrap_or_default();
-                    // `/bin/bash -lc "…"`: the shell is noise.
-                    let c = c.split_once(" -lc ").map_or(c, |(_, c)| c);
-                    live(activity("Run", c.trim_matches(['"', '\'']), t));
-                }
                 ("thread.started", _) => {
                     if let Some(id) = v["thread_id"].as_str() {
                         t.begun(id, live);
                     }
-                    return true;
+                    Seen::Keep
                 }
                 ("item.completed", "command_execution") => {
                     let out = i["aggregated_output"].as_str().unwrap_or_default();
@@ -516,31 +540,17 @@ impl Adapter for CodexCli {
                         let c = c.split_once(" -lc ").map_or(c, |(_, c)| c);
                         walled = Some(c.trim_matches(['"', '\'']).to_string());
                     }
-                    return false;
-                }
-                ("item.completed", "file_change") => {
-                    calls += 1;
-                    let files: Vec<_> = i["changes"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|c| c["path"].as_str())
-                        .collect();
-                    live(activity("Edit", &files.join(", "), t));
-                }
-                ("item.completed", "web_search") => {
-                    calls += 1;
-                    live(activity("Search", tool_target(i), t));
+                    Seen::Skip
                 }
                 ("item.completed", "agent_message") => {
-                    if i["phase"] == "commentary" {
-                        live(activity("", i["text"].as_str().unwrap_or_default(), t));
-                    }
-                    return true;
+                    said |= i["phase"] != "commentary"
+                        && i["text"].as_str().is_some_and(|t| !t.is_empty());
+                    Seen::Keep
                 }
-                (kind, _) => return !kind.starts_with("item."),
+                ("turn.completed", _) if said && !more => Seen::Last,
+                (kind, _) if kind.starts_with("item.") => Seen::Skip,
+                _ => Seen::Keep,
             }
-            false
         });
         if out.is_err() {
             // Only empty ones: `remove_dir` refuses the rest.
@@ -548,7 +558,8 @@ impl Adapter for CodexCli {
                 let _ = std::fs::remove_dir(d);
             }
         }
-        let mut r = parse_codex(&out?)?;
+        let out = out?;
+        let mut r = parse_codex(&out)?;
         r.calls = calls;
         r.walled = walled;
         let asked = self.choice(&t.choice);
@@ -699,7 +710,7 @@ impl Adapter for CommandLine {
         let mut cmd = Command::new(bin);
         cmd.args(args);
         let input = format!("{}\n\n{}", t.system, t.prompt);
-        let out = run_process(cmd, &input, t, cancel, &mut |_| true)?;
+        let out = run_process(cmd, &input, t, cancel, &mut |_| Seen::Keep)?;
         let text = out.stdout.trim();
         if !out.ok || text.is_empty() {
             return Err(out.failure("\0"));
@@ -828,18 +839,155 @@ fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// What a line of stdout is to the turn.
+#[derive(Clone, Copy, PartialEq)]
+enum Seen {
+    /// Not needed for the result.
+    Skip,
+    Keep,
+    /// The answer is complete: nothing that matters to it follows.
+    Last,
+}
+
+enum Told {
+    Line(String),
+    /// The process is over: whether it went well, and its stderr.
+    Over(Result<(bool, String), AdapterError>),
+}
+
+/// CLIs that answered and are still closing their session (0.7 to 0.9 s with Claude Code
+/// 2.1.358 and codex-cli 0.180.0), by session. Each receiver ends with its process.
+static CLOSING: std::sync::Mutex<Vec<(String, mpsc::Receiver<bool>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Keep pending closes registered on timeout or cancellation. Never resume
+/// a session while its previous process may still be writing it.
+fn settle(
+    session: Option<&str>,
+    limit: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), AdapterError> {
+    let end = Instant::now() + limit;
+    let mut failed = false;
+    loop {
+        let mut all = CLOSING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = false;
+        all.retain(|(id, over)| {
+            if session.is_some_and(|s| s != id) {
+                return true;
+            }
+            match over.try_recv() {
+                Ok(true) => false,
+                Err(mpsc::TryRecvError::Empty) => {
+                    pending = true;
+                    true
+                }
+                _ => {
+                    failed = true;
+                    false
+                }
+            }
+        });
+        drop(all);
+        let cancelled = cancel.is_some_and(|c| c.load(Ordering::SeqCst));
+        let expired = Instant::now() >= end;
+        if !pending || (failed && (cancelled || expired)) {
+            return if failed {
+                Err(AdapterError::Failed(
+                    "agent CLI failed after answering".into(),
+                ))
+            } else {
+                Ok(())
+            };
+        }
+        if cancelled {
+            return Err(AdapterError::Cancelled);
+        }
+        if expired {
+            return Err(AdapterError::Failed(
+                "agent CLI still closing its session".into(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// An agent's CLI killed while it closes its session may lose it.
+pub fn finish() -> Result<(), AdapterError> {
+    settle(None, Duration::from_secs(5), None)
+}
+
+/// Runs the process to its end, telling what it prints. In a thread of its own that lives
+/// as long as the process: Linux sends the death signal below when the thread that
+/// started the process ends, not when rma does.
+fn tend(
+    mut cmd: Command,
+    input: String,
+    timeout: Duration,
+    halt: &AtomicBool,
+    tell: &mpsc::Sender<Told>,
+) -> Result<(bool, String), AdapterError> {
+    let name = cmd.get_program().to_string_lossy().into_owned();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AdapterError::Failed(format!("cannot run {name}: {e}")))?;
+    let mut stdin = child.stdin.take().expect("piped");
+    // Own thread: a child that doesn't read must not block cancellation.
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(input.as_bytes());
+    });
+    let out = lines(child.stdout.take().expect("piped"));
+    let err = collect(child.stderr.take().expect("piped"));
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {}
+            Err(e) => return Err(AdapterError::Failed(format!("{name}: {e}"))),
+        }
+        if halt.load(Ordering::SeqCst) {
+            stop(&mut child);
+            return Err(AdapterError::Cancelled);
+        }
+        if start.elapsed() >= timeout {
+            stop(&mut child);
+            return Err(AdapterError::TimedOut(timeout.as_secs()));
+        }
+        // Nobody listens any more once the answer is complete.
+        if let Ok(l) = out.recv_timeout(Duration::from_millis(25)) {
+            let _ = tell.send(Told::Line(l));
+        } else {
+            // Returns at once when stdout is closed but the process still runs.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // A grandchild may keep the pipes open after the CLI is gone.
+    let grace = Duration::from_secs(5);
+    let end = Instant::now() + grace;
+    while let Ok(l) = out.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        let _ = tell.send(Told::Line(l));
+    }
+    Ok((
+        status.success(),
+        err.recv_timeout(grace).unwrap_or_default(),
+    ))
+}
+
 fn run_process(
     mut cmd: Command,
     input: &str,
     t: &Turn,
     cancel: &AtomicBool,
-    // Sees each line of stdout; false: not needed for the result.
-    on_line: &mut dyn FnMut(&str) -> bool,
+    // Sees each line of stdout.
+    on_line: &mut dyn FnMut(&str) -> Seen,
 ) -> Result<Output, AdapterError> {
+    // The CLI that answered last may still be writing the session this one resumes.
+    if let Some(s) = &t.session {
+        settle(Some(s), t.timeout, Some(cancel))?;
+    }
     if cancel.load(Ordering::SeqCst) {
         return Err(AdapterError::Cancelled);
     }
-    let name = cmd.get_program().to_string_lossy().into_owned();
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -867,61 +1015,92 @@ fn run_process(
             }
         }
     }
-    let mut child = cmd
-        .env(INSIDE, "1")
+    cmd.env(INSIDE, "1")
         .current_dir(&t.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| AdapterError::Failed(format!("cannot run {name}: {e}")))?;
-    let mut stdin = child.stdin.take().expect("piped");
-    let input = input.to_string();
-    // Own thread: a child that doesn't read must not block cancellation.
+        .stderr(Stdio::piped());
+    let (tell, told) = mpsc::channel();
+    let (open, over) = mpsc::channel();
+    let halt = Arc::new(AtomicBool::new(false));
+    let (input, timeout, asked) = (input.to_string(), t.timeout, halt.clone());
     std::thread::spawn(move || {
-        let _ = stdin.write_all(input.as_bytes());
+        let r = tend(cmd, input, timeout, &asked, &tell);
+        let _ = open.send(matches!(r, Ok((true, _))));
+        let _ = tell.send(Told::Over(r));
     });
-    let out = lines(child.stdout.take().expect("piped"));
     let mut stdout = String::new();
-    let mut take = |l: String| {
-        if on_line(&l) && ((stdout.len() + l.len()) as u64) < MAX_OUTPUT {
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            halt.store(true, Ordering::SeqCst);
+        }
+        let l = match told.recv_timeout(Duration::from_millis(25)) {
+            Ok(Told::Line(l)) => l,
+            Ok(Told::Over(r)) => {
+                let (ok, stderr) = r?;
+                return Ok(Output { ok, stdout, stderr });
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(AdapterError::Failed("internal error running it".into()));
+            }
+        };
+        let seen = on_line(&l);
+        if seen != Seen::Skip && ((stdout.len() + l.len()) as u64) < MAX_OUTPUT {
             stdout.push_str(&l);
         }
-    };
-    let err = collect(child.stderr.take().expect("piped"));
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) => {}
-            Err(e) => return Err(AdapterError::Failed(format!("{name}: {e}"))),
+        if seen == Seen::Last && !cancel.load(Ordering::SeqCst) {
+            let session = t
+                .started
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .or_else(|| t.session.clone());
+            // Without an ID we cannot fence the next resume. Wait for exit.
+            let Some(id) = session.filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            CLOSING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((id, over));
+            return Ok(Output {
+                ok: true,
+                stdout,
+                stderr: String::new(),
+            });
         }
-        if cancel.load(Ordering::SeqCst) {
-            stop(&mut child);
-            return Err(AdapterError::Cancelled);
-        }
-        if start.elapsed() >= t.timeout {
-            stop(&mut child);
-            return Err(AdapterError::TimedOut(t.timeout.as_secs()));
-        }
-        if let Ok(l) = out.recv_timeout(Duration::from_millis(25)) {
-            take(l);
-            out.try_iter().for_each(&mut take);
-        } else {
-            // Returns at once when stdout is closed but the process still runs.
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    };
-    // A grandchild may keep the pipes open after the CLI is gone.
-    let grace = Duration::from_secs(5);
-    let end = Instant::now() + grace;
-    while let Ok(l) = out.recv_timeout(end.saturating_duration_since(Instant::now())) {
-        take(l);
     }
-    Ok(Output {
-        ok: status.success(),
-        stdout,
-        stderr: err.recv_timeout(grace).unwrap_or_default(),
+}
+
+/// Whether Claude Code may go on after its `result`: with work in the background it takes
+/// another turn when that ends, and the last `result` is the one that counts.
+fn goes_on(v: &Value) -> bool {
+    if v["type"] == "system" {
+        return (v["subtype"].as_str()).is_some_and(|s| s.starts_with("task_"));
+    }
+    let r = &v["tool_use_result"];
+    if r["isAsync"] == true || !r["backgroundTaskId"].is_null() {
+        return true;
+    }
+    let calls = v["message"]["content"].as_array().into_iter().flatten();
+    calls.filter(|c| c["type"] == "tool_use").any(|c| {
+        // Tools known to be over when their call is; any other may have left something.
+        let over = matches!(
+            c["name"].as_str().unwrap_or_default(),
+            "Read"
+                | "Edit"
+                | "MultiEdit"
+                | "Write"
+                | "NotebookEdit"
+                | "Grep"
+                | "Glob"
+                | "Bash"
+                | "TodoWrite"
+                | "WebFetch"
+                | "WebSearch"
+        );
+        !over || c["input"]["run_in_background"] == true
     })
 }
 
@@ -1159,5 +1338,109 @@ mod tests {
         t.read_only = true;
         assert!(!args(ClaudeCode(conf.clone()).command(&t)).contains("--permission-prompt-tool"));
         assert!(!args(CodexCli(conf).command(&t)).contains("network_access"));
+    }
+
+    /// A stand-in for `claude` that prints `body`'s lines.
+    #[cfg(unix)]
+    fn stand_in(dir: &Path, body: &str) -> ClaudeCode {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("claude");
+        std::fs::write(&bin, format!("#!/bin/sh\ncat > /dev/null\n{body}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ClaudeCode(CollabAgentConfig {
+            binary: bin.display().to_string(),
+            ..Default::default()
+        })
+    }
+
+    #[cfg(unix)]
+    fn turn_in(dir: &Path, session: Option<&str>) -> Turn {
+        Turn {
+            system: String::new(),
+            prompt: "p".into(),
+            session: session.map(String::from),
+            cwd: dir.into(),
+            allow: vec![],
+            read_only: false,
+            asks: None,
+            network: false,
+            timeout: Duration::from_secs(20),
+            choice: Default::default(),
+            tmp: None,
+            started: Default::default(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_is_there_before_its_cli_is_gone_and_the_next_turn_waits_for_it() {
+        let d = tempfile::tempdir().unwrap();
+        let a = stand_in(
+            d.path(),
+            r#"[ -f closed ] && echo yes > waited
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"settle-1"}'
+printf '%s\n' '{"type":"result","session_id":"settle-1","result":"A","usage":{"input_tokens":3}}'
+sleep 1
+touch closed"#,
+        );
+        let no = AtomicBool::new(false);
+        // From a thread that ends at once, as the engine's do.
+        let r = std::thread::scope(|s| {
+            let t = turn_in(d.path(), None);
+            let (a, no) = (&a, &no);
+            s.spawn(move || {
+                let start = Instant::now();
+                let r = a.run(&t, no);
+                assert!(start.elapsed() < Duration::from_millis(900));
+                r
+            })
+            .join()
+            .unwrap()
+        })
+        .unwrap();
+        assert_eq!((r.text.as_str(), r.usage.input), ("A", 3));
+        assert!(!d.path().join("closed").exists());
+        a.run(&turn_in(d.path(), Some("settle-1")), &no).unwrap();
+        assert!(d.path().join("waited").exists(), "the session was closed");
+        settle(Some("settle-1"), Duration::from_secs(5), None).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_late_failure_is_reported_before_resume() {
+        let d = tempfile::tempdir().unwrap();
+        let a = stand_in(
+            d.path(),
+            r#"echo '{"type":"system","subtype":"init","session_id":"late"}'
+echo '{"type":"result","session_id":"late","result":"A"}'
+exit 1"#,
+        );
+        let no = AtomicBool::new(false);
+        assert_eq!(a.run(&turn_in(d.path(), None), &no).unwrap().text, "A");
+        let err = a.run(&turn_in(d.path(), Some("late")), &no).unwrap_err();
+        assert!(err.to_string().contains("after answering"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_work_in_the_background_the_last_answer_counts() {
+        let d = tempfile::tempdir().unwrap();
+        let a = stand_in(
+            d.path(),
+            r#"printf '%s\n' '{"type":"system","subtype":"init","session_id":"bg"}'
+printf '%s\n' '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"1","name":"Bash","input":{"command":"x","run_in_background":true}}]}}'
+printf '%s\n' '{"type":"result","session_id":"bg","result":"FIRST"}'
+sleep 0.3
+printf '%s\n' '{"type":"result","session_id":"bg","result":"SECOND"}'"#,
+        );
+        let r = a.run(&turn_in(d.path(), None), &AtomicBool::new(false));
+        assert_eq!(r.unwrap().text, "SECOND");
+        // An error keeps its exit code and waits for it.
+        let a = stand_in(
+            d.path(),
+            r#"printf '%s\n' '{"type":"result","is_error":true,"result":"limit reached"}'; exit 1"#,
+        );
+        let r = a.run(&turn_in(d.path(), None), &AtomicBool::new(false));
+        assert_eq!(r, Err(AdapterError::Failed("limit reached".into())));
     }
 }
