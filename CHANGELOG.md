@@ -5,6 +5,8 @@ Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.24] - 2027-01-01
+
 ### Added
 - The chat shows much more of the work, live: whether each step went well (exit code and last line
   of the error if not), lines added and removed, subagents, plans, provider retries with a

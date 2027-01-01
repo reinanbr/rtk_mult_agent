@@ -1,4 +1,4 @@
-# Next steps (state at v0.2.23, 2026-12-31)
+# Next steps (state at v0.2.24, 2027-01-01)
 
 To pick the work up again, paste the prompt below into a new Claude Code session at the
 repo root.
@@ -38,7 +38,7 @@ voice and file-changing /rewind and /undo.
 ## Prompt to continue
 
 ```text
-Continue rtk_mult_agent from docs/NEXT_STEPS.md (state at v0.2.23). Read README.md
+Continue rtk_mult_agent from docs/NEXT_STEPS.md (state at v0.2.24). Read README.md
 ("The configuration that ranked first against RTK", "Benchmark (v0.2.0)", "Lessons
 learned") and CHANGELOG.md first. Rules: measure every behavioural change with an
 interleaved A/B (scripts/bench.sh, ≥8 rounds, Welch t on cost; |t| ≥ 2 to call it a win);

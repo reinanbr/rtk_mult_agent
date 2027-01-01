@@ -6,6 +6,7 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 
 | Version | Date | Bugs fixed | Area |
 |---|---|---|---|
+| [0.2.24](#0224--2027-01-01) | 2027-01-01 | 4 | the chat flickered and its clock froze; terminal left raw by a signal; Codex refusing the hook's rewrites |
 | [0.2.23](#0223--2026-12-31) | 2026-12-31 | 3 | a part one agent handed another never done; a message for both answered by one; builds failing in Codex's sandbox |
 | [0.2.22](#0222--2026-12-30) | 2026-12-30 | 3 | terminal closing (full in-memory /tmp), orphaned agents, nothing could be copied |
 | [0.2.21](#0221--2026-12-30) | 2026-12-30 | 2 | adb and local ports blocked in Codex's sandbox without a word; empty `/tmp/.git` taken for a repository |
@@ -29,6 +30,21 @@ the fix. New features are in [CHANGELOG.md](../CHANGELOG.md); this file covers b
 | [0.2.2](#022--2026-12-15) | 2026-12-15 | 1 | CLI messages |
 | [0.2.1](#021--2026-12-14) | 2026-12-14 | 1 | release workflow |
 | [0.2.0](#020--2026-12-14) | 2026-12-14 | 9 | daemon socket, hook permissions, cache, proxy, Windows, macOS |
+
+---
+
+## 0.2.24 — 2027-01-01
+
+1. **The chat flickered** (`ca534a9`). Every key and event erased the panel and drew it again in a
+   second write; in between it was empty (967 bytes and one erased screen per key). Rows that
+   changed are now written over, in one write.
+2. **Time and spinner stood still while an agent was silent** (`ca534a9`). The timer had been taken
+   out in 0.2.22 because drawing everything undid the user's selection. Once a second only the
+   rows with a clock are written.
+3. **A signal left the terminal in raw mode** (`ca534a9`). It is restored first.
+4. **Codex refused the hook's rewrites** (`ca534a9`): "updatedInput without permissionDecision:allow".
+   `rma hook codex` asked RTK's Claude adapter, which may leave the decision open; Codex needs an
+   explicit allow. It now asks RTK's Codex adapter and drops undecided rewrites.
 
 ---
 
