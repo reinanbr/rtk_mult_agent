@@ -349,6 +349,14 @@ id, an absolute path, kind and status, without line counts. Even when asked
 to plan, it emitted no plan item. Neither Codex run emitted item.updated or
 text deltas. Reasoning, MCP and web search shapes remain unverified here.
 
+In a local sample of 250 recent Claude Code transcripts, 84 string results
+started with a complete `Exit code N` line, including 49 on 2.1.358. All
+84 were errors linked to Bash by tool_use_id. This is a text convention,
+not a structured field. We use only the first line before truncation.
+An identical first line from a failed Bash call without a CLI prefix would
+be indistinguishable. The nested failure in `tests/fixtures/activity/claude.jsonl`
+uses synthetic content in the observed format.
+
 Claude Code's result of an `Edit` carries `tool_use_result.structuredPatch` (hunks with `+`/`-`
 lines) beside the message; lines added and removed come from it.
 

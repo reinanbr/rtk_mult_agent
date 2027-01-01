@@ -25,7 +25,7 @@ For running **many AI coding agents at once**. `rma` does two things:
 > adds `rtk read --range A,B` and rewrites `sed -n 'A,Bp' file` to it (issue #4111). It is
 > open and in review.
 
-> **Status: v0.2.24 (milestones M0–M9).** Shared command cache (including test runners
+> **Status: v0.2.25 (milestones M0–M9).** Shared command cache (including test runners
 > and linters), per-agent and global budgets, handoff compression, repo map, MCP server,
 > multi-session and cross-repo caching, an optional API proxy with real per-agent usage,
 > conversations between Claude Code and Codex with team and fusion modes, and Linux, macOS and Windows builds. Against RTK: with a Sonnet orchestrator and the
@@ -34,13 +34,17 @@ For running **many AI coding agents at once**. `rma` does two things:
 > [the configurations that beat RTK](#-the-configurations-that-beat-rtk) and the
 > limitations below.
 
+[Install or update](#install) · [Codex hook](#codex-hook) · [Live chat](#live-chat) ·
+[Resume a conversation](#resume-a-conversation) · [Troubleshooting](#troubleshooting) ·
+[Development](#development) · [Release notes](CHANGELOG.md)
+
 ## 🚀 Get started in 3 commands
 
 You need Rust (`cargo`) and Claude Code. Install RTK and rma:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/develop/install.sh | sh
-cargo install --locked --git https://github.com/reinanbr/rtk_mult_agent rtk-mult-agent
+cargo install --locked --git https://github.com/reinanbr/rtk_mult_agent --tag v0.2.25 rtk-mult-agent
 ```
 
 Then, once per machine:
@@ -167,6 +171,67 @@ allow = ["Bash(go *)", "Bash(flutter *)", "Bash(adb *)"]
 [collaboration.agents.codex]
 allow = ["network"]
 ```
+
+### Live chat
+
+For a first review, sign in to both CLIs and start in the project directory.
+Each agent uses its own account and can consume quota. The hooks are optional for chat.
+
+```bash
+rma chat --agents claude,codex --access read --title "Review the parser"
+```
+
+Try `/debate Which parser edge cases lack tests?` and then `/history last=5`.
+Use `--access none` for discussion without project tools. With the default
+`full` access both agents can edit the same working tree under their CLI permissions.
+
+The panel shows running commands, elapsed time, completed steps and failures.
+Codex reports exit codes directly. For Claude Code, rma recognizes a leading
+`Exit code N` on failed Bash calls. A missing code leaves the outcome details
+incomplete. After 20 seconds without events the panel shows the time since the
+last one. Text previews stay local until the agent sends its complete answer.
+
+| Key | Action |
+|---|---|
+| `?` in an empty box | Show shortcuts |
+| Alt+Enter or Ctrl+J | Insert a line break |
+| Tab | Complete a slash command or an @file |
+| Ctrl+O / Ctrl+T | Toggle step details / task board |
+| Ctrl+R / Ctrl+G | Search past prompts / open the editor |
+| Ctrl+L | Redraw the panel |
+| Up | Change a message still waiting to be read, or recall an earlier one |
+
+`/status` sums up agents, models, access and tokens. `/focus` shows only your request and the
+answer, `/transcript` opens everything in your pager, `/copy [id]` copies an answer, and
+`/statusline` chooses what the line under the box says. `/help` lists the rest.
+
+To reduce motion, edit the existing section in [config.toml.example](config.toml.example)
+when copying it to your config, or add this section to your own file.
+`RMA_CONFIG` selects a different file.
+
+```toml
+[collaboration.screen]
+reduced_motion = true
+notify = "off"
+```
+
+### Resume a conversation
+
+Use `/pause` to finish current work before pausing, `/stop` to cancel it, and
+`/resume` to continue. Save a branch point with `/checkpoint design`.
+After closing the terminal, replace `ID` below with the conversation ID.
+
+```bash
+rma chat list
+rma chat show --session ID last=5
+rma chat --resume ID           # omit ID for the latest conversation
+rma chat restore ID design     # creates a separate conversation and prints its ID
+```
+
+Check `/history` and `/tasks` before retrying interrupted work. A checkpoint
+saves conversation state. Files on disk keep their current contents.
+History and exports are plaintext. See [local history](docs/COLLABORATION.md#local-history)
+for storage, export and deletion.
 
 ### From inside Claude Code or Codex
 
@@ -331,7 +396,7 @@ Without RTK the hook still works, but commands run unfiltered.
 From source:
 
 ```bash
-cargo install --locked --git https://github.com/reinanbr/rtk_mult_agent rtk-mult-agent
+cargo install --locked --git https://github.com/reinanbr/rtk_mult_agent --tag v0.2.25 rtk-mult-agent
 ```
 
 or download a prebuilt archive for Linux (x86_64, aarch64), macOS (arm64, x86_64) or
@@ -339,8 +404,32 @@ Windows (x86_64) from the [releases page](https://github.com/reinanbr/rtk_mult_a
 check it against `SHA256SUMS` and put the binaries (`rma`, `rmad`, `rma-proxy`,
 `rtk_mult_agent`) on `PATH`.
 
-`cargo install rtk-mult-agent` works too, but crates.io is behind: it has v0.2.6, without
-`rma chat` and later fixes.
+To update a Cargo install, repeat the tagged command above with `--force`.
+From a checkout of the release tag, use the following instead.
+
+```bash
+cargo install --locked --path crates/rma-cli --force
+rma --version  # rtk_mult_agent 0.2.25
+rma doctor
+```
+
+Keep your config and hooks. Running chats keep their original binary until
+you exit and reopen them with `rma chat --resume`. The crates.io package
+may lag behind GitHub releases.
+
+#### Codex hook
+
+For Codex CLI 0.180+, preview the user-wide change before installing.
+The installer updates `~/.codex/hooks.json` and requests hook trust through
+the Codex app-server. This is separate from the team MCP server.
+
+```bash
+rma init --codex --dry-run --show
+rma init --codex
+rma doctor
+```
+
+Open a fresh Codex session. To remove the integration, run `rma uninstall --codex`.
 
 ### 3. Hook it into Claude Code (per project)
 
@@ -440,7 +529,8 @@ rma gain --by-repo          # per repository (with --by-agent: repo, session, ag
 rma map --deps              # local repos this one depends on; --api NAME for their public API
 rma budget                  # tool-output spend per agent vs [budgets]
 rma map                     # shared repo map
-rma sessions / rma restore  # session checkpoints, if [checkpoint] is enabled
+rma sessions                # session checkpoints, if [checkpoint] is enabled
+rma restore                 # restore the latest Claude Code checkpoint
 rma uninstall               # restore the settings file
 rma one                     # Claude Code and Codex as one agent (rma one "question" answers and exits)
 rma chat --agents claude,codex   # you and several agents in one conversation (--mode team|fusion|debate|…)
@@ -449,7 +539,8 @@ claude mcp add --scope user rma-team -- rma mcp --team   # the same from inside 
 claude mcp add rma -- rma mcp   # optional MCP tools: map, dependency API maps, findings board, handoff, recall, cached bulk-read
 rma account add work        # several Claude accounts, one per terminal (docs/ACCOUNTS.md)
 rma account run work        # Claude Code as "work", able to message the other sessions
-rma peers / rma send ID MSG # sessions on this machine (any account) and messages to them
+rma peers                   # sessions on this machine (any account)
+rma send ID "Review ready"  # message a peer
 rma proxy start             # optional API proxy (see [proxy] in config.toml.example), then:
 export ANTHROPIC_BASE_URL=$(rma proxy env | cut -d= -f2)
 rma gain --usage            # real API usage per session and agent, from the proxy
@@ -662,6 +753,22 @@ This is a separate scenario; its numbers are never pooled with the same-repo one
   the real hook). The cross-repo API map wasn't exercised: these repos depend on a
   registry crate, not on another local repo.
 
+## Speed against RTK (v0.2.25)
+
+Median time in ms on Linux (Intel i5-12450H, RTK 1.3.0, 2027-01-01), measured on the build
+that became v0.2.25. Large repository: 20,000 files, 60 interleaved runs; hook: 100.
+
+| Operation | RTK | rma |
+|---|---|---|
+| Hook, command left alone | 6.7 | 8.9 |
+| Hook, `git status` | 14.0 | 16.5 |
+| Repeated `git status`, large repository | 27.9 | 12.4 |
+| Repeated `grep`, large repository | 55.1 | 26.9 |
+
+A repeated command is served sooner from the cache, but the hook adds about 2 ms to each call.
+The first run of a command in a large repository looked about twice as slow as RTK, from a
+single sample. These are times, not token savings.
+
 ## Lessons learned while benchmarking (December 2026)
 
 The v0.2.0 comparison against RTK and other token-saving tools went wrong several times
@@ -764,6 +871,43 @@ When the account hit its usage limit, `claude -p` still exited 0 and wrote a res
 ("You've hit your … limit") with `is_error: true` and tiny costs. 50 of 72 runs of one
 benchmark were such results. The report and the watcher now flag them; they are removed
 before any summary.
+
+## Troubleshooting
+
+- **Old version after updating.** Check `type -a rma` in Bash or `Get-Command rma -All`
+  in PowerShell. Put the updated directory first on PATH and reopen the terminal.
+- **No savings.** Run `rma doctor`, `rma daemon status` and `rma gain`. Check the
+  hook location, trust and command eligibility before changing allow rules.
+- **An agent answered and then exited with an error.** v0.2.25 warns once on
+  resumption and continues after confirmed exit. If exit is uncertain, check
+  the previous CLI process before retrying. A lost native session can restart
+  from a conversation snapshot.
+- **The panel misses a resize.** Ctrl+L redraws it. If both resize checks report
+  zero bytes in a sandbox, retry in a terminal that allows local socket traffic.
+- **Hook tests report `daemon did not start`.** On Unix, a long temporary path
+  can exceed the socket address limit. Set `TMPDIR` to a short writable directory.
+
+## Development
+
+From the workspace root, with Rust, rustfmt, Clippy and Python 3 installed,
+run the workspace checks and the Linux terminal tests. The latter use a
+pseudo-terminal and fake agents, so they need no provider credentials.
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo build --locked -p rtk-mult-agent --bin rma
+python3 scripts/test-tui-bench.py
+python3 scripts/tui-bench.py target/debug/rma --check
+```
+
+One local pre-release run drew 54 frames for 200 steps and four frames
+during four seconds of agent silence. The idle chat wrote zero bytes and
+there were no full clears outside resizing. These measurements describe
+terminal output, independent of the API cost benchmarks above. The check
+also verifies typing (at most 200 bytes per key) and draft preservation
+across 110 → 80 → 110 columns. See [next steps](docs/NEXT_STEPS.md).
 
 ## Roadmap
 

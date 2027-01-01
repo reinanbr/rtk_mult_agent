@@ -537,8 +537,7 @@ impl Adapter for CodexCli {
                     let out = i["aggregated_output"].as_str().unwrap_or_default();
                     if walled.is_none() && !t.network && walled_off(out) {
                         let c = i["command"].as_str().unwrap_or_default();
-                        let c = c.split_once(" -lc ").map_or(c, |(_, c)| c);
-                        walled = Some(c.trim_matches(['"', '\'']).to_string());
+                        walled = Some(events::command_text(c).to_string());
                     }
                     Seen::Skip
                 }
@@ -814,7 +813,7 @@ fn lines(r: impl Read + Send + 'static) -> mpsc::Receiver<String> {
     rx
 }
 
-fn stop(child: &mut Child) {
+fn stop(child: &mut Child) -> bool {
     // SIGTERM first: the CLIs close their session files and their own children.
     #[cfg(unix)]
     {
@@ -836,7 +835,7 @@ fn stop(child: &mut Child) {
         let _ = signal("-KILL");
     }
     let _ = child.kill();
-    let _ = child.wait();
+    child.wait().is_ok()
 }
 
 /// What a line of stdout is to the turn.
@@ -855,55 +854,60 @@ enum Told {
     Over(Result<(bool, String), AdapterError>),
 }
 
+enum Close {
+    Waiting(mpsc::Receiver<bool>),
+    Failed,
+    Unknown,
+}
+
+type Closings = std::sync::Mutex<Vec<(String, Close)>>;
 /// CLIs that answered and are still closing their session (0.7 to 0.9 s with Claude Code
 /// 2.1.358 and codex-cli 0.180.0), by session. Each receiver ends with its process.
-static CLOSING: std::sync::Mutex<Vec<(String, mpsc::Receiver<bool>)>> =
-    std::sync::Mutex::new(Vec::new());
+static CLOSING: Closings = std::sync::Mutex::new(Vec::new());
+const LATE_FAILURE: &str = "agent CLI failed after answering";
 
-/// Keep pending closes registered on timeout or cancellation. Never resume
-/// a session while its previous process may still be writing it.
+/// Consume confirmed failures only when ready to report them. A lost
+/// monitor can never establish that the session is safe to resume.
 fn settle(
+    closing: &Closings,
     session: Option<&str>,
     limit: Duration,
     cancel: Option<&AtomicBool>,
-) -> Result<(), AdapterError> {
+) -> Result<bool, AdapterError> {
     let end = Instant::now() + limit;
-    let mut failed = false;
     loop {
-        let mut all = CLOSING.lock().unwrap_or_else(|e| e.into_inner());
-        let mut pending = false;
-        all.retain(|(id, over)| {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(AdapterError::Cancelled);
+        }
+        let mut all = closing.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut pending, mut failed, mut unknown) = (false, false, false);
+        all.retain_mut(|(id, state)| {
             if session.is_some_and(|s| s != id) {
                 return true;
             }
-            match over.try_recv() {
-                Ok(true) => false,
-                Err(mpsc::TryRecvError::Empty) => {
-                    pending = true;
-                    true
-                }
-                _ => {
-                    failed = true;
-                    false
+            if let Close::Waiting(over) = state {
+                match over.try_recv() {
+                    Ok(true) => return false,
+                    Ok(false) => *state = Close::Failed,
+                    Err(mpsc::TryRecvError::Empty) => pending = true,
+                    Err(mpsc::TryRecvError::Disconnected) => *state = Close::Unknown,
                 }
             }
+            failed |= matches!(state, Close::Failed);
+            unknown |= matches!(state, Close::Unknown);
+            true
         });
+        if !pending {
+            if unknown {
+                return Err(AdapterError::Failed("cannot confirm agent CLI exit".into()));
+            }
+            if failed {
+                all.retain(|(id, _)| session.is_some_and(|s| s != id));
+            }
+            return Ok(failed);
+        }
         drop(all);
-        let cancelled = cancel.is_some_and(|c| c.load(Ordering::SeqCst));
-        let expired = Instant::now() >= end;
-        if !pending || (failed && (cancelled || expired)) {
-            return if failed {
-                Err(AdapterError::Failed(
-                    "agent CLI failed after answering".into(),
-                ))
-            } else {
-                Ok(())
-            };
-        }
-        if cancelled {
-            return Err(AdapterError::Cancelled);
-        }
-        if expired {
+        if Instant::now() >= end {
             return Err(AdapterError::Failed(
                 "agent CLI still closing its session".into(),
             ));
@@ -912,9 +916,31 @@ fn settle(
     }
 }
 
+impl Turn {
+    pub(crate) fn before_resume(
+        &self,
+        cancel: &AtomicBool,
+        warn: impl FnOnce(&str),
+    ) -> Result<(), AdapterError> {
+        if let Some(id) = &self.session {
+            if settle(&CLOSING, Some(id), self.timeout, Some(cancel))? {
+                warn(LATE_FAILURE);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// An agent's CLI killed while it closes its session may lose it.
 pub fn finish() -> Result<(), AdapterError> {
-    settle(None, Duration::from_secs(5), None)
+    finish_all(&CLOSING)
+}
+
+fn finish_all(closing: &Closings) -> Result<(), AdapterError> {
+    if settle(closing, None, Duration::from_secs(5), None)? {
+        return Err(AdapterError::Failed(LATE_FAILURE.into()));
+    }
+    Ok(())
 }
 
 /// Runs the process to its end, telling what it prints. In a thread of its own that lives
@@ -926,6 +952,7 @@ fn tend(
     timeout: Duration,
     halt: &AtomicBool,
     tell: &mpsc::Sender<Told>,
+    closed: mpsc::Sender<bool>,
 ) -> Result<(bool, String), AdapterError> {
     let name = cmd.get_program().to_string_lossy().into_owned();
     let mut child = cmd
@@ -945,13 +972,16 @@ fn tend(
             Ok(None) => {}
             Err(e) => return Err(AdapterError::Failed(format!("{name}: {e}"))),
         }
-        if halt.load(Ordering::SeqCst) {
-            stop(&mut child);
-            return Err(AdapterError::Cancelled);
-        }
-        if start.elapsed() >= timeout {
-            stop(&mut child);
-            return Err(AdapterError::TimedOut(timeout.as_secs()));
+        let cancelled = halt.load(Ordering::SeqCst);
+        if cancelled || start.elapsed() >= timeout {
+            if stop(&mut child) {
+                let _ = closed.send(false);
+            }
+            return Err(if cancelled {
+                AdapterError::Cancelled
+            } else {
+                AdapterError::TimedOut(timeout.as_secs())
+            });
         }
         // Nobody listens any more once the answer is complete.
         if let Ok(l) = out.recv_timeout(Duration::from_millis(25)) {
@@ -961,6 +991,7 @@ fn tend(
             std::thread::sleep(Duration::from_millis(5));
         }
     };
+    let _ = closed.send(status.success());
     // A grandchild may keep the pipes open after the CLI is gone.
     let grace = Duration::from_secs(5);
     let end = Instant::now() + grace;
@@ -982,9 +1013,8 @@ fn run_process(
     on_line: &mut dyn FnMut(&str) -> Seen,
 ) -> Result<Output, AdapterError> {
     // The CLI that answered last may still be writing the session this one resumes.
-    if let Some(s) = &t.session {
-        settle(Some(s), t.timeout, Some(cancel))?;
-    }
+    // Direct adapter callers have no engine notice sink.
+    t.before_resume(cancel, |msg| eprintln!("{msg}"))?;
     if cancel.load(Ordering::SeqCst) {
         return Err(AdapterError::Cancelled);
     }
@@ -1025,8 +1055,7 @@ fn run_process(
     let halt = Arc::new(AtomicBool::new(false));
     let (input, timeout, asked) = (input.to_string(), t.timeout, halt.clone());
     std::thread::spawn(move || {
-        let r = tend(cmd, input, timeout, &asked, &tell);
-        let _ = open.send(matches!(r, Ok((true, _))));
+        let r = tend(cmd, input, timeout, &asked, &tell, open);
         let _ = tell.send(Told::Over(r));
     });
     let mut stdout = String::new();
@@ -1063,7 +1092,7 @@ fn run_process(
             CLOSING
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push((id, over));
+                .push((id, Close::Waiting(over)));
             return Ok(Output {
                 ok: true,
                 stdout,
@@ -1402,7 +1431,7 @@ touch closed"#,
         assert!(!d.path().join("closed").exists());
         a.run(&turn_in(d.path(), Some("settle-1")), &no).unwrap();
         assert!(d.path().join("waited").exists(), "the session was closed");
-        settle(Some("settle-1"), Duration::from_secs(5), None).unwrap();
+        settle(&CLOSING, Some("settle-1"), Duration::from_secs(5), None).unwrap();
     }
 
     #[cfg(unix)]
@@ -1417,8 +1446,76 @@ exit 1"#,
         );
         let no = AtomicBool::new(false);
         assert_eq!(a.run(&turn_in(d.path(), None), &no).unwrap().text, "A");
-        let err = a.run(&turn_in(d.path(), Some("late")), &no).unwrap_err();
-        assert!(err.to_string().contains("after answering"));
+        let resume = turn_in(d.path(), Some("late"));
+        let mut warnings = Vec::new();
+        resume
+            .before_resume(&no, |msg| warnings.push(msg.to_owned()))
+            .unwrap();
+        let lost = stand_in(
+            d.path(),
+            r#"echo "No conversation found with session ID: late" >&2; exit 1"#,
+        );
+        assert_eq!(lost.run(&resume, &no), Err(AdapterError::SessionLost));
+        let fresh = stand_in(d.path(), r#"echo '{"type":"result","result":"B"}'"#);
+        assert_eq!(fresh.run(&turn_in(d.path(), None), &no).unwrap().text, "B");
+        assert_eq!(warnings, [LATE_FAILURE]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reaped_after_timeout_is_safe_to_resume() {
+        let d = tempfile::tempdir().unwrap();
+        let a = stand_in(
+            d.path(),
+            r#"echo '{"type":"system","subtype":"init","session_id":"hung"}'
+echo '{"type":"result","session_id":"hung","result":"A"}'
+exec sleep 60"#,
+        );
+        let no = AtomicBool::new(false);
+        let mut turn = turn_in(d.path(), None);
+        turn.timeout = Duration::from_secs(1);
+        assert_eq!(a.run(&turn, &no).unwrap().text, "A");
+        let resume = turn_in(d.path(), Some("hung"));
+        let mut warned = false;
+        resume.before_resume(&no, |_| warned = true).unwrap();
+        assert!(warned);
+        let next = stand_in(d.path(), r#"echo '{"type":"result","result":"B"}'"#);
+        assert_eq!(next.run(&resume, &no).unwrap().text, "B");
+    }
+
+    #[test]
+    fn failed_close_cannot_bypass_another_writer_or_cancellation() {
+        let (tx, rx) = mpsc::channel();
+        let closing = Closings::new(vec![
+            ("s".into(), Close::Failed),
+            ("s".into(), Close::Waiting(rx)),
+        ]);
+        let stopped = AtomicBool::new(true);
+        let check = |cancel| settle(&closing, Some("s"), Duration::ZERO, cancel);
+        assert_eq!(check(Some(&stopped)), Err(AdapterError::Cancelled));
+        assert!(check(None)
+            .unwrap_err()
+            .to_string()
+            .contains("still closing"));
+        tx.send(false).unwrap();
+        assert_eq!(check(None), Ok(true));
+        assert_eq!(check(None), Ok(false));
+    }
+
+    #[test]
+    fn lost_monitor_blocks_repeated_resume_and_finish_reports_failure() {
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        let closing = Closings::new(vec![("s".into(), Close::Waiting(rx))]);
+        for _ in 0..2 {
+            assert!(settle(&closing, Some("s"), Duration::ZERO, None).is_err());
+        }
+        assert!(finish_all(&closing).is_err());
+        let failed = Closings::new(vec![("s".into(), Close::Failed)]);
+        assert_eq!(
+            finish_all(&failed),
+            Err(AdapterError::Failed(LATE_FAILURE.into()))
+        );
     }
 
     #[cfg(unix)]

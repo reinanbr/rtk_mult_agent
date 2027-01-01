@@ -28,6 +28,13 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: test (without rtk)
         run: cargo test --workspace
+      - name: what the chat writes to the terminal
+        # Stand-ins for the CLIs, no account. Limits bytes, erases and frames, never time.
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/test-tui-bench.py
+          cargo build -p rtk-mult-agent --bin rma
+          python3 scripts/tui-bench.py target/debug/rma --check
       - name: install rtk-oss (Apache-2.0 edition) for integration tests
         # Integration tests run against the real rtk binary when it is on PATH.
         # Best effort: if the install fails, those tests print SKIP.

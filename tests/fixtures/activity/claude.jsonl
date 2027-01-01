@@ -4,5 +4,5 @@
 {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"es>private note "}}}
 {"type":"unknown"}
 {"type":"assistant","parent_tool_use_id":"parent","message":{"content":[{"type":"tool_use","id":"child","name":"Bash","input":{"command":"false"}}]}}
-{"type":"user","parent_tool_use_id":"parent","message":{"content":[{"type":"tool_result","tool_use_id":"child","content":"failed","is_error":true}]}}
+{"type":"user","parent_tool_use_id":"parent","message":{"content":[{"type":"tool_result","tool_use_id":"child","content":"Exit code 1\nfailed","is_error":true}]}}
 {"type":"system","subtype":"api_retry","attempt":3,"max_retries":10,"retry_delay_ms":2149,"error_status":null,"error":"unknown"}

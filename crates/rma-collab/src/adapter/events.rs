@@ -30,6 +30,7 @@ fn target(t: &Turn, s: &str) -> String {
 
 #[derive(Default)]
 pub(super) struct Preview {
+    bash: std::collections::HashSet<String>,
     block: String,
     stopped: bool,
     checked: Option<Instant>,
@@ -126,8 +127,12 @@ impl Preview {
                 for c in v["message"]["content"].as_array().into_iter().flatten() {
                     match string(&c["type"]) {
                         "tool_use" => {
+                            let id = string(&c["id"]);
+                            if c["name"] == "Bash" && !id.is_empty() {
+                                self.bash.insert(id.to_owned());
+                            }
                             emit(Activity::ToolStarted {
-                                id: line(string(&c["id"])),
+                                id: line(id),
                                 parent: parent.clone(),
                                 tool: Tool::named(&line(string(&c["name"]))),
                                 target: target(t, tool_target(&c["input"])),
@@ -147,13 +152,14 @@ impl Preview {
                                     .collect::<Vec<_>>()
                                     .join("\n")
                             });
-                            ended(
-                                live,
-                                &line(string(&c["tool_use_id"])),
-                                c["is_error"] != true,
-                                None,
-                                &text,
-                            );
+                            let id = string(&c["tool_use_id"]);
+                            let failed = c["is_error"] == true;
+                            let exit = if self.bash.remove(id) && failed {
+                                content.as_str().and_then(bash_exit)
+                            } else {
+                                None
+                            };
+                            ended(live, &line(id), !failed, exit, &text);
                         }
                         _ => {}
                     }
@@ -162,6 +168,35 @@ impl Preview {
             _ => {}
         }
     }
+}
+
+// Claude Code prefixes failed Bash output with a status line.
+fn bash_exit(text: &str) -> Option<i32> {
+    let digits = text.lines().next()?.strip_prefix("Exit code ")?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<i32>().ok().filter(|n| *n > 0)
+}
+
+pub(super) fn command_text(command: &str) -> &str {
+    let Some((shell, body)) = command.split_once(" -lc ") else {
+        return command;
+    };
+    if shell.contains(char::is_whitespace)
+        || !matches!(
+            shell.rsplit('/').next(),
+            Some("bash" | "sh" | "zsh" | "dash" | "ksh" | "fish")
+        )
+    {
+        return command;
+    }
+    for quote in ['"', char::from(39)] {
+        if let Some(inner) = body.strip_prefix(quote).and_then(|s| s.strip_suffix(quote)) {
+            return inner;
+        }
+    }
+    body
 }
 
 fn ended(live: Live, id: &str, ok: bool, exit: Option<i32>, output: &str) {
@@ -241,13 +276,7 @@ pub(super) fn codex(
     let (tool, what) = match string(&i["type"]) {
         "command_execution" => {
             let c = string(&i["command"]);
-            (
-                Tool::Run,
-                c.split_once(" -lc ")
-                    .map_or(c, |(_, s)| s)
-                    .trim_matches(['"', char::from(39)])
-                    .into(),
-            )
+            (Tool::Run, command_text(c).into())
         }
         "file_change" => (
             Tool::Edit,
@@ -324,6 +353,35 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn bash_status_must_be_the_whole_first_line() {
+        assert_eq!(bash_exit("Exit code 3\nExit code 7"), Some(3));
+        for text in [
+            "output\nExit code 7",
+            "Exit code 7 extra",
+            "Exit code +7",
+            "Exit code 0",
+            "Exit code 999999999999",
+        ] {
+            assert_eq!(bash_exit(text), None);
+        }
+    }
+
+    #[test]
+    fn only_strip_the_shell_and_one_matching_quote_pair() {
+        assert_eq!(command_text(r#"/bin/bash -lc "echo 'x'""#), "echo 'x'");
+        assert_eq!(command_text(r#"zsh -lc 'echo "x"'"#), r#"echo "x""#);
+        assert_eq!(command_text("sh -lc 'unfinished"), "'unfinished");
+        for raw in [
+            "grep -lc 'x'",
+            "echo bash -lc x",
+            "'quoted'",
+            "mybash -lc x",
+        ] {
+            assert_eq!(command_text(raw), raw);
+        }
+    }
+
+    #[test]
     fn throttled_text_flushes_only_when_changed() {
         let mut p = Preview::default();
         let events = RefCell::new(Vec::new());
@@ -373,6 +431,28 @@ mod tests {
         for l in include_str!("../../../../tests/fixtures/activity/claude.jsonl").lines() {
             preview.claude(&serde_json::from_str(l).unwrap(), &t, &live);
         }
+        for (tool, failed) in [("Read", true), ("Bash", false)] {
+            let call = serde_json::json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"negative","name":tool}
+            ]}});
+            let result = serde_json::json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"negative","is_error":failed,"content":"Exit code 7"}
+            ]}});
+            preview.claude(&call, &t, &live);
+            preview.claude(&result, &t, &live);
+            assert!(matches!(
+                events.borrow().last(),
+                Some(Activity::ToolEnded { exit: None, .. })
+            ));
+        }
+        let fake = serde_json::json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"fake","is_error":true,"content":"Exit code 7"}
+        ]}});
+        preview.claude(&fake, &t, &live);
+        assert!(events
+            .borrow()
+            .iter()
+            .any(|e| matches!(e, Activity::ToolEnded{id,exit:None,ok:false,..} if id=="fake")));
         preview.finish(&live);
         let mut open = Default::default();
         let mut calls = 0;
@@ -404,7 +484,7 @@ mod tests {
             .any(|e| matches!(e,Activity::ToolStarted{parent:Some(p),..} if p=="parent")));
         assert!(events
             .iter()
-            .any(|e| matches!(e,Activity::ToolEnded{ok:false,summary,..} if summary=="failed")));
+            .any(|e| matches!(e,Activity::ToolEnded{ok:false,exit:Some(1),summary,..} if summary=="failed")));
         assert!(events.iter().any(|e| matches!(
             e,
             Activity::ToolEnded {

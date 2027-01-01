@@ -179,8 +179,9 @@ keys. Above it is what each agent does now:
  ◦ tasks 2/5 · doing t3 render.rs · ctrl+t
 ```
 
-- A step is going on (`▸`), done (`✓`) or failed (`✗`, with the exit code and the last line of
-  the error). A subagent's work is one line under the call that started it.
+- A step is going on (`▸`), done (`✓`) or failed (`✗`, with the last error line when available).
+  Codex commands show the supplied exit code. For failed Claude Code Bash calls, rma reads
+  a leading `Exit code N` line. A subagent's work is one line under the call that started it.
 - The answer is shown as it is written, at most three rows, and goes to the conversation whole
   when it is complete. It is for your eyes only: other agents get the message, never the preview.
   In `rma one` only what you would be shown anyway is previewed.

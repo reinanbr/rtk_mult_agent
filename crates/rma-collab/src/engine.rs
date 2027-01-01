@@ -1463,7 +1463,12 @@ impl Engine {
                         }
                     });
                 }
-                let r = adapter.run_live(&turn, &self.control.cancel, &live);
+                // Report before the attempt, even if SessionLost forces a retry.
+                let r = turn
+                    .before_resume(&self.control.cancel, |msg| {
+                        self.emit(Event::Notice(format!("{}: {msg}", s.agent)));
+                    })
+                    .and_then(|()| adapter.run_live(&turn, &self.control.cancel, &live));
                 over.store(true, Ordering::SeqCst);
                 r
             });
